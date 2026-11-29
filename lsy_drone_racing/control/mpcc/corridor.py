@@ -96,26 +96,3 @@ def tunnel_barrier(e_n: Array, e_b: Array, half_width: Array, alpha: float) -> A
     """
     walls = jnp.stack((half_width - e_n, half_width + e_n, half_width - e_b, half_width + e_b))
     return jnp.sum(jax.nn.softplus(-alpha * walls), axis=0)
-
-
-def tunnel_corners(positions: Array, tangents: Array, half_width: Array) -> Array:
-    """Corners of the tunnel's cross-sections, e.g. to draw its four edges.
-
-    Args:
-        positions: Path positions with shape (M, 3).
-        tangents: Unit path tangents with shape (M, 3).
-        half_width: Half-widths in meters with shape (M,).
-
-    Returns:
-        The corners with shape (4, M, 3), in the order (+n +b), (-n +b), (-n -b), (+n -b).
-    """
-    n, b = tunnel_frame(tangents)
-    w = half_width[:, None]
-    return jnp.stack(
-        (
-            positions + w * n + w * b,
-            positions - w * n + w * b,
-            positions - w * n - w * b,
-            positions + w * n - w * b,
-        )
-    )

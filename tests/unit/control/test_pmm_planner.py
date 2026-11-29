@@ -7,13 +7,20 @@ from lsy_drone_racing.control.mpcc.path import N_PATH_POINTS, carry_progress, pa
 from lsy_drone_racing.control.planner.pmm import (
     PMM_CLI_PATH,
     DensePathReference,
+    PMMPlanner,
+    clear_of_passed_gate,
     format_cli_input,
     gate_normals,
     gate_waypoints,
+    needs_turnaround,
     parse_cli_output,
     run_pmm,
+    smooth_path,
     turnaround_waypoint,
 )
+from lsy_drone_racing.utils import load_config
+
+REAL_TRACK = Path(__file__).parents[3] / "config" / "real_track.toml"
 
 GATES_POS = np.array([[1.0, 0.0, 1.0], [2.0, 2.0, 1.0]])
 GATES_NORMAL = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
@@ -207,3 +214,118 @@ def test_carry_progress_to_replanned_path():
     # The new path starts where the drone is, 1.5 m along the old one
     new_reference = DensePathReference(np.array([[1.5, 0.0, 0.0], [5.0, 0.0, 0.0]]), version=2)
     assert carry_progress(old_path, 2.0, new_reference) == pytest.approx(0.5, abs=1e-3)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("next_center", "next_direction", "turns"),
+    [
+        ([2.0, 0.0, 0.0], [1.0, 0.0, 0.0], False),  # Straight ahead
+        ([-1.0, 1.0, 0.0], [0.0, 1.0, 0.0], True),  # Behind the gate
+        # Stacked below, passed backwards: approached from behind the gate's plane, which the path
+        # reaches without coming back through it, even with the center slightly behind the plane
+        ([-0.05, 0.0, -0.7], [-1.0, 0.0, 0.0], False),
+    ],
+)
+def test_needs_turnaround(next_center: list[float], next_direction: list[float], turns: bool):
+    center, direction = np.zeros(3), np.array([1.0, 0.0, 0.0])
+    assert needs_turnaround(center, direction, np.array(next_center), np.array(next_direction)) == (
+        turns
+    )
+
+
+@pytest.mark.unit
+def test_smooth_path_rounds_corners_but_keeps_start_and_straight_parts():
+    corner = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]])
+    smoothed = smooth_path(corner, sigma=0.1, ds=0.01)
+    np.testing.assert_allclose(smoothed[0], corner[0])
+    # The corner is cut by a few centimeters, the straight parts away from it are not moved
+    assert 0.01 < np.min(np.linalg.norm(smoothed - corner[1], axis=1)) < 0.1
+    straight = smoothed[(smoothed[:, 0] > 0.2) & (smoothed[:, 0] < 0.6)]
+    np.testing.assert_allclose(straight[:, 1], 0.0, atol=1e-6)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not PMM_CLI_PATH.is_file(), reason="pmm_cli is not built")
+def test_pmm_planner_replans_when_a_gate_is_passed():
+    config = load_config(REAL_TRACK)
+    gates_pos = np.array([[2.0, 0.0, 0.67], [2.0, 0.0, 1.4], [-1.0, 1.0, 0.67], [-1.0, -1.0, 1.2]])
+    yaws = np.array([0.0, 0.0, 0.8, 2.35])
+    gates_quat = np.stack([[0.0, 0.0, np.sin(y / 2), np.cos(y / 2)] for y in yaws])
+    obs = {
+        "pos": np.array([0.5, -1.0, 0.1]),
+        "vel": np.zeros(3),
+        "gates_pos": gates_pos,
+        "gates_quat": gates_quat,
+        "gates_visited": np.zeros(4, dtype=bool),
+        "obstacles_pos": np.array([[5.0, 5.0, 1.5]]),
+        "obstacles_visited": np.zeros(1, dtype=bool),
+        "gate_sequence": np.array([2, 1, 0]),
+        "gate_sequence_direction": np.array([1, 1, -1]),
+        "n_gates_passed": 0,
+    }
+    planner = PMMPlanner(obs, config)
+    first = planner.plan(obs)
+    assert planner.plan(obs) is first  # Nothing changed
+    obs = obs | {"pos": np.array([-0.8, 1.2, 0.7]), "vel": np.array([1.0, 1.0, 0.0])}
+    obs["n_gates_passed"] = 1
+    replanned = planner.plan(obs)
+    assert replanned._version == first._version + 1
+    np.testing.assert_allclose(replanned.path(0.0), obs["pos"], atol=1e-6)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("x", "keeps_exit"), [(1.05, True), (1.2, False), (0.9, False)])
+def test_gate_waypoints_keeps_after_waypoint_of_the_gate_just_passed(x: float, keeps_exit: bool):
+    # The drone passed gate 0 (facing +x at x = 1) and heads to gate 1 stacked below it, passed
+    # backwards. The exit waypoint stays until the drone is within CENTER_SKIP of it.
+    gates_pos = np.array([[1.0, 0.0, 1.4], [1.0, 0.0, 0.67]])
+    gates_normal = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    direction = np.array([1, -1])
+    waypoints, _ = gate_waypoints(
+        np.array([x, 0.0, 1.4]), gates_pos, gates_normal, SEQUENCE, direction, 1, 0.5, offset=0.25
+    )
+    assert len(waypoints) == 3 + keeps_exit
+    if keeps_exit:
+        np.testing.assert_allclose(waypoints[0], [1.25, 0.0, 1.4])
+    np.testing.assert_allclose(
+        waypoints[-3:], [[1.25, 0.0, 0.67], [1.0, 0.0, 0.67], [0.75, 0.0, 0.67]]
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("x", "n_passed", "clear"), [(1.1, 1, False), (1.3, 1, True), (0.0, 0, True)]
+)
+def test_clear_of_passed_gate(x: float, n_passed: int, clear: bool):
+    pos = np.array([x, 0.0, 1.0])
+    assert clear_of_passed_gate(pos, GATES_POS, GATES_NORMAL, SEQUENCE, FORWARD, n_passed) == clear
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not PMM_CLI_PATH.is_file(), reason="pmm_cli is not built")
+def test_pmm_planner_keeps_the_previous_path_when_a_replan_fails(monkeypatch: pytest.MonkeyPatch):
+    config = load_config(REAL_TRACK)
+    obs = {
+        "pos": np.array([0.0, 0.0, 1.0]),
+        "vel": np.zeros(3),
+        "gates_pos": GATES_POS,
+        "gates_quat": np.array(
+            [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, np.sin(np.pi / 4), np.cos(np.pi / 4)]]
+        ),
+        "gates_visited": np.zeros(2, dtype=bool),
+        "obstacles_pos": np.array([[5.0, 5.0, 1.5]]),
+        "obstacles_visited": np.zeros(1, dtype=bool),
+        "gate_sequence": SEQUENCE,
+        "gate_sequence_direction": FORWARD,
+        "n_gates_passed": 0,
+    }
+    planner = PMMPlanner(obs, config)
+    first = planner.plan(obs)
+
+    def infeasible(cli_input: str) -> None:
+        raise RuntimeError("PMM planner failed: no feasible trajectory")
+
+    monkeypatch.setattr("lsy_drone_racing.control.planner.pmm.run_pmm", infeasible)
+    obs = obs | {"gates_visited": np.array([True, False])}
+    assert planner.plan(obs) is first

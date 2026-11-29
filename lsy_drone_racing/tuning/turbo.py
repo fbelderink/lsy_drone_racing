@@ -210,7 +210,13 @@ def propose_batch(
 
 
 def next_batch(
-    history: Sequence[Evaluation], dim: int, n_init: int, batch_size: int, x_default: torch.Tensor
+    history: Sequence[Evaluation],
+    dim: int,
+    n_init: int,
+    batch_size: int,
+    x_default: torch.Tensor,
+    length: float = TurboState.length,
+    length_min: float = TurboState.length_min,
 ) -> tuple[torch.Tensor, int, TurboState | None]:
     """Choose the next candidates from the evaluations so far, which allows resuming a search.
 
@@ -224,6 +230,8 @@ def next_batch(
         n_init: Size of the initial design of every run.
         batch_size: Candidates per round.
         x_default: Point in the unit cube of the controller's defaults with shape (dim,).
+        length: Side length of every run's first trust region, see `TurboState`.
+        length_min: Side length below which a run restarts, see `TurboState`.
 
     Returns:
         - The candidates with shape (<= batch_size, dim). Fewer at the end of the initial design.
@@ -246,7 +254,13 @@ def next_batch(
     X = torch.tensor([evaluation.x for evaluation in run_history], dtype=DTYPE)
     Y = torch.tensor([evaluation.reward for evaluation in run_history], dtype=DTYPE)
     if last_state is None:
-        state = TurboState(dim=dim, batch_size=batch_size, best_value=float(Y.max()))
+        state = TurboState(
+            dim=dim,
+            batch_size=batch_size,
+            length=length,
+            length_min=length_min,
+            best_value=float(Y.max()),
+        )
     else:
         state = last_state
     return propose_batch(X, Y, state, batch_size), run, state

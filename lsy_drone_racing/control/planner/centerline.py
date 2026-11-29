@@ -15,7 +15,7 @@ import numpy as np
 import numpy.linalg as la
 from scipy.spatial.transform import Rotation as R
 
-from lsy_drone_racing.control.planner.pmm import TURN_EXIT
+from lsy_drone_racing.control.planner.pmm import GATE_OFFSET, TURN_EXIT, needs_turnaround
 from lsy_drone_racing.control.planner.reference import Reference
 from lsy_drone_racing.control.utils.collision import GATE_OUTER_HALF_WIDTH, gate_contact
 from lsy_drone_racing.control.utils.utils import drone_collision_radius, obstacle_radius
@@ -38,7 +38,7 @@ FRAME_MARGIN = 0.1
 DETOUR_EXTRA = 0.03
 # Clearance in meters between a turnaround knot and the drone touching the gate's outer frame edge
 TURN_CLEARANCE = 0.15
-MAX_DETOURS = 8  # Maximum number of detour knots added in one build
+MAX_DETOURS_PER_GATE = 2  # Maximum number of detour knots per gate of the sequence in one build
 CHECK_SPACING = 0.01  # Arc-length spacing in meters at which the centerline is checked for poles
 
 
@@ -94,10 +94,10 @@ def centerline_knots(
     """Knots and unit tangents of the centerline through the gates.
 
     The knots are the start, the gate centers and a point `overshoot` past the last gate, so the
-    planning horizon does not run off the path's end right after the last gate. When the next gate
-    lies behind a gate's plane, a turnaround knot behind the gate is added, see `turnaround_knot`.
-    Without it the spline turns around right behind the gate and comes
-    back through the gate's own opening or frame.
+    planning horizon does not run off the path's end right after the last gate. When the centerline
+    has to come back through a gate's plane to reach the next gate (`pmm.needs_turnaround`), a
+    turnaround knot behind the gate is added, see `turnaround_knot`. Without it the spline turns
+    around right behind the gate and comes back through the gate's own opening or frame.
 
     Args:
         start: Start position with shape (3,).
@@ -122,7 +122,9 @@ def centerline_knots(
         tangents.append(direction)
         is_gate.append(True)
         is_last = i + 1 == len(gates_pos)
-        if not is_last and np.dot(gates_pos[i + 1] - center, direction) < 0:
+        if not is_last and needs_turnaround(
+            center, direction, gates_pos[i + 1], gates_direction[i + 1], GATE_OFFSET
+        ):
             turn, side = turnaround_knot(
                 center, direction, gates_pos[i + 1], turn_side_offset, poles_pos, pole_clearance
             )
@@ -265,7 +267,8 @@ class CenterlinePlanner:
         reference = Reference(knots, tangents, np.zeros_like(tangents))
         conflict = closest_pole_conflict(reference, poles_pos, self._pole_clearance)
         n_detours = 0
-        while conflict is not None and n_detours < MAX_DETOURS:
+        max_detours = MAX_DETOURS_PER_GATE * len(self._gate_sequence)
+        while conflict is not None and n_detours < max_detours:
             s, pole, candidates = conflict
             # Insert the detour knot between the knots around it, keeping the local direction
             index = int(np.searchsorted(reference.sparse_s, s))
@@ -290,7 +293,7 @@ class CenterlinePlanner:
             conflict = closest_pole_conflict(reference, poles_pos, self._pole_clearance)
             n_detours += 1
         if conflict is not None:
-            logger.warning("Centerline still passes a pole after %d detours", MAX_DETOURS)
+            logger.warning("Centerline still passes a pole after %d detours", max_detours)
 
         if self._reference is None:
             self._reference = reference

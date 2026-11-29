@@ -2,11 +2,13 @@
 
 Compared to the MPCC cost of `mpcc/cost.py`, the contour weight is constant and low, and safety at
 the gates comes from a soft tunnel constraint instead (see `mpcc/corridor.py`). The contour error
-is split into its horizontal and vertical components along the tunnel's axes. The progress speed
-has no hard upper limit: the quadratic cost R_v * v^2 against the reward mu * v makes mu / (2 R_v)
-the preferred progress speed. R_v rises where the path approaches a gate whose true pose is not
-revealed yet, so the drone slows down until it sees the gate, similar to how the contour weight of
-`mpcc/cost.py` rises at the gates.
+is split into its horizontal and vertical components along the tunnel's axes. The quadratic cost
+R_v * v^2 against the reward mu * v makes mu / (2 R_v) the preferred progress speed. R_v rises where
+the path approaches a gate whose true pose is not revealed yet, so the drone slows down until it
+sees the gate, similar to how the contour weight of `mpcc/cost.py` rises at the gates. Unlike in the
+paper, the progress speed is also capped by the centerline's curvature
+(`mppi_mpcc.path_speed_profile`): without that, the drone enters tight turns, e.g. between two
+stacked gates, too fast and overshoots them.
 
 The inputs follow the conventions of `mpcc/cost.py`: command differences replace the single rotor
 thrust differences, and rpy rates replace the body rates.
@@ -14,22 +16,23 @@ thrust differences, and rpy rates replace the body rates.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
-import numpy as np
-from crazyflow.sim.visualize import draw_line
 
 from lsy_drone_racing.control.mpcc.corridor import (
     tunnel_barrier,
-    tunnel_corners,
     tunnel_frame,
     tunnel_half_width_profile,
 )
 from lsy_drone_racing.control.mpcc.cost import ProgressLimits, contouring_errors
-from lsy_drone_racing.control.mpcc.mppi_mpcc import COLLISION_WEIGHTS
+from lsy_drone_racing.control.mpcc.mppi_mpcc import (
+    COLLISION_WEIGHTS,
+    SamplingParams,
+    path_speed_profile,
+)
 from lsy_drone_racing.control.mpcc.path import path_lookup, profile_lookup
 from lsy_drone_racing.control.utils.collision import GATE_INNER_HALF_WIDTH
 from lsy_drone_racing.control.utils.utils import drone_collision_radius
@@ -37,6 +40,7 @@ from lsy_drone_racing.control.utils.utils import drone_collision_radius
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    import numpy as np
     from crazyflow import Sim
     from jax import Array
     from numpy.typing import NDArray
@@ -44,41 +48,51 @@ if TYPE_CHECKING:
     from lsy_drone_racing.control.mpcc.path import ArcLengthPath
     from lsy_drone_racing.control.planner.centerline import CenterlinePlanner
 
-# The tuned values below come from `scripts/tune_mpcc_pp.py` and are kept at full precision: the
-# closed loop amplifies even rounding-level changes of the weights into different flights.
+# The tuned values below come from `scripts/tune_mpcc.py` on `config/real_track.toml` and are kept
+# at full precision: the closed loop amplifies even rounding-level changes of the weights into
+# different flights.
 MPCC_PP_WEIGHTS = {
-    # Lag weight, high so that theta stays a good estimate of the closest point (tuned)
-    "q_lag": 2003.9231253985897,
+    "q_lag": 234.08492900052082,  # Lag weight (tuned)
     # Contour weights along the tunnel's horizontal and upward axes (tuned). Low, since the tunnel
     # and not the contour cost keeps the drone clear of the gates
-    "q_contour_h": 40.22683513603317,
-    "q_contour_v": 395.06866235912594,
-    "q_rates_rp": 0.0061208242460775875,  # Weight for roll and pitch rates (tuned)
+    "q_contour_h": 350.64236980249757,
+    "q_contour_v": 253.93207529740434,
+    "q_rates_rp": 0.14776987138367903,  # Weight for roll and pitch rates (tuned)
     # Weight for the yaw rate. Without yaw noise, all samples have the same yaw rate, so this weight
     # has no effect and is not tuned
     "q_rates_yaw": 0.01,
     # Weights for command changes per channel (tuned, the same for all channels)
-    "r_du": jnp.full(4, 0.904801132215005),
+    "r_du": jnp.full(4, 1.3038835970836016),
     # Weight for the squared progress speed (tuned). The preferred progress speed is
-    # mu / (2 * r_v_theta), about 7.4 m/s
-    "r_v_theta": 7.836243719585712,
+    # mu / (2 * r_v_theta), about 11.6 m/s
+    "r_v_theta": 1.2843608898568517,
     # Additional weight for the squared progress speed near an unrevealed gate (tuned). The
-    # preferred progress speed there is mu / (2 * (r_v_theta + r_v_theta_unrevealed)), about 2.4 m/s
-    "r_v_theta_unrevealed": 16.87366843284105,
+    # preferred progress speed there is mu / (2 * (r_v_theta + r_v_theta_unrevealed)), about 5.8 m/s
+    "r_v_theta_unrevealed": 1.3047129857902715,
     # Distance in meters over which the additional weight fades in at `slow_radius` from the gate
     "slow_sigma": 0.1,
-    "mu": 116.15527473906332,  # Reward for progress speed (tuned)
+    "mu": 29.870946192284585,  # Reward for progress speed (tuned)
     "w_tunnel": 1000.0,  # Weight of the tunnel barrier
     "alpha": 100.0,  # Slope of the tunnel barrier in 1/m
 }
 
 # Tunnel shape, see `corridor.tunnel_half_width_profile`
-TUNNEL_MARGIN = 0.03  # Clearance in meters to the gate opening's edge, beyond the drone's radius
-TUNNEL_W_NOMINAL = 1.2892846530813704  # Half-width in meters away from gates (tuned)
+# Clearance in meters to the gate opening's edge, beyond the drone's collision sphere. The corners
+# of its collision box reach 1.3 cm beyond the sphere, which the rollouts' gate contact check covers
+# with its own margin (`attitude_mppi_mpcc_pp.GATE_MARGIN`).
+TUNNEL_MARGIN = 0.001
+TUNNEL_W_NOMINAL = 0.4  # Half-width in meters away from gates
 # The half-width is within 1 % of its value at the gate up to 0.1 m from the gate, which covers the
 # drone's radius plus the frame's depth, and back to nominal about 0.6 m from the gate
 TUNNEL_D_MID = 0.35
 TUNNEL_STEEPNESS = 0.05
+
+# Speed profile of the progress, see `mppi_mpcc.path_speed_profile`: sideways acceleration in m/s^2
+# in turns and deceleration in m/s^2 before them (tuned)
+A_LAT = 23.430648735628946
+A_BRAKE = 4.07590674598162
+# Progress speed limit on straight parts of the centerline in m/s, far above what the drone reaches
+V_STRAIGHT_MAX = 100.0
 
 # How far in meters past the next gate's crossing the measured progress may be, since the
 # environment counts a gate as passed only after the step in which the drone crossed it
@@ -87,11 +101,25 @@ GATE_PASS_MARGIN = 0.1
 # How far in meters beyond the sensor range around an unrevealed gate the drone already slows down
 SLOW_MARGIN = 0.3
 
+# Planning steps of MPPI, 0.62 s at 50 Hz (tuned). With 0.5 s, the narrow tunnel at a gate
+# behind a sharp turn comes into view too late to brake.
+HORIZON = 31
+# Sampling of MPPI, see `mppi_mpcc.SamplingParams` (tuned, except the number of samples)
+MPCC_PP_SAMPLING = SamplingParams(
+    n_samples=2048,
+    sigma_roll_pitch=0.29366494373845464,
+    sigma_thrust=0.10887988403997848,
+    sigma_dv_theta=1.777276004254787,
+    target_ess=0.04476879948746849,
+)
+
 # Obstacle and crash cost weights of MPCC++, see `mppi_mpcc.COLLISION_WEIGHTS` (w_obs and w_crash
 # tuned). The shared defaults stay unchanged for the other MPCC controllers.
 MPCC_PP_COLLISION_WEIGHTS = COLLISION_WEIGHTS | {
-    "w_obs": 17.927181046581076,
-    "w_crash": 2972.7668810521463,
+    "w_obs": 21.070933811900453,
+    "w_crash": 10408.93495794109,
+    # Reward for passing a gate, see `mppi_mpcc.gate_pass_reward`
+    "w_gate_pass": 12.94685531112383,
 }
 
 
@@ -103,11 +131,19 @@ class MPCCPPParams:
         weights: Cost weights, see `MPCC_PP_WEIGHTS`.
         tunnel_w_nominal: Tunnel half-width in meters away from gates.
         collision_weights: Obstacle and crash cost weights, see `MPCC_PP_COLLISION_WEIGHTS`.
+        a_lat: Sideways acceleration in m/s^2 of the speed profile in turns, see `A_LAT`.
+        a_brake: Deceleration in m/s^2 of the speed profile before turns, see `A_BRAKE`.
+        horizon: Number of planning steps, see `HORIZON`.
+        sampling: Number of samples and noise levels of MPPI, see `MPCC_PP_SAMPLING`.
     """
 
     weights: dict = field(default_factory=lambda: dict(MPCC_PP_WEIGHTS))
     tunnel_w_nominal: float = TUNNEL_W_NOMINAL
     collision_weights: dict = field(default_factory=lambda: dict(MPCC_PP_COLLISION_WEIGHTS))
+    a_lat: float = A_LAT
+    a_brake: float = A_BRAKE
+    horizon: int = HORIZON
+    sampling: SamplingParams = MPCC_PP_SAMPLING
 
     @classmethod
     def from_overrides(cls, overrides: Mapping[str, Any]) -> MPCCPPParams:
@@ -118,7 +154,9 @@ class MPCCPPParams:
 
         Args:
             overrides: New values by name: any key of `MPCC_PP_WEIGHTS` ("r_du" as a sequence of 4
-                values), "tunnel_w_nominal", "w_obs" and "w_crash".
+                values), "tunnel_w_nominal", "w_obs", "w_crash", "w_gate_pass", "a_lat",
+                "a_brake", "horizon" and any field of `SamplingParams`. "horizon" and "n_samples"
+                are rounded to integers.
 
         Returns:
             The parameters.
@@ -129,10 +167,22 @@ class MPCCPPParams:
         weights = dict(MPCC_PP_WEIGHTS)
         collision_weights = dict(MPCC_PP_COLLISION_WEIGHTS)
         tunnel_w_nominal = TUNNEL_W_NOMINAL
+        speed_profile_args = {}
+        horizon = HORIZON
+        sampling = MPCC_PP_SAMPLING
+        sampling_fields = {f.name for f in fields(SamplingParams)}
         for name, value in overrides.items():
-            if name == "tunnel_w_nominal":
+            if name == "horizon":
+                horizon = round(value)
+            elif name == "n_samples":
+                sampling = replace(sampling, n_samples=round(value))
+            elif name in sampling_fields:
+                sampling = replace(sampling, **{name: float(value)})
+            elif name == "tunnel_w_nominal":
                 tunnel_w_nominal = float(value)
-            elif name in ("w_obs", "w_crash"):
+            elif name in ("a_lat", "a_brake"):
+                speed_profile_args[name] = float(value)
+            elif name in ("w_obs", "w_crash", "w_gate_pass"):
                 collision_weights[name] = float(value)
             elif name == "r_du":
                 weights["r_du"] = jnp.asarray(value, dtype=MPCC_PP_WEIGHTS["r_du"].dtype)
@@ -140,12 +190,14 @@ class MPCCPPParams:
                 weights[name] = float(value)
             else:
                 raise KeyError(f"Unknown MPCC++ parameter: {name}")
-        return cls(weights, tunnel_w_nominal, collision_weights)
-
-
-# Path points between drawn tunnel cross-sections. Every drawn segment uses one of the viewer's 1000
-# geoms, and the rollouts already use most of them.
-RENDER_STRIDE = 64
+        return cls(
+            weights,
+            tunnel_w_nominal,
+            collision_weights,
+            horizon=horizon,
+            sampling=sampling,
+            **speed_profile_args,
+        )
 
 
 def progress_speed_weight(
@@ -248,7 +300,8 @@ class CorridorObjective:
 
     # The progress never reverses, and may start a step at most 1 m/s faster than the drone moves
     # along the path. Without that bound, the progress can run past a gate's narrow section while
-    # the drone is still before the gate, and the drone then flies around the gate.
+    # the drone is still before the gate, and the drone then flies around the gate. The progress
+    # speed has no fixed upper limit, only the speed profile.
     limits = ProgressLimits(v_max=jnp.inf, dv_max=jnp.inf, v_slow=jnp.inf, slack=1.0)
 
     def __init__(
@@ -274,7 +327,7 @@ class CorridorObjective:
     cost_fn = staticmethod(mpcc_pp_cost)
 
     def on_new_path(self, path: ArcLengthPath):
-        """Compute the tunnel's half-width on the new path's grid."""
+        """Compute the tunnel's half-width and the speed profile on the new path's grid."""
         self._path = path
         self._half_width = tunnel_half_width_profile(
             path,
@@ -284,8 +337,9 @@ class CorridorObjective:
             TUNNEL_D_MID,
             TUNNEL_STEEPNESS,
         )
-        # No speed profile. The largest float instead of inf, since interpolating inf gives NaN.
-        self.speed_limit = jnp.full(path.positions.shape[0], jnp.finfo(jnp.float32).max)
+        self.speed_limit = path_speed_profile(
+            path, self._params.a_lat, self._params.a_brake, V_STRAIGHT_MAX
+        )
 
     def cost_inputs(self, obs: dict[str, NDArray[np.floating]]) -> dict:
         """The weights, the tunnel's half-width and the gates for the slowdown."""
@@ -310,11 +364,4 @@ class CorridorObjective:
         return float(self._planner.gate_progress[n_passed]) + GATE_PASS_MARGIN
 
     def render(self, sim: Sim):
-        """Draw the tunnel's four edges."""
-        corners = tunnel_corners(
-            self._path.positions[::RENDER_STRIDE],
-            self._path.tangents[::RENDER_STRIDE],
-            self._half_width[::RENDER_STRIDE],
-        )
-        for edge in np.asarray(corners):
-            draw_line(sim, edge, rgba=(0.3, 0.5, 1.0, 0.5), start_size=1.5, end_size=1.5)
+        """Nothing to draw beyond the path."""

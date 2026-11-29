@@ -73,11 +73,12 @@ def gates_have_stand(gates: Array) -> Array:
     return ~xp.any(lower & near & parallel, axis=-1)
 
 
-def gate_contact(pos: Array, gates: Array, drone_radius: float) -> Array:
-    """Check which positions touch a gate's frame or stand.
+def gate_contacts(pos: Array, gates: Array, drone_radius: float) -> Array:
+    """Check which positions touch each gate's frame or stand.
 
     The gate's vertical axis is taken as the world z-axis, so its small roll and pitch are ignored.
-    Gates stacked onto a lower gate have no stand, see `gates_have_stand`.
+    Gates stacked onto a lower gate have no stand, see `gates_have_stand`. That needs all gates, so
+    pass the whole track rather than single gates.
 
     Args:
         pos: Positions with shape (n, 3).
@@ -85,7 +86,7 @@ def gate_contact(pos: Array, gates: Array, drone_radius: float) -> Array:
         drone_radius: Collision radius of the drone in meters.
 
     Returns:
-        Contact flags with shape (n,).
+        Contact flags with shape (n, n_gates).
     """
     xp = array_module(pos, gates)
     offset = pos[:, None, :] - gates[None, :, :3]
@@ -108,7 +109,22 @@ def gate_contact(pos: Array, gates: Array, drone_radius: float) -> Array:
         & (vertical < -GATE_OUTER_HALF_WIDTH)
         & gates_have_stand(gates)[None, :]
     )
-    return xp.any(frame | stand, axis=-1)
+    return frame | stand
+
+
+def gate_contact(pos: Array, gates: Array, drone_radius: float) -> Array:
+    """Check which positions touch any gate's frame or stand, see `gate_contacts`.
+
+    Args:
+        pos: Positions with shape (n, 3).
+        gates: Position and normal vector of every gate with shape (n_gates, 6).
+        drone_radius: Collision radius of the drone in meters.
+
+    Returns:
+        Contact flags with shape (n,).
+    """
+    xp = array_module(pos, gates)
+    return xp.any(gate_contacts(pos, gates, drone_radius), axis=-1)
 
 
 def obstacle_position_uncertainty(config: dict) -> float:

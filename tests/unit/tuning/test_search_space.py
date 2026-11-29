@@ -1,34 +1,33 @@
 import numpy as np
 import pytest
 
-from lsy_drone_racing.control.mpcc.cost_pp import (
-    MPCC_PP_COLLISION_WEIGHTS,
-    MPCC_PP_WEIGHTS,
-    TUNNEL_W_NOMINAL,
-)
+from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
+from lsy_drone_racing.control.mpcc.cost_pp import MPCCPPParams
 from lsy_drone_racing.tuning.search_space import (
-    SEARCH_SPACE,
-    default_values,
-    unit_to_values,
-    values_to_overrides,
-    values_to_unit,
+    MPCC_PMM_SPACE,
+    MPCC_PP_SPACE,
+    SEARCH_SPACES,
+    SearchSpace,
 )
+
+SPACES = list(SEARCH_SPACES.values())
 
 
 @pytest.mark.unit
-def test_unit_cube_corners_map_to_range_ends():
-    dim = len(SEARCH_SPACE)
-    low = unit_to_values(np.zeros(dim))
-    high = unit_to_values(np.ones(dim))
-    for bound in SEARCH_SPACE:
+@pytest.mark.parametrize("space", SPACES)
+def test_unit_cube_corners_map_to_range_ends(space: SearchSpace):
+    low = space.unit_to_values(np.zeros(space.dim))
+    high = space.unit_to_values(np.ones(space.dim))
+    for bound in space.bounds:
         assert low[bound.name] == pytest.approx(bound.low)
         assert high[bound.name] == pytest.approx(bound.high)
 
 
 @pytest.mark.unit
-def test_cube_center_maps_to_geometric_or_arithmetic_mean():
-    center = unit_to_values(np.full(len(SEARCH_SPACE), 0.5))
-    for bound in SEARCH_SPACE:
+@pytest.mark.parametrize("space", SPACES)
+def test_cube_center_maps_to_geometric_or_arithmetic_mean(space: SearchSpace):
+    center = space.unit_to_values(np.full(space.dim, 0.5))
+    for bound in space.bounds:
         if bound.log:
             expected = np.sqrt(bound.low * bound.high)
         else:
@@ -37,25 +36,40 @@ def test_cube_center_maps_to_geometric_or_arithmetic_mean():
 
 
 @pytest.mark.unit
-def test_defaults_round_trip_to_todays_overrides():
-    x = values_to_unit(default_values())
+@pytest.mark.parametrize("space", SPACES)
+def test_defaults_lie_inside_the_ranges(space: SearchSpace):
+    x = space.values_to_unit(space.default_values())
     assert np.all((x >= 0.0) & (x <= 1.0))
-    overrides = values_to_overrides(unit_to_values(x))
-    for name in ("q_lag", "q_contour_h", "q_contour_v", "q_rates_rp", "mu", "r_v_theta"):
-        assert overrides[name] == pytest.approx(MPCC_PP_WEIGHTS[name])
-    assert overrides["r_v_theta_unrevealed"] == pytest.approx(
-        MPCC_PP_WEIGHTS["r_v_theta_unrevealed"]
+
+
+@pytest.mark.unit
+def test_mpcc_pp_defaults_round_trip_to_todays_parameters():
+    space = MPCC_PP_SPACE
+    overrides = space.to_overrides(
+        space.unit_to_values(space.values_to_unit(space.default_values()))
     )
-    np.testing.assert_allclose(overrides["r_du"], MPCC_PP_WEIGHTS["r_du"])
-    assert overrides["tunnel_w_nominal"] == pytest.approx(TUNNEL_W_NOMINAL)
-    assert overrides["w_obs"] == pytest.approx(MPCC_PP_COLLISION_WEIGHTS["w_obs"])
-    assert overrides["w_crash"] == pytest.approx(MPCC_PP_COLLISION_WEIGHTS["w_crash"])
+    params, defaults = MPCCPPParams.from_overrides(overrides), MPCCPPParams()
+    for name in ("q_lag", "q_contour_h", "q_contour_v", "q_rates_rp", "mu", "r_v_theta"):
+        assert params.weights[name] == pytest.approx(defaults.weights[name])
+    assert params.weights["r_v_theta_unrevealed"] == pytest.approx(
+        defaults.weights["r_v_theta_unrevealed"], abs=1e-9
+    )
+    np.testing.assert_allclose(params.weights["r_du"], defaults.weights["r_du"], rtol=1e-6)
+    for name in ("w_obs", "w_crash", "w_gate_pass"):
+        assert params.collision_weights[name] == pytest.approx(defaults.collision_weights[name])
+    assert params.horizon == defaults.horizon
+    assert params.sampling.n_samples == defaults.sampling.n_samples
+    for name in ("sigma_roll_pitch", "sigma_thrust", "sigma_dv_theta", "target_ess"):
+        assert getattr(params.sampling, name) == pytest.approx(getattr(defaults.sampling, name))
+    # The tunnel's half-width is not tuned
+    assert "tunnel_w_nominal" not in overrides
+    assert params.tunnel_w_nominal == defaults.tunnel_w_nominal
 
 
 @pytest.mark.unit
 def test_speeds_set_progress_speed_weights():
-    values = default_values() | {"mu": 60.0, "v_pref": 15.0, "v_slow": 3.0}
-    overrides = values_to_overrides(values)
+    values = MPCC_PP_SPACE.default_values() | {"mu": 60.0, "v_pref": 15.0, "v_slow": 3.0}
+    overrides = MPCC_PP_SPACE.to_overrides(values)
     r_v_theta = overrides["r_v_theta"]
     assert r_v_theta == pytest.approx(60.0 / (2 * 15.0))
     # Preferred speed near an unrevealed gate: mu / (2 * (r_v_theta + r_v_theta_unrevealed))
@@ -64,5 +78,24 @@ def test_speeds_set_progress_speed_weights():
 
 @pytest.mark.unit
 def test_slow_speed_above_preferred_speed_gives_no_extra_weight():
-    values = default_values() | {"v_pref": 3.0, "v_slow": 5.0}
-    assert values_to_overrides(values)["r_v_theta_unrevealed"] == 0.0
+    values = MPCC_PP_SPACE.default_values() | {"v_pref": 3.0, "v_slow": 5.0}
+    assert MPCC_PP_SPACE.to_overrides(values)["r_v_theta_unrevealed"] == 0.0
+
+
+@pytest.mark.unit
+def test_mpcc_pmm_defaults_round_trip_to_the_controllers_parameters():
+    space = MPCC_PMM_SPACE
+    overrides = space.to_overrides(
+        space.unit_to_values(space.values_to_unit(space.default_values()))
+    )
+    params = pmm_default_params(overrides)
+    defaults = pmm_default_params()
+    for name in ("q_nom", "q_wp", "q_lag", "mu"):
+        assert params.weights[name] == pytest.approx(defaults.weights[name])
+    np.testing.assert_allclose(params.weights["r_du"], defaults.weights["r_du"])
+    assert params.a_lat == pytest.approx(defaults.a_lat)
+    assert params.a_brake == pytest.approx(defaults.a_brake)
+    assert params.limits.v_slow == pytest.approx(defaults.limits.v_slow)
+    assert params.collision_weights["w_crash"] == pytest.approx(
+        defaults.collision_weights["w_crash"]
+    )

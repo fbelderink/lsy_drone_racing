@@ -189,3 +189,16 @@ def test_insert_repair_waypoints_crossing_replaces_waypoints_on_it():
     new = insert_repair_waypoints(waypoints, 3, crossing)
     # A single crossing is left, so the path does not run back and forth through the gate
     np.testing.assert_allclose(new, [*crossing, after])
+
+
+@pytest.mark.unit
+def test_repair_waypoint_keeps_the_center_of_a_gate_below_a_stacked_gate():
+    # The upper gate is mounted on the lower one and has no stand in the lower gate's opening
+    lower = np.array([2.0, 0.0, 0.67, 1.0, 0.0, 0.0])
+    upper = np.array([2.0, 0.0, 1.4, 1.0, 0.0, 0.0])
+    gates = np.stack((lower, upper))
+    center = lower[:3]
+    repaired = repair_waypoint(
+        center, gates, FAR_OBSTACLE, np.zeros(1), DRONE_RADIUS, OBSTACLE_RADIUS
+    )
+    np.testing.assert_allclose(repaired, center)

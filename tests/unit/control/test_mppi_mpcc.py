@@ -16,10 +16,14 @@ from lsy_drone_racing.control.mpcc.mppi_mpcc import (
     MPPIMPCC,
     V_THETA_MAX,
     ContouringObjective,
+    ContouringParams,
     collision_cost,
     crash_mask,
     freeze_after_crash,
+    gate_pass_reward,
+    missed_gate_mask,
     mppi_mpcc_update,
+    next_gates,
 )
 from lsy_drone_racing.control.mpcc.path import path_from_reference
 from lsy_drone_racing.control.planner.pmm import DensePathReference
@@ -145,7 +149,7 @@ def test_freeze_after_crash_holds_first_crashed_state():
 
 @pytest.mark.unit
 def test_collision_cost_peaks_at_contact_and_counts_crashed_steps():
-    weights = {"w_obs": 2.0, "obstacle_sigma": 0.1, "w_crash": 100.0}
+    weights = {"w_obs": 2.0, "obstacle_sigma": 0.1, "w_crash": 100.0, "w_gate_pass": 50.0}
     far = collision_cost(jnp.array([10.0]), jnp.array([False]), weights)
     contact = collision_cost(jnp.array([0.0]), jnp.array([False]), weights)
     inside = collision_cost(jnp.array([-0.05]), jnp.array([False]), weights)
@@ -265,6 +269,9 @@ def test_mppi_mpcc_update_runs_with_rollout_model(make_objective: Callable):
         sigma=jnp.array([0.3, 0.3, 0.0, 0.1]),
         sigma_dv_theta=2.0,
         target_ess=0.05,
+        next_gates=jnp.array([[0.0, 0.0, 1.0, 1.0, 0.0, 0.0], [3.0, 0.0, 1.0, 1.0, 0.0, 0.0]]),
+        next_gates_active=jnp.array([True, True]),
+        gate_crossings=True,
     )
     U_new, dv_theta_new, theta_plan, _, _, _, _, vis_pos, _, mean_path = out
 
@@ -276,3 +283,91 @@ def test_mppi_mpcc_update_runs_with_rollout_model(make_objective: Callable):
     assert np.all(np.diff(theta_plan) >= 0)
     # Starting from hover, the drone stays close to its altitude within 0.1 s
     np.testing.assert_allclose(mean_path[:, 2], 1.0, atol=0.05)
+
+
+@pytest.mark.unit
+def test_contouring_params_override_only_their_entries():
+    defaults = ContouringParams()
+    params = ContouringParams.from_overrides(
+        {"q_nom": 300.0, "r_du": [2.0] * 4, "v_slow": 3.0, "a_lat": 15.0, "w_crash": 1000.0}
+    )
+    assert params.weights["q_nom"] == 300.0
+    assert params.weights["r_du"].dtype == defaults.weights["r_du"].dtype
+    assert params.weights["q_lag"] == defaults.weights["q_lag"]
+    assert params.limits == defaults.limits._replace(v_slow=3.0)
+    assert params.a_lat == 15.0
+    assert params.a_brake == defaults.a_brake
+    assert params.collision_weights["w_crash"] == 1000.0
+    assert params.collision_weights["w_obs"] == defaults.collision_weights["w_obs"]
+    with pytest.raises(KeyError, match="horizon"):
+        ContouringParams.from_overrides({"horizon": 10})
+
+
+# Two gates facing +x: the next one at x = 0, the one after it at x = 2
+TWO_GATES = jnp.array([[0.0, 0.0, 1.0, 1.0, 0.0, 0.0], [2.0, 0.0, 1.0, 1.0, 0.0, 0.0]])
+BOTH_ACTIVE = jnp.array([True, True])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("start", "end", "missed"),
+    [
+        ([-1.0, 0.1, 1.0], [1.0, 0.1, 1.0], False),  # Through the opening
+        ([-1.0, 0.5, 1.0], [1.0, 0.5, 1.0], True),  # Beside the opening
+        ([-1.0, 0.0, 1.5], [1.0, 0.0, 1.5], True),  # Above the opening
+        ([1.0, 0.5, 1.0], [-1.0, 0.5, 1.0], False),  # Against the pass direction, around the gate
+        ([-1.0, 2.0, 1.0], [1.0, 2.0, 1.0], False),  # Far beside the gate
+    ],
+)
+def test_missed_gate_mask_flags_crossings_outside_the_opening(
+    start: list[float], end: list[float], missed: bool
+):
+    flags = missed_gate_mask(line(start, end), TWO_GATES[:1], BOTH_ACTIVE[:1])
+    assert bool(flags[-1]) == missed
+    assert not bool(flags[0])
+    if missed:
+        # Step 5 lies on the plane, so the crossing is between steps 4 and 5, flagged from step 5
+        np.testing.assert_array_equal(flags, jnp.arange(11) >= 5)
+
+
+@pytest.mark.unit
+def test_missed_gate_mask_checks_the_second_gate_only_after_the_first():
+    # Through the first gate's opening, then beside the second one: missed
+    through_first = line([-1.0, 0.0, 1.0], [3.0, 0.5, 1.0], 21)
+    assert bool(missed_gate_mask(through_first, TWO_GATES, BOTH_ACTIVE)[-1])
+    # Crossing the second gate's plane beside it without passing the first one does not count
+    second_only = line([1.5, 0.5, 1.0], [2.5, 0.5, 1.0])
+    assert not bool(missed_gate_mask(second_only, TWO_GATES, BOTH_ACTIVE)[-1])
+    # An inactive gate is never checked
+    assert not bool(missed_gate_mask(through_first, TWO_GATES, jnp.array([True, False]))[-1])
+
+
+@pytest.mark.unit
+def test_next_gates_follow_the_sequence_and_end_with_it():
+    obs = {
+        "gates_pos": np.array([[0.0, 0.0, 1.0], [2.0, 0.0, 1.0]]),
+        "gate_sequence": np.array([0, 1]),
+        "gate_sequence_direction": np.array([1, -1]),
+        "n_gates_passed": 1,
+    }
+    gates_normal = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    gates, active = next_gates(obs, gates_normal)
+    np.testing.assert_allclose(gates[0], [2.0, 0.0, 1.0, -1.0, 0.0, 0.0])
+    np.testing.assert_array_equal(active, [True, False])
+
+
+@pytest.mark.unit
+def test_gate_pass_reward_is_higher_for_earlier_passes_and_zero_when_missed():
+    weight = 100.0
+    # Through the first gate's opening between steps 4 and 5 of 10: half the horizon is left
+    late = line([-1.0, 0.1, 1.0], [1.0, 0.1, 1.0])
+    assert float(gate_pass_reward(late, TWO_GATES[:1], BOTH_ACTIVE[:1], weight)) == pytest.approx(
+        60.0
+    )
+    early = line([-0.2, 0.1, 1.0], [1.8, 0.1, 1.0])
+    assert float(gate_pass_reward(early, TWO_GATES[:1], BOTH_ACTIVE[:1], weight)) > 60.0
+    beside = line([-1.0, 0.5, 1.0], [1.0, 0.5, 1.0])
+    assert float(gate_pass_reward(beside, TWO_GATES[:1], BOTH_ACTIVE[:1], weight)) == 0.0
+    # Both gates passed: two rewards
+    both = line([-0.5, 0.0, 1.0], [2.5, 0.0, 1.0], 31)
+    assert float(gate_pass_reward(both, TWO_GATES, BOTH_ACTIVE, weight)) > weight

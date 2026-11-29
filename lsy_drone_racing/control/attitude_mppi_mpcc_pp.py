@@ -1,7 +1,9 @@
 """MPCC++ controller: MPPI (`mpcc/mppi_mpcc.py`) on the MPCC++ cost (`mpcc/cost_pp.py`).
 
 The drone follows a centerline through the gate centers (`planner/centerline.py`) within a tunnel
-that narrows at the gates (`mpcc/corridor.py`).
+that narrows at the gates (`mpcc/corridor.py`). Rollouts that cross the plane of one of the next
+gates outside its opening count as crashed, and passing a gate through its opening is rewarded
+(`mppi_mpcc.gate_crossing_events`).
 """
 
 from __future__ import annotations
@@ -26,9 +28,6 @@ GATE_MARGIN = 0.02
 # where a narrow window only finds a nearby local minimum of the distance. Jumps past a gate are
 # prevented by `CorridorObjective.max_progress`.
 PROGRESS_WINDOW = (0.2, 1.0)
-# Planning steps, 0.8 s at 50 Hz. With 0.5 s, the narrow tunnel at a gate behind a sharp turn
-# comes into view too late to brake; with 1.0 s, the drone often stalls in front of gates.
-HORIZON = 40
 
 if TYPE_CHECKING:
     import numpy as np
@@ -60,8 +59,10 @@ class AttitudeMPPIMPCCPP(Controller):
             carry_window=CARRY_WINDOW,
             gate_margin=GATE_MARGIN,
             progress_window=PROGRESS_WINDOW,
-            horizon=HORIZON,
+            horizon=params.horizon,
             collision_weights=params.collision_weights,
+            gate_crossings=True,
+            sampling=params.sampling,
         )
 
     def compute_control(
@@ -95,5 +96,5 @@ class AttitudeMPPIMPCCPP(Controller):
         return self._mpcc.is_finished(obs)
 
     def render_callback(self, sim: Sim):
-        """Draw the centerline, the tunnel, the sampled rollouts and the mean path."""
+        """Draw the centerline, the sampled rollouts and the mean path."""
         self._mpcc.render(sim)

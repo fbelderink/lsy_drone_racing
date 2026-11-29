@@ -1,14 +1,17 @@
-"""Tune the MPCC++ controller with TuRBO-1 on seeded level-2 episodes.
+"""Tune an MPCC controller with TuRBO-1 on seeded episodes.
 
-Every candidate runs on the same seeds in parallel worker processes; its reward combines the share
-of finished episodes and their mean lap time (see `lsy_drone_racing/tuning/reward.py`). Results are
+`--controller` selects the search space (`lsy_drone_racing/tuning/search_space.py`): "pp" for
+MPCC++ (`attitude_mppi_mpcc_pp.py`), "pmm" for the PMM MPCC (`attitude_mppi_mpcc_pmm.py`). Every
+candidate runs on the same seeds in parallel worker processes; its reward combines the share of
+finished episodes and their mean lap time (see `lsy_drone_racing/tuning/reward.py`). Results are
 appended to `<out>/results.jsonl` after every round, from which `--resume` continues.
 
 Run in the `tune` pixi environment:
 
-    $ python scripts/tune_mpcc_pp.py tune --out tuning_runs/first --workers 20
-    $ python scripts/tune_mpcc_pp.py tune --out tuning_runs/first --resume
-    $ python scripts/tune_mpcc_pp.py check --out tuning_runs/first --top 5
+    $ python scripts/tune_mpcc.py tune --out tuning_runs/first --workers 20
+    $ python scripts/tune_mpcc.py tune --out tuning_runs/first --resume
+    $ python scripts/tune_mpcc.py check --out tuning_runs/first --top 5
+    $ python scripts/tune_mpcc.py tune --controller pmm --config real_track.toml --out ...
 """
 
 from __future__ import annotations
@@ -29,33 +32,36 @@ import torch
 
 from lsy_drone_racing.tuning.episode import run_episode
 from lsy_drone_racing.tuning.reward import EpisodeResult, reward
-from lsy_drone_racing.tuning.search_space import (
-    SEARCH_SPACE,
-    default_values,
-    unit_to_values,
-    values_to_overrides,
-    values_to_unit,
-)
+from lsy_drone_racing.tuning.search_space import SEARCH_SPACES
 from lsy_drone_racing.tuning.turbo import Evaluation, TurboState, next_batch, update_state
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from lsy_drone_racing.tuning.search_space import SearchSpace
+
 logger = logging.getLogger(__name__)
 
-CONTROLLER = "attitude_mppi_mpcc_pp.py"
 # The first nine seeds finish with the untuned controller, seed 29 hits a pole
 TUNING_SEEDS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 29)
 CHECK_SEEDS = tuple(range(40, 60))
+# Workers are replaced after this many episodes: even with `jax.clear_caches` after each episode,
+# a worker's memory grows by a few hundred MB per episode
+EPISODES_PER_WORKER = 4
 
 
 def evaluate(
-    pool: ProcessPoolExecutor, config: str, seeds: Sequence[int], candidates: list[dict]
+    pool: ProcessPoolExecutor,
+    controller: str,
+    config: str,
+    seeds: Sequence[int],
+    candidates: list[dict],
 ) -> list[list[EpisodeResult]]:
     """Run every candidate on every seed in parallel.
 
     Args:
         pool: Worker processes.
+        controller: Controller file name in `lsy_drone_racing/control/`.
         config: Config file name in `config/`.
         seeds: Seeds of the episodes.
         candidates: Controller overrides of every candidate.
@@ -64,7 +70,7 @@ def evaluate(
         The episode results of every candidate, in the order of seeds.
     """
     futures = [
-        [pool.submit(run_episode, config, CONTROLLER, seed, overrides) for seed in seeds]
+        [pool.submit(run_episode, config, controller, seed, overrides) for seed in seeds]
         for overrides in candidates
     ]
     return [[future.result() for future in candidate] for candidate in futures]
@@ -89,7 +95,7 @@ def to_evaluation(record: dict) -> Evaluation:
     return Evaluation(record["run"], tuple(record["x"]), record["reward"], state)
 
 
-def warm_start_record(record: dict, source: str) -> dict:
+def warm_start_record(record: dict, source: str, space: SearchSpace) -> dict:
     """Place a record of another search, possibly over fewer variables, into this search space.
 
     Variables that the other search did not tune had the controller's defaults, so they get those.
@@ -98,25 +104,29 @@ def warm_start_record(record: dict, source: str) -> dict:
     Args:
         record: Record of the other search's `results.jsonl`.
         source: Path of that file, stored in the record.
+        space: This search's space.
 
     Returns:
         The record in this search space.
     """
-    values = default_values() | record["values"]
+    values = space.default_values() | record["values"]
     state = record["state"]
     if state is not None:
-        state = state | {"dim": len(SEARCH_SPACE)}
-    x = values_to_unit(values).tolist()
+        state = state | {"dim": space.dim}
+    x = space.values_to_unit(values).tolist()
     return record | {"x": x, "values": values, "state": state, "warm_start": source}
 
 
 def tune(
     out: str | None = None,
+    controller: str = "pp",
     config: str = "level2.toml",
     seeds: Sequence[int] = TUNING_SEEDS,
     n_candidates: int = 200,
     batch: int = 2,
     n_init: int = 20,
+    turbo_length: float = TurboState.length,
+    turbo_length_min: float = TurboState.length_min,
     workers: int = 20,
     resume: bool = False,
     warm_start: str | None = None,
@@ -128,16 +138,21 @@ def tune(
 
     Args:
         out: Output directory, `tuning_runs/<timestamp>` if None.
+        controller: Search space, a key of `SEARCH_SPACES`.
         config: Config file name in `config/`.
         seeds: Seeds of every candidate's episodes.
         n_candidates: Total number of candidates, including those of earlier sessions.
         batch: Candidates per round.
         n_init: Size of the initial design of every run of TuRBO-1. The first one starts with the
             controller's defaults.
+        turbo_length: Side length of every run's first trust region in the unit cube; 1.6 covers
+            the whole cube.
+        turbo_length_min: Side length below which a run restarts with a new initial design.
         workers: Number of parallel episodes.
         resume: Continue from `<out>/results.jsonl`.
         warm_start: `results.jsonl` of another search to start from, for a new search only.
     """
+    space = SEARCH_SPACES[controller]
     out_dir = Path(out or f"tuning_runs/{datetime.now():%Y%m%d_%H%M%S}")
     log_path = out_dir / "results.jsonl"
     if resume:
@@ -148,24 +163,30 @@ def tune(
         out_dir.mkdir(parents=True, exist_ok=True)
         records = []
         if warm_start is not None:
-            records = [warm_start_record(r, warm_start) for r in read_records(Path(warm_start))]
+            records = [
+                warm_start_record(r, warm_start, space) for r in read_records(Path(warm_start))
+            ]
             assert all(record["seeds"] == list(seeds) for record in records), "Seeds differ"
             with open(log_path, "w") as f:
                 f.writelines(json.dumps(record) + "\n" for record in records)
             logger.info(f"Warm start from {len(records)} evaluations of {warm_start}")
     history = [to_evaluation(record) for record in records]
-    x_default = torch.tensor(values_to_unit(default_values()), dtype=torch.float64)
+    x_default = torch.tensor(space.values_to_unit(space.default_values()), dtype=torch.float64)
 
     # Spawned workers: forked ones would inherit the parent's JAX and torch thread pools
     context = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+    with ProcessPoolExecutor(
+        max_workers=workers, mp_context=context, max_tasks_per_child=EPISODES_PER_WORKER
+    ) as pool:
         while len(history) < n_candidates:
             t_start = time.perf_counter()
-            dim = len(SEARCH_SPACE)
-            X_next, run, state = next_batch(history, dim, n_init, batch, x_default)
+            X_next, run, state = next_batch(
+                history, space.dim, n_init, batch, x_default, turbo_length, turbo_length_min
+            )
             X_next = X_next[: n_candidates - len(history)]
-            values = [unit_to_values(x.numpy()) for x in X_next]
-            results = evaluate(pool, config, seeds, [values_to_overrides(v) for v in values])
+            values = [space.unit_to_values(x.numpy()) for x in X_next]
+            overrides = [space.to_overrides(v) for v in values]
+            results = evaluate(pool, space.controller, config, seeds, overrides)
             rewards = [reward(candidate) for candidate in results]
             if state is not None:
                 state = update_state(state, rewards)
@@ -199,6 +220,7 @@ def tune(
 
 def check(
     out: str,
+    controller: str = "pp",
     config: str = "level2.toml",
     seeds: Sequence[int] = CHECK_SEEDS,
     top: int = 5,
@@ -210,24 +232,28 @@ def check(
 
     Args:
         out: Output directory of `tune`.
+        controller: Search space, a key of `SEARCH_SPACES`.
         config: Config file name in `config/`.
         seeds: Seeds of the episodes.
         top: Number of best candidates to check.
         workers: Number of parallel episodes.
     """
+    space = SEARCH_SPACES[controller]
     out_dir = Path(out)
     records = sorted(read_records(out_dir / "results.jsonl"), key=lambda r: -r["reward"])
-    candidates = [("defaults", default_values())]
+    candidates = [("defaults", space.default_values())]
     # Variables that the search did not tune had the controller's defaults
     candidates += [
-        (f"tuned #{rank + 1}", default_values() | r["values"])
+        (f"tuned #{rank + 1}", space.default_values() | r["values"])
         for rank, r in enumerate(records[:top])
     ]
 
     context = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
-        overrides = [values_to_overrides(values) for _, values in candidates]
-        results = evaluate(pool, config, seeds, overrides)
+    with ProcessPoolExecutor(
+        max_workers=workers, mp_context=context, max_tasks_per_child=EPISODES_PER_WORKER
+    ) as pool:
+        overrides = [space.to_overrides(values) for _, values in candidates]
+        results = evaluate(pool, space.controller, config, seeds, overrides)
 
     with open(out_dir / "check.jsonl", "w") as f:
         for (name, values), candidate in zip(candidates, results, strict=True):

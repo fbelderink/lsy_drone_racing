@@ -20,6 +20,7 @@ from lsy_drone_racing.control.utils.collision import (
     GATE_OUTER_HALF_WIDTH,
     GATE_STAND_HALF_WIDTH,
     gate_contact,
+    gate_contacts,
     obstacle_clearance,
 )
 
@@ -302,10 +303,9 @@ def repair_waypoint(
             return slide_toward_gate(point, gates[corridor[0]], obstacles_pos[:, :2], min_distance)
         push = radius + obstacles_inflation[nearest] + OBSTACLE_PUSH_MARGIN
         return push_out_of_obstacle(point, obstacles_pos[nearest, :2], push)
-    # gate_contact reduces over gates, so check them one by one for the one in contact
-    for gate in gates:
-        if bool(gate_contact(point[None], gate[None], drone_radius + GATE_CHECK_MARGIN)[0]):
-            return push_out_of_gate(point, gate, drone_radius)
+    contacts = gate_contacts(point[None], gates, drone_radius + GATE_CHECK_MARGIN)[0]
+    if np.any(contacts):
+        return push_out_of_gate(point, gates[int(np.argmax(contacts))], drone_radius)
     return point  # Not colliding
 
 

@@ -19,8 +19,9 @@ conventions:
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -50,6 +51,7 @@ from lsy_drone_racing.control.mpcc.path import (
     speed_profile,
 )
 from lsy_drone_racing.control.utils.collision import (
+    GATE_INNER_HALF_WIDTH,
     gate_contact,
     obstacle_clearance,
     obstacle_position_uncertainty,
@@ -57,6 +59,8 @@ from lsy_drone_racing.control.utils.collision import (
 from lsy_drone_racing.control.utils.utils import drone_collision_radius, obstacle_radius
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from crazyflow import Sim
     from jax import Array
     from numpy.typing import NDArray
@@ -96,10 +100,25 @@ COLLISION_WEIGHTS = {
     "w_obs": 30.0,
     "obstacle_sigma": 0.1,  # Decay length in meters of the obstacle cost
     "w_crash": 3000.0,  # Cost per step from the first crash to the end of the horizon
+    # Reward for passing one of the next gates through its opening, see `gate_pass_reward`. Only
+    # used by controllers that check gate crossings (`MPPIMPCC(gate_crossings=True)`).
+    "w_gate_pass": 0.0,
 }
 # Clearance in meters to an obstacle below which a rollout counts as crashed. Without it the
 # optimizer plans to graze poles, and the model's prediction error then turns that into contact.
 OBSTACLE_CRASH_MARGIN = 0.02
+# Distance in meters inside the safety limits (`env.track.safety_limits`) beyond which a rollout
+# counts as crashed. The real environment ends the episode at the limits, and the model's
+# prediction error otherwise carries the drone past them in tight turns next to the limits. The
+# floor keeps no margin, since the drone starts on it.
+POS_LIMIT_MARGIN = 0.05
+# Number of upcoming gates of the sequence whose missed crossings count as crashes, see
+# `missed_gate_mask`. The horizon can reach the gate after the next one, e.g. between stacked gates.
+N_CHECKED_GATES = 2
+# Half-width in meters of the square around a gate's center within which a crossing of its plane
+# outside the opening counts as missing the gate. The plane is infinite, and a path may cross it
+# legitimately far from the gate.
+MISSED_GATE_RADIUS = 1.0
 
 
 def crash_mask(
@@ -143,6 +162,114 @@ def freeze_after_crash(X: Array, crashed: Array) -> Array:
     """
     first_crash = jnp.argmax(crashed)
     return jnp.where(crashed[:, None], X[first_crash], X)
+
+
+def plane_crossings(pos: Array, gate: Array) -> tuple[Array, Array]:
+    """Find the steps in which a trajectory crosses a gate's plane in its pass direction.
+
+    The signed distance to the plane changes from negative to non-negative between two steps, and
+    the crossing point is interpolated linearly between them. Its offset from the gate's center is
+    split along the gate's horizontal axis and the world's z-axis, so the gate's small roll and
+    pitch are ignored, as in `gate_contact`.
+
+    Args:
+        pos: Positions with shape (H + 1, 3).
+        gate: Center and unit pass direction of the gate with shape (6,).
+
+    Returns:
+        - Whether the trajectory crosses the plane between steps i and i + 1, with shape (H,).
+        - Largest absolute in-plane offset in meters of each crossing point from the gate's center,
+          with shape (H,). Meaningless where there is no crossing.
+    """
+    center, direction = gate[:3], gate[3:]
+    signed_distance = (pos - center) @ direction
+    crosses = (signed_distance[:-1] < 0) & (signed_distance[1:] >= 0)
+    # Fraction of the step at which the plane is crossed; the guard only matters without a crossing
+    step_change = signed_distance[:-1] - signed_distance[1:]
+    fraction = signed_distance[:-1] / jnp.where(crosses, step_change, 1.0)
+    offset = pos[:-1] + fraction[:, None] * (pos[1:] - pos[:-1]) - center
+    horizontal_axis = jnp.cross(direction, jnp.array([0.0, 0.0, 1.0]))
+    horizontal_axis = horizontal_axis / jnp.linalg.norm(horizontal_axis)
+    in_plane = jnp.maximum(jnp.abs(offset @ horizontal_axis), jnp.abs(offset[:, 2]))
+    return crosses, in_plane
+
+
+def gate_crossing_events(pos: Array, next_gates: Array, active: Array) -> tuple[Array, Array]:
+    """Find where a trajectory misses or passes the next gates.
+
+    Missing a gate means crossing its plane in its pass direction outside its opening, within
+    MISSED_GATE_RADIUS of its center; passing it means crossing the plane in its pass direction
+    through the opening. Crossings against the pass direction do not count, so a trajectory may
+    fly around a gate to its approach side. A gate after the next one is only checked after the
+    trajectory has passed the gate before it: until then, the drone may still have to cross its
+    plane elsewhere.
+
+    Args:
+        pos: Positions with shape (H + 1, 3).
+        next_gates: Center and unit pass direction of the next gates in their order, with shape
+            (n, 6).
+        active: Whether each of the next gates exists, with shape (n,). The sequence may end.
+
+    Returns:
+        - Whether a gate is missed between steps i and i + 1, with shape (H,).
+        - Index i of the step after which each gate is passed, H if it is not, with shape (n,).
+    """
+    horizon = pos.shape[0] - 1
+    step = jnp.arange(horizon)
+    missed = jnp.zeros(horizon, dtype=bool)
+    pass_index = []
+    # Crossings from this index on count for the current gate
+    first_checked = jnp.int32(0)
+    for gate, gate_active in zip(next_gates, active):
+        crosses, in_plane = plane_crossings(pos, gate)
+        checked = crosses & (step >= first_checked) & gate_active
+        through_opening = checked & (in_plane < GATE_INNER_HALF_WIDTH)
+        missed |= checked & ~through_opening & (in_plane < MISSED_GATE_RADIUS)
+        passed_at = jnp.where(jnp.any(through_opening), jnp.argmax(through_opening), horizon)
+        pass_index.append(passed_at)
+        # The next gate counts after this gate is passed, never if it is not passed
+        first_checked = passed_at + 1
+    return missed, jnp.stack(pass_index)
+
+
+def missed_gate_mask(pos: Array, next_gates: Array, active: Array) -> Array:
+    """Flag every step from the first time a trajectory misses one of the next gates.
+
+    See `gate_crossing_events` for what counts as missing a gate.
+
+    Args:
+        pos: Positions with shape (H + 1, 3).
+        next_gates: Center and unit pass direction of the next gates in their order, with shape
+            (n, 6).
+        active: Whether each of the next gates exists, with shape (n,).
+
+    Returns:
+        Flags with shape (H + 1,), True from the step after the missed crossing to the end.
+    """
+    missed, _ = gate_crossing_events(pos, next_gates, active)
+    return jnp.cumsum(jnp.concatenate((jnp.array([False]), missed))) > 0
+
+
+def gate_pass_reward(pos: Array, next_gates: Array, active: Array, weight: float) -> Array:
+    """Reward for passing the next gates through their openings, see `gate_crossing_events`.
+
+    Each pass earns the weight times the fraction of the horizon left after it, so passing sooner
+    earns more. A flat reward would rate a pass at the end of the horizon as high as one at its
+    start.
+
+    Args:
+        pos: Positions with shape (H + 1, 3).
+        next_gates: Center and unit pass direction of the next gates in their order, with shape
+            (n, 6).
+        active: Whether each of the next gates exists, with shape (n,).
+        weight: Reward for passing a gate right at the start of the horizon.
+
+    Returns:
+        The scalar reward, zero if no gate is passed.
+    """
+    horizon = pos.shape[0] - 1
+    _, pass_index = gate_crossing_events(pos, next_gates, active)
+    return weight * jnp.sum((horizon - pass_index) / horizon)
 
 
 def collision_cost(clearance: Array, crashed: Array, weights: dict) -> Array:
@@ -243,6 +370,9 @@ def mppi_mpcc_update(
     sigma_dv_theta: float,
     target_ess: float,
     collision_weights: dict,
+    next_gates: Array,
+    next_gates_active: Array,
+    gate_crossings: bool = False,
 ) -> tuple[Array, ...]:
     """Perform one MPPI iteration on the MPCC cost.
 
@@ -280,6 +410,12 @@ def mppi_mpcc_update(
         sigma_dv_theta: Standard deviation of the progress acceleration noise.
         target_ess: Desired effective sample size as a fraction of n_samples.
         collision_weights: Obstacle and crash cost weights, see `COLLISION_WEIGHTS`.
+        next_gates: Center and unit pass direction of the next N_CHECKED_GATES gates of the
+            sequence with shape (N_CHECKED_GATES, 6), see `missed_gate_mask`.
+        next_gates_active: Whether each of next_gates exists with shape (N_CHECKED_GATES,).
+        gate_crossings: Whether missing one of next_gates counts as a crash and passing one
+            earns collision_weights["w_gate_pass"], see `gate_crossing_events`. A compile-time
+            constant, so the update of controllers without the check is unchanged.
 
     Returns:
         - U_new: The updated command sequence with shape (H, 4).
@@ -327,11 +463,19 @@ def mppi_mpcc_update(
             pos_limits,
             drone_radius + gate_margin,
         )
+        if gate_crossings:
+            crashed = crashed | missed_gate_mask(X[:, :3], next_gates, next_gates_active)
         # A crashed rollout stays where it crashed and earns no progress from then on
         X = freeze_after_crash(X, crashed)
         clearance = obstacle_clearance(X[:, :3], obstacles_pos, obstacles_inflation, radius)
         contouring = cost_fn(X, U, u_prev, theta, v_theta * ~crashed, dv_theta, path, cost_inputs)
-        return contouring + collision_cost(clearance, crashed, collision_weights)
+        cost = contouring + collision_cost(clearance, crashed, collision_weights)
+        if gate_crossings:
+            # From the frozen trajectory, so a pass after a crash earns nothing
+            cost -= gate_pass_reward(
+                X[:, :3], next_gates, next_gates_active, collision_weights["w_gate_pass"]
+            )
+        return cost
 
     costs = jax.vmap(rollout_cost)(rollouts, sampled_actions, theta, v_theta, dv_theta)
 
@@ -365,9 +509,24 @@ def mppi_mpcc_update(
     )
 
 
-def path_speed_profile(path: ArcLengthPath) -> Array:
-    """Speed profile of a path with this module's limits, see `mpcc/path.speed_profile`."""
-    return speed_profile(path, A_LAT_MAX, A_BRAKE, V_THETA_MAX, CURVATURE_DS)
+def path_speed_profile(
+    path: ArcLengthPath,
+    a_lat: float = A_LAT_MAX,
+    a_brake: float = A_BRAKE,
+    v_max: float = V_THETA_MAX,
+) -> Array:
+    """Speed profile of a path, see `mpcc/path.speed_profile`.
+
+    Args:
+        path: The path, sampled on a uniform grid.
+        a_lat: Sideways acceleration in m/s^2 allowed in turns.
+        a_brake: Deceleration in m/s^2 allowed before turns.
+        v_max: Speed limit in m/s on straight parts.
+
+    Returns:
+        The speed limits in m/s with the shape (N,) of the path's grid.
+    """
+    return speed_profile(path, a_lat, a_brake, v_max, CURVATURE_DS)
 
 
 class CostFunction(Protocol):
@@ -434,15 +593,74 @@ class MPCCObjective(Protocol):
         ...
 
 
-class ContouringObjective:
-    """The MPCC cost of `mpcc/cost.py` with the progress limits and speed profile of this module."""
+@dataclass(frozen=True)
+class ContouringParams:
+    """Tunable parameters of `ContouringObjective`, by default the module's constants.
 
-    limits = ProgressLimits(
+    Attributes:
+        weights: Cost weights, see `mpcc/cost.MPCC_WEIGHTS`.
+        limits: Limits of the progress states.
+        a_lat: Sideways acceleration in m/s^2 of the speed profile in turns, see `A_LAT_MAX`.
+        a_brake: Deceleration in m/s^2 of the speed profile before turns, see `A_BRAKE`.
+        collision_weights: Obstacle and crash cost weights, see `COLLISION_WEIGHTS`.
+    """
+
+    weights: dict = field(default_factory=lambda: dict(MPCC_WEIGHTS))
+    limits: ProgressLimits = ProgressLimits(
         v_max=V_THETA_MAX, dv_max=DV_THETA_MAX, v_slow=V_THETA_SLOW, slack=V_THETA_SLACK
     )
+    a_lat: float = A_LAT_MAX
+    a_brake: float = A_BRAKE
+    collision_weights: dict = field(default_factory=lambda: dict(COLLISION_WEIGHTS))
 
-    def __init__(self):
-        """Initialize the objective without a path."""
+    @classmethod
+    def from_overrides(cls, overrides: Mapping[str, Any]) -> ContouringParams:
+        """The default parameters with some of them replaced.
+
+        The cost weights keep the types of the defaults, so that new values do not recompile the
+        jitted MPPI update. The collision weights are compile-time constants of `MPPIMPCC`.
+
+        Args:
+            overrides: New values by name: any key of `MPCC_WEIGHTS` ("r_du" as a sequence of 4
+                values), any field of `ProgressLimits`, "a_lat", "a_brake", "w_obs", "w_crash" and
+                "w_gate_pass".
+
+        Returns:
+            The parameters.
+
+        Raises:
+            KeyError: If a name is none of the above.
+        """
+        defaults = cls()
+        weights, collision_weights = dict(defaults.weights), dict(defaults.collision_weights)
+        limits, speed_profile_args = defaults.limits, {}
+        for name, value in overrides.items():
+            if name in ("w_obs", "w_crash", "w_gate_pass"):
+                collision_weights[name] = float(value)
+            elif name in ("a_lat", "a_brake"):
+                speed_profile_args[name] = float(value)
+            elif name in ProgressLimits._fields:
+                limits = limits._replace(**{name: float(value)})
+            elif name == "r_du":
+                weights["r_du"] = jnp.asarray(value, dtype=MPCC_WEIGHTS["r_du"].dtype)
+            elif name in weights:
+                weights[name] = float(value)
+            else:
+                raise KeyError(f"Unknown MPCC parameter: {name}")
+        return cls(weights, limits, collision_weights=collision_weights, **speed_profile_args)
+
+
+class ContouringObjective:
+    """The MPCC cost of `mpcc/cost.py` with progress limits and a speed profile."""
+
+    def __init__(self, params: ContouringParams | None = None):
+        """Initialize the objective without a path.
+
+        Args:
+            params: Weights, progress limits and speed profile, the defaults if None.
+        """
+        self._params = ContouringParams() if params is None else params
+        self.limits = self._params.limits
         self.speed_limit = None
 
     @staticmethod
@@ -471,11 +689,14 @@ class ContouringObjective:
 
     def on_new_path(self, path: ArcLengthPath):
         """Compute the path's speed profile."""
-        self.speed_limit = path_speed_profile(path)
+        params = self._params
+        self.speed_limit = path_speed_profile(
+            path, params.a_lat, params.a_brake, params.limits.v_max
+        )
 
     def cost_inputs(self, obs: dict[str, NDArray[np.floating]]) -> dict:
         """Gate positions, for the higher contour weight near gates, and the weights."""
-        return {"gates_pos": jnp.asarray(obs["gates_pos"]), "weights": MPCC_WEIGHTS}
+        return {"gates_pos": jnp.asarray(obs["gates_pos"]), "weights": self._params.weights}
 
     def max_progress(self, obs: dict[str, NDArray[np.floating]]) -> float:
         """No bound on the measured progress."""
@@ -483,6 +704,64 @@ class ContouringObjective:
 
     def render(self, sim: Sim):
         """Nothing to draw beyond the path."""
+
+
+def next_gates(
+    obs: dict[str, NDArray[np.floating]], gates_normal: NDArray[np.floating]
+) -> tuple[Array, Array]:
+    """The next N_CHECKED_GATES gates of the sequence, as `gate_crossing_events` takes them.
+
+    Args:
+        obs: The current observation of the environment.
+        gates_normal: Normal of every gate with shape (n_gates, 3).
+
+    Returns:
+        - Center and unit pass direction of each gate with shape (N_CHECKED_GATES, 6), zeros past
+          the end of the sequence.
+        - Whether each gate exists with shape (N_CHECKED_GATES,).
+    """
+    gates = np.zeros((N_CHECKED_GATES, 6))
+    active = np.zeros(N_CHECKED_GATES, dtype=bool)
+    n_passed = int(obs["n_gates_passed"])
+    for k in range(N_CHECKED_GATES):
+        index = n_passed + k
+        if index >= len(obs["gate_sequence"]):
+            break
+        gate = int(obs["gate_sequence"][index])
+        direction = gates_normal[gate] * obs["gate_sequence_direction"][index]
+        gates[k] = np.concatenate((obs["gates_pos"][gate], direction))
+        active[k] = True
+    # Unused entries get a valid direction, so the plane's axes stay defined
+    gates[~active, 3] = 1.0
+    return jnp.asarray(gates, dtype=jnp.float32), jnp.asarray(active)
+
+
+@dataclass(frozen=True)
+class SamplingParams:
+    """How `MPPIMPCC` samples the command and progress sequences.
+
+    Attributes:
+        n_samples: Number of sampled sequences per control step.
+        sigma_roll_pitch: Standard deviation of the roll and pitch command noise in rad.
+        sigma_thrust: Standard deviation of the collective thrust command noise in N.
+        sigma_dv_theta: Standard deviation of the progress acceleration noise in m/s^2.
+        target_ess: Desired effective sample size as a fraction of n_samples, which sets the
+            softmin temperature, see `attitude_mppi.adaptive_lambda`.
+    """
+
+    n_samples: int = 2048
+    sigma_roll_pitch: float = 0.3
+    sigma_thrust: float = 0.1
+    sigma_dv_theta: float = 2.0
+    target_ess: float = 0.05
+
+    @property
+    def sigma(self) -> Array:
+        """Command noise per channel (roll, pitch, yaw, thrust) with shape (4,).
+
+        The yaw is not sampled: all samples keep the nominal yaw command.
+        """
+        return jnp.array([self.sigma_roll_pitch, self.sigma_roll_pitch, 0.0, self.sigma_thrust])
 
 
 class MPPIMPCC:
@@ -502,6 +781,8 @@ class MPPIMPCC:
         progress_window: tuple[float, float] = PROGRESS_WINDOW,
         horizon: int = 25,
         collision_weights: dict = COLLISION_WEIGHTS,
+        gate_crossings: bool = False,
+        sampling: SamplingParams = SamplingParams(),
     ):
         """Initialize the optimizer and compile the update.
 
@@ -521,15 +802,18 @@ class MPPIMPCC:
                 which the drone's progress is measured every step.
             horizon: Number of planning steps of length 1 / config.env.freq.
             collision_weights: Obstacle and crash cost weights, see `COLLISION_WEIGHTS`.
+            gate_crossings: Whether crossing the plane of one of the next gates outside its
+                opening counts as a crash in the rollouts, and passing it through the opening
+                earns collision_weights["w_gate_pass"], see `gate_crossing_events`.
+            sampling: Number of samples and noise levels of the MPPI update.
         """
         self._dt = 1 / config.env.freq
         self._horizon = horizon
         self._progress_window = progress_window
-        self._n_samples = 2048  # sampled sequences per step
-        # Noise std per channel: roll, pitch, yaw, thrust
-        self._sigma = jnp.array([0.15, 0.15, 0.0, 0.05]) * 2.0
-        self._sigma_dv_theta = 2.0  # noise std of the progress acceleration in m/s^2
-        self._target_ess = 0.05  # fraction of samples that should effectively contribute
+        self._n_samples = sampling.n_samples
+        self._sigma = sampling.sigma
+        self._sigma_dv_theta = sampling.sigma_dv_theta
+        self._target_ess = sampling.target_ess
         self._params = load_params(Dynamics.so_rpy_rotor_drag, config.sim.drone)
         self._disc = discretize(self._params, np.full(self._horizon, self._dt))
         # The thrust is not observed, so it is estimated by passing the commands through the lag.
@@ -542,7 +826,13 @@ class MPPIMPCC:
         )
 
         limits = config.env.track.safety_limits
-        self._pos_limits = jnp.array([limits.pos_limit_low, limits.pos_limit_high])
+        margin_low = np.array([POS_LIMIT_MARGIN, POS_LIMIT_MARGIN, 0.0])
+        self._pos_limits = jnp.array(
+            [
+                np.asarray(limits.pos_limit_low) + margin_low,
+                np.asarray(limits.pos_limit_high) - POS_LIMIT_MARGIN,
+            ]
+        )
         self._drone_radius = jnp.float32(drone_collision_radius(config.sim.drone))
         self._gate_margin = jnp.float32(gate_margin)
         self._carry_window = carry_window
@@ -559,7 +849,9 @@ class MPPIMPCC:
         # The collision weights are compile-time constants: as traced inputs, they change the
         # rounding of the costs, and the closed loop amplifies that to different flights
         self._update = jax.jit(
-            partial(mppi_mpcc_update, collision_weights=collision_weights),
+            partial(
+                mppi_mpcc_update, collision_weights=collision_weights, gate_crossings=gate_crossings
+            ),
             static_argnames=("n_samples", "cost_fn"),
         )
         self._key = jax.random.key(0)
@@ -588,6 +880,7 @@ class MPPIMPCC:
         """Run one MPPI iteration from the current observation."""
         # The gate normal is the gate's local x-axis in the world frame
         gates_normal = R.from_quat(obs["gates_quat"]).apply([1, 0, 0])
+        gates, gates_active = next_gates(obs, gates_normal)
         return self._update(
             key,
             self._state(obs),
@@ -619,6 +912,8 @@ class MPPIMPCC:
             self._sigma,
             self._sigma_dv_theta,
             self._target_ess,
+            next_gates=gates,
+            next_gates_active=gates_active,
         )
 
     def _replace_path(self, obs: dict[str, NDArray[np.floating]]):

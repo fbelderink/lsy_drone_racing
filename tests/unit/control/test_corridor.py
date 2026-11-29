@@ -8,7 +8,6 @@ from scipy.spatial.transform import Rotation as R
 
 from lsy_drone_racing.control.mpcc.corridor import (
     tunnel_barrier,
-    tunnel_corners,
     tunnel_frame,
     tunnel_half_width_profile,
 )
@@ -177,17 +176,6 @@ def test_tunnel_barrier_values():
     assert tunnel_barrier(zero, zero, w, alpha) < 1e-3
     np.testing.assert_allclose(tunnel_barrier(w, zero, w, alpha), np.log(2.0), atol=1e-3)
     np.testing.assert_allclose(tunnel_barrier(zero, -0.2, w, alpha), 10.0, atol=1e-3)
-
-
-@pytest.mark.unit
-def test_tunnel_corners_span_square():
-    positions = jnp.array([[0.0, 0.0, 1.0]])
-    corners = tunnel_corners(positions, jnp.array([[1.0, 0.0, 0.0]]), jnp.array([0.2]))
-    expected = [[0.2, 1.2], [-0.2, 1.2], [-0.2, 0.8], [0.2, 0.8]]
-    np.testing.assert_allclose(np.abs(corners[:, 0, 1]), 0.2, atol=1e-6)
-    np.testing.assert_allclose(
-        np.sort(corners[:, 0, 1:], axis=0), np.sort(np.array(expected), axis=0), atol=1e-6
-    )
 
 
 def cost_inputs(half_width: float = 1.0, **weights: float) -> dict:

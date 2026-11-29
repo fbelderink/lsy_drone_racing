@@ -26,7 +26,7 @@ def test_mpcc_pp_collision_weights_differ_only_in_tuned_entries():
     assert COLLISION_WEIGHTS["w_obs"] == 30.0
     assert COLLISION_WEIGHTS["w_crash"] == 3000.0
     assert MPCC_PP_COLLISION_WEIGHTS.keys() == COLLISION_WEIGHTS.keys()
-    for name in COLLISION_WEIGHTS.keys() - {"w_obs", "w_crash"}:
+    for name in COLLISION_WEIGHTS.keys() - {"w_obs", "w_crash", "w_gate_pass"}:
         assert MPCC_PP_COLLISION_WEIGHTS[name] == COLLISION_WEIGHTS[name]
 
 
@@ -57,5 +57,17 @@ def test_override_replaces_only_its_key():
 
 @pytest.mark.unit
 def test_unknown_override_raises():
-    with pytest.raises(KeyError, match="horizon"):
-        MPCCPPParams.from_overrides({"horizon": 30})
+    with pytest.raises(KeyError, match="not_a_parameter"):
+        MPCCPPParams.from_overrides({"not_a_parameter": 30})
+
+
+@pytest.mark.unit
+def test_horizon_and_sampling_overrides_round_counts():
+    params = MPCCPPParams.from_overrides(
+        {"horizon": 36.6, "n_samples": 3000.4, "sigma_roll_pitch": 0.5, "target_ess": 0.1}
+    )
+    assert params.horizon == 37
+    assert params.sampling.n_samples == 3000
+    assert params.sampling.sigma_roll_pitch == 0.5
+    assert params.sampling.target_ess == 0.1
+    assert params.sampling.sigma_thrust == MPCCPPParams().sampling.sigma_thrust

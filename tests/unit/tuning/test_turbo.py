@@ -137,3 +137,14 @@ def test_next_batch_restarts_with_new_design():
     assert run == 1 and state is None
     torch.testing.assert_close(x_next, initial_design(DIM, 4, seed=1)[:2])
     assert not np.allclose(x_next[0].numpy(), x_default.numpy())
+
+
+@pytest.mark.unit
+def test_next_batch_starts_trust_region_with_given_lengths():
+    x_default = torch.tensor([0.25, 0.25], dtype=torch.float64)
+    history = evaluations(0, initial_design(DIM, 6, seed=0))
+    _, _, state = next_batch(
+        history, DIM, n_init=6, batch_size=2, x_default=x_default, length=1.6, length_min=0.05
+    )
+    assert state.length == 1.6
+    assert state.length_min == 0.05
