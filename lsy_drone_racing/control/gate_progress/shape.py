@@ -1,0 +1,57 @@
+"""Shape functions h of the dense gate progress, see `gate_progress/progress.py`.
+
+Each function takes the normalized distance r = d / L of a drone position to the next gate, where d
+is its distance to the gate's center and L the distance from the previous gate's center (or the
+start position) to the next gate's center. All three are 1 at the gate (r = 0) and fall with r.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import jax.numpy as jnp
+
+if TYPE_CHECKING:
+    from jax import Array
+
+
+def linear_shape(r: Array, param: float) -> Array:
+    """Linear shape h = 1 - r, which is 0 at the previous gate and negative beyond it.
+
+    Args:
+        r: Normalized distances to the next gate with shape (...,).
+        param: Unused, for the same signature as the other shapes.
+
+    Returns:
+        The shape values with shape (...,).
+    """
+    return 1.0 - r
+
+
+def cauchy_shape(r: Array, a: float) -> Array:
+    """Cauchy shape h = 1 / (1 + (a r)^2), which is 1 / (1 + a^2) at the previous gate.
+
+    Args:
+        r: Normalized distances to the next gate with shape (...,).
+        a: Sharpness, > 1. Larger values concentrate the reward closer to the gate.
+
+    Returns:
+        The shape values with shape (...,).
+    """
+    return 1.0 / (1.0 + (a * r) ** 2)
+
+
+def gaussian_shape(r: Array, b: float) -> Array:
+    """Gaussian shape h = exp(-(b r)^2), which is exp(-b^2) at the previous gate.
+
+    Args:
+        r: Normalized distances to the next gate with shape (...,).
+        b: Sharpness, > 1. Larger values concentrate the reward closer to the gate.
+
+    Returns:
+        The shape values with shape (...,).
+    """
+    return jnp.exp(-((b * r) ** 2))
+
+
+SHAPES = {"linear": linear_shape, "cauchy": cauchy_shape, "gauss": gaussian_shape}
