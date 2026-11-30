@@ -17,6 +17,11 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
+from lsy_drone_racing.control.gate_progress.objective import (
+    BARE_TRACKING_SCALE,
+    TRACKING_WEIGHTS,
+    W_GATE_PROGRESS,
+)
 from lsy_drone_racing.control.mpcc.cost_pp import MPCCPPParams
 
 if TYPE_CHECKING:
@@ -276,5 +281,51 @@ MPCC_PMM_SPACE = SearchSpace(
     "attitude_mppi_mpcc_pmm.py", MPCC_PMM_BOUNDS, mpcc_pmm_overrides, mpcc_pmm_default_values
 )
 
+# MPCC++ search variables that the gate progress search leaves at the MPCC++ defaults: the tracking
+# weights are set through tracking_scale instead, and the sparse gate pass reward is turned off
+GP_UNTUNED = (*TRACKING_WEIGHTS, "w_gate_pass")
+
+GP_BOUNDS = tuple(bound for bound in MPCC_PP_BOUNDS if bound.name not in GP_UNTUNED) + (
+    Bound("w_gate_progress", 30.0, 3000.0, log=True),  # Reward per unit of gate progress
+    # Factor on the MPCC++ lag and contour weights, below 1 so that the gate progress leads
+    Bound("tracking_scale", 0.01, 0.3, log=True),
+)
+
+
+def gp_overrides(values: dict[str, float]) -> dict:
+    """Convert the gate progress search variables to overrides, see `GateProgressParams`.
+
+    The MPCC++ variables are converted as in `mpcc_pp_overrides`; those in GP_UNTUNED are left out,
+    so they keep the MPCC++ defaults.
+
+    Args:
+        values: The search variables by name.
+
+    Returns:
+        The overrides by name, JSON-serializable.
+    """
+    pp_overrides = mpcc_pp_overrides(mpcc_pp_default_values() | values)
+    overrides = {name: v for name, v in pp_overrides.items() if name not in GP_UNTUNED}
+    overrides |= {
+        "w_gate_progress": values["w_gate_progress"],
+        "tracking_scale": values["tracking_scale"],
+    }
+    return overrides
+
+
+def gp_default_values() -> dict[str, float]:
+    """The gate progress search variables of the bare gate progress controllers' defaults.
+
+    Returns:
+        The search variables by name.
+    """
+    pp_values = mpcc_pp_default_values()
+    values = {name: v for name, v in pp_values.items() if name not in GP_UNTUNED}
+    values |= {"w_gate_progress": W_GATE_PROGRESS, "tracking_scale": BARE_TRACKING_SCALE}
+    return values
+
+
+GP_LINEAR_SPACE = SearchSpace("attitude_gp_linear.py", GP_BOUNDS, gp_overrides, gp_default_values)
+
 # Search spaces by the name the tuning script takes
-SEARCH_SPACES = {"pp": MPCC_PP_SPACE, "pmm": MPCC_PMM_SPACE}
+SEARCH_SPACES = {"pp": MPCC_PP_SPACE, "pmm": MPCC_PMM_SPACE, "gp_linear": GP_LINEAR_SPACE}

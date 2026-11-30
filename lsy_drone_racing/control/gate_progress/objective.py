@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from lsy_drone_racing.control.mpcc.path import ArcLengthPath
     from lsy_drone_racing.control.planner.centerline import CenterlinePlanner
 
-W_GATE_PROGRESS = 30.0  # Reward per unit of gate progress and state
+W_GATE_PROGRESS = 100.0  # Reward per unit of gate progress and state
 SHAPE_A = 3.0  # Sharpness of the Cauchy shape, h = 0.1 at the previous gate
 SHAPE_B = 2.0  # Sharpness of the Gaussian shape, h = 0.02 at the previous gate
 # Factor on the lag and contour weights of the controllers that mainly follow the gate progress
