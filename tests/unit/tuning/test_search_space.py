@@ -4,12 +4,14 @@ import numpy as np
 import pytest
 
 from lsy_drone_racing.control.attitude_gp_linear import TUNED_OVERRIDES as GP_LINEAR_OVERRIDES
+from lsy_drone_racing.control.attitude_gp_rational import TUNED_OVERRIDES as GP_RATIONAL_OVERRIDES
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.gate_progress.objective import BARE_TRACKING_SCALE, GateProgressParams
 from lsy_drone_racing.control.mpcc.cost_pp import MPCCPPParams
 from lsy_drone_racing.tuning.search_space import (
     GP_CAUCHY_SPACE,
     GP_LINEAR_SPACE,
+    GP_RATIONAL_SPACE,
     MPCC_PMM_SPACE,
     MPCC_PP_SPACE,
     SEARCH_SPACES,
@@ -108,15 +110,23 @@ def test_mpcc_pmm_defaults_round_trip_to_the_controllers_parameters():
 
 
 @pytest.mark.unit
-def test_gp_defaults_round_trip_to_the_controllers_tuned_defaults():
-    space = GP_LINEAR_SPACE
+@pytest.mark.parametrize(
+    ("space", "tuned_overrides", "shape"),
+    [
+        (GP_LINEAR_SPACE, GP_LINEAR_OVERRIDES, "linear"),
+        (GP_RATIONAL_SPACE, GP_RATIONAL_OVERRIDES, "rational"),
+    ],
+)
+def test_gp_defaults_round_trip_to_the_controllers_tuned_defaults(
+    space: SearchSpace, tuned_overrides: dict, shape: str
+):
     overrides = space.to_overrides(
         space.unit_to_values(space.values_to_unit(space.default_values()))
     )
     # The tracking weights and the sparse gate pass reward are not overridden
     assert not {"q_lag", "q_contour_h", "q_contour_v", "w_gate_pass"} & overrides.keys()
-    params = GateProgressParams.from_overrides(overrides, "linear", 1.0)
-    defaults = GateProgressParams.from_overrides(GP_LINEAR_OVERRIDES, "linear", BARE_TRACKING_SCALE)
+    params = GateProgressParams.from_overrides(overrides, shape, 1.0)
+    defaults = GateProgressParams.from_overrides(tuned_overrides, shape, BARE_TRACKING_SCALE)
     assert params.w_gate_progress == pytest.approx(defaults.w_gate_progress)
     assert params.tracking_scale == pytest.approx(defaults.tracking_scale)
     for name in ("q_lag", "q_contour_h", "q_contour_v", "q_rates_rp", "mu", "r_v_theta"):

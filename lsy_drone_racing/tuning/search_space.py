@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lsy_drone_racing.control.attitude_gp_linear import TUNED_OVERRIDES as GP_LINEAR_OVERRIDES
+from lsy_drone_racing.control.attitude_gp_rational import TUNED_OVERRIDES as GP_RATIONAL_OVERRIDES
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.gate_progress.objective import (
     BARE_TRACKING_SCALE,
@@ -333,18 +334,24 @@ def gp_values(params: GateProgressParams) -> dict[str, float]:
     return values
 
 
-def gp_linear_default_values() -> dict[str, float]:
-    """The gate progress search variables of `attitude_gp_linear.py`'s defaults.
+def gp_tuned_default_values(overrides: dict, shape: str) -> dict[str, float]:
+    """The search variables of a bare gate progress controller with tuned overrides.
+
+    Args:
+        overrides: The controller's `TUNED_OVERRIDES`.
+        shape: Name of the controller's shape function, which has no parameter.
 
     Returns:
         The search variables by name.
     """
-    params = GateProgressParams.from_overrides(GP_LINEAR_OVERRIDES, "linear", BARE_TRACKING_SCALE)
-    return gp_values(params)
+    return gp_values(GateProgressParams.from_overrides(overrides, shape, BARE_TRACKING_SCALE))
 
 
 GP_LINEAR_SPACE = SearchSpace(
-    "attitude_gp_linear.py", GP_BOUNDS, gp_overrides, gp_linear_default_values
+    "attitude_gp_linear.py",
+    GP_BOUNDS,
+    gp_overrides,
+    partial(gp_tuned_default_values, GP_LINEAR_OVERRIDES, "linear"),
 )
 
 # The Cauchy shape adds its sharpness a, which sets h = 1 / (1 + a^2) at the previous gate
@@ -394,7 +401,7 @@ GP_RATIONAL_SPACE = SearchSpace(
     "attitude_gp_rational.py",
     GP_BOUNDS,
     gp_overrides,
-    partial(gp_untuned_default_values, "rational"),
+    partial(gp_tuned_default_values, GP_RATIONAL_OVERRIDES, "rational"),
 )
 GP_RATIONAL_CLIPPED_SPACE = SearchSpace(
     "attitude_gp_rational_clipped.py",
