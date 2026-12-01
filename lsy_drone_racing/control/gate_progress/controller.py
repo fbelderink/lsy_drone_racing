@@ -31,12 +31,14 @@ if TYPE_CHECKING:
 class GateProgressController(Controller):
     """MPPI on the MPCC++ cost plus the dense gate progress reward.
 
-    Subclasses set SHAPE (a key of `gate_progress.shape.SHAPES`) and TRACKING_SCALE (factor on the
-    lag and contour weights).
+    Subclasses set SHAPE (a key of `gate_progress.shape.SHAPES`), TRACKING_SCALE (factor on the
+    lag and contour weights) and optionally TUNED_OVERRIDES (parameters by name that replace the
+    defaults, see `GateProgressParams.from_overrides`).
     """
 
     SHAPE: str
     TRACKING_SCALE: float
+    TUNED_OVERRIDES: dict = {}
 
     def __init__(self, obs: dict[str, NDArray[np.floating]], info: dict, config: dict):
         """Initialize the controller.
@@ -45,13 +47,13 @@ class GateProgressController(Controller):
             obs: The initial observation of the environment's state.
             info: Additional environment information from the reset.
             config: The race configuration. An optional `config.controller.params` overrides
-                parameters by name, see `GateProgressParams.from_overrides`. Only tuning scripts
-                set it, in memory.
+                parameters by name after TUNED_OVERRIDES, see `GateProgressParams.from_overrides`.
+                Only tuning scripts set it, in memory.
         """
         super().__init__(obs, info, config)
-        params = GateProgressParams.from_overrides(
-            config.controller.get("params", {}), self.SHAPE, self.TRACKING_SCALE
-        )
+        # The config turns a params dict into a ConfigDict
+        overrides = self.TUNED_OVERRIDES | dict(config.controller.get("params", {}))
+        params = GateProgressParams.from_overrides(overrides, self.SHAPE, self.TRACKING_SCALE)
         planner = CenterlinePlanner(obs, config)
         self._mpcc = MPPIMPCC(
             obs,

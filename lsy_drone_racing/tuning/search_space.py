@@ -16,11 +16,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from lsy_drone_racing.control.attitude_gp_linear import TUNED_OVERRIDES as GP_LINEAR_OVERRIDES
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.gate_progress.objective import (
     BARE_TRACKING_SCALE,
     TRACKING_WEIGHTS,
-    W_GATE_PROGRESS,
+    GateProgressParams,
 )
 from lsy_drone_racing.control.mpcc.cost_pp import MPCCPPParams
 
@@ -172,13 +173,16 @@ def mpcc_pp_overrides(values: dict[str, float]) -> dict:
     return overrides
 
 
-def mpcc_pp_default_values() -> dict[str, float]:
+def mpcc_pp_default_values(params: MPCCPPParams | None = None) -> dict[str, float]:
     """The MPCC++ search variables of the controller's current defaults.
+
+    Args:
+        params: Parameters to read the variables from, the MPCC++ defaults if None.
 
     Returns:
         The search variables by name.
     """
-    params = MPCCPPParams()
+    params = MPCCPPParams() if params is None else params
     weights = params.weights
     mu = weights["mu"]
     r_v_theta = weights["r_v_theta"]
@@ -313,19 +317,22 @@ def gp_overrides(values: dict[str, float]) -> dict:
     return overrides
 
 
-def gp_default_values() -> dict[str, float]:
-    """The gate progress search variables of the bare gate progress controllers' defaults.
+def gp_linear_default_values() -> dict[str, float]:
+    """The gate progress search variables of `attitude_gp_linear.py`'s defaults.
 
     Returns:
         The search variables by name.
     """
-    pp_values = mpcc_pp_default_values()
+    params = GateProgressParams.from_overrides(GP_LINEAR_OVERRIDES, "linear", BARE_TRACKING_SCALE)
+    pp_values = mpcc_pp_default_values(params.pp)
     values = {name: v for name, v in pp_values.items() if name not in GP_UNTUNED}
-    values |= {"w_gate_progress": W_GATE_PROGRESS, "tracking_scale": BARE_TRACKING_SCALE}
+    values |= {"w_gate_progress": params.w_gate_progress, "tracking_scale": params.tracking_scale}
     return values
 
 
-GP_LINEAR_SPACE = SearchSpace("attitude_gp_linear.py", GP_BOUNDS, gp_overrides, gp_default_values)
+GP_LINEAR_SPACE = SearchSpace(
+    "attitude_gp_linear.py", GP_BOUNDS, gp_overrides, gp_linear_default_values
+)
 
 # Search spaces by the name the tuning script takes
 SEARCH_SPACES = {"pp": MPCC_PP_SPACE, "pmm": MPCC_PMM_SPACE, "gp_linear": GP_LINEAR_SPACE}

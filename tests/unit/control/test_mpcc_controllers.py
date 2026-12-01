@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from lsy_drone_racing.control.attitude_gp_cauchy import AttitudeGPCauchy
+from lsy_drone_racing.control.attitude_gp_linear import AttitudeGPLinear
 from lsy_drone_racing.control.attitude_gp_pp_linear import AttitudeGPPPLinear
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import AttitudeMPPIMPCCPMM
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import AttitudeMPPIMPCCPP
@@ -49,3 +50,13 @@ def test_controller_computes_a_finite_command_on_the_real_track(controller_cls: 
     action = controller.compute_control(obs)
     assert action.shape == (4,)
     assert np.all(np.isfinite(action))
+
+
+@pytest.mark.integration
+def test_gate_progress_controller_takes_params_from_the_config():
+    # As the tuner sets them: in memory, which turns the dict into a ConfigDict
+    config = load_config(REAL_TRACK)
+    config.controller.params = {"w_gate_progress": 50.0, "r_du": [2.0] * 4}
+    obs = real_track_obs()
+    controller = AttitudeGPLinear(obs, {}, config)
+    assert np.all(np.isfinite(controller.compute_control(obs)))
