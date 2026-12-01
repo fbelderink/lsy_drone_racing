@@ -12,6 +12,7 @@ themselves are tightly coupled to mu.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -376,10 +377,38 @@ GP_CAUCHY_SPACE = SearchSpace(
     "attitude_gp_cauchy.py", GP_CAUCHY_BOUNDS, gp_cauchy_overrides, gp_cauchy_default_values
 )
 
+
+def gp_untuned_default_values(shape: str) -> dict[str, float]:
+    """The search variables of a bare gate progress controller without tuned overrides.
+
+    Args:
+        shape: Name of the controller's shape function, which has no parameter.
+
+    Returns:
+        The search variables by name.
+    """
+    return gp_values(GateProgressParams.from_overrides({}, shape, BARE_TRACKING_SCALE))
+
+
+GP_RATIONAL_SPACE = SearchSpace(
+    "attitude_gp_rational.py",
+    GP_BOUNDS,
+    gp_overrides,
+    partial(gp_untuned_default_values, "rational"),
+)
+GP_RATIONAL_CLIPPED_SPACE = SearchSpace(
+    "attitude_gp_rational_clipped.py",
+    GP_BOUNDS,
+    gp_overrides,
+    partial(gp_untuned_default_values, "rational_clipped"),
+)
+
 # Search spaces by the name the tuning script takes
 SEARCH_SPACES = {
     "pp": MPCC_PP_SPACE,
     "pmm": MPCC_PMM_SPACE,
     "gp_linear": GP_LINEAR_SPACE,
     "gp_cauchy": GP_CAUCHY_SPACE,
+    "gp_rational": GP_RATIONAL_SPACE,
+    "gp_rational_clipped": GP_RATIONAL_CLIPPED_SPACE,
 }

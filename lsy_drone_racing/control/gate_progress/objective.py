@@ -106,8 +106,8 @@ class GateProgressParams:
 
     @property
     def shape_param(self) -> float:
-        """Parameter of the chosen shape function (unused by the linear shape)."""
-        return {"linear": 0.0, "cauchy": self.shape_a, "gauss": self.shape_b}[self.shape]
+        """Parameter of the chosen shape function (unused by the parameter-free shapes)."""
+        return {"cauchy": self.shape_a, "gauss": self.shape_b}.get(self.shape, 0.0)
 
 
 def gate_progress_cost(

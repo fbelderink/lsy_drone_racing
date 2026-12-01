@@ -54,4 +54,39 @@ def gaussian_shape(r: Array, b: float) -> Array:
     return jnp.exp(-((b * r) ** 2))
 
 
-SHAPES = {"linear": linear_shape, "cauchy": cauchy_shape, "gauss": gaussian_shape}
+def rational_shape(r: Array, param: float) -> Array:
+    """Rational shape h = (1 - r^2) / (1 + r^2), which is 0 at the previous gate and tends to -1.
+
+    It is the Cauchy shape with a = 1 rescaled to 0 at the previous gate: (2 h_cauchy - 1). Beyond
+    the previous gate (r > 1) it is negative, so it keeps pulling the drone towards the gate.
+
+    Args:
+        r: Normalized distances to the next gate with shape (...,).
+        param: Unused, for the same signature as the other shapes.
+
+    Returns:
+        The shape values with shape (...,).
+    """
+    return (1.0 - r**2) / (1.0 + r**2)
+
+
+def clipped_rational_shape(r: Array, param: float) -> Array:
+    """Rational shape clipped at 0, so it lies in [0, 1] and is flat beyond the previous gate.
+
+    Args:
+        r: Normalized distances to the next gate with shape (...,).
+        param: Unused, for the same signature as the other shapes.
+
+    Returns:
+        The shape values with shape (...,).
+    """
+    return jnp.maximum(rational_shape(r, param), 0.0)
+
+
+SHAPES = {
+    "linear": linear_shape,
+    "cauchy": cauchy_shape,
+    "gauss": gaussian_shape,
+    "rational": rational_shape,
+    "rational_clipped": clipped_rational_shape,
+}
