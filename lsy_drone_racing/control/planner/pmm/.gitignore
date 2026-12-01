@@ -1,0 +1,3 @@
+# Build output of the C++ extension, see CMakeLists.txt
+build/
+_pmm*.so

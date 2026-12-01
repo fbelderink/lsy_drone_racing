@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Builds tools/pmm_cli (the PMM planner's command-line wrapper) on first activation of the env.
+# Builds the PMM planner's Python extension lsy_drone_racing/control/planner/pmm/_pmm on activation
+# of the env. The build is incremental, so changed sources are rebuilt and an unchanged build takes a
+# moment.
 set -eo pipefail
 
 if [ -z "$PIXI_PROJECT_ROOT" ]; then
@@ -8,17 +10,18 @@ if [ -z "$PIXI_PROJECT_ROOT" ]; then
 fi
 
 PMM_DIR="${PIXI_PROJECT_ROOT}/third_party/pmm_uav_planner"
-CLI_DIR="${PIXI_PROJECT_ROOT}/tools/pmm_cli"
+BINDING_DIR="${PIXI_PROJECT_ROOT}/lsy_drone_racing/control/planner/pmm"
 
 if [ ! -f "${PMM_DIR}/src/pmm_mg_trajectory3d.cpp" ]; then
   echo "[Setup PMM] Fetching the pmm_uav_planner submodule..."
   git -C "${PIXI_PROJECT_ROOT}" submodule update --init third_party/pmm_uav_planner
 fi
 
-if [ ! -x "${CLI_DIR}/build/pmm_cli" ]; then
-  echo "[Setup PMM] Building pmm_cli..."
-  cmake -S "${CLI_DIR}" -B "${CLI_DIR}/build" -DCMAKE_PREFIX_PATH="${CONDA_PREFIX}"
-  cmake --build "${CLI_DIR}/build" -j"$(nproc)"
+if [ ! -f "${BINDING_DIR}/build/CMakeCache.txt" ]; then
+  cmake -S "${BINDING_DIR}" -B "${BINDING_DIR}/build" -DCMAKE_PREFIX_PATH="${CONDA_PREFIX}" \
+    -DPython_EXECUTABLE="$(which python)" -Dpybind11_DIR="$(python -m pybind11 --cmakedir)" \
+    > /dev/null
 fi
+cmake --build "${BINDING_DIR}/build" -j"$(nproc)" > /dev/null
 
-echo "[Setup PMM] pmm_cli is ready!"
+echo "[Setup PMM] PMM planner is ready!"

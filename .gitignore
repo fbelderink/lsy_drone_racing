@@ -30,5 +30,3 @@ acados/
 
 MUJOCO_LOG.TXT
 
-# PMM planner CLI build
-tools/pmm_cli/build/

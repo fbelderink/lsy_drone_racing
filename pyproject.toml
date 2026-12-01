@@ -79,9 +79,10 @@ compilers = ">=1.9.0, <1.11.0"
 cmake = "==3.26.0"  # Pinned for motion_capture_tracking
 make = "==4.4.1"  # Pinned for motion_capture_tracking
 openblas = ">=0.3.30,<0.4"
-# Needed to build tools/pmm_cli (PMM planner)
+# Needed to build the PMM planner's Python binding
 eigen = ">=3.4,<4"
 yaml-cpp = "*"
+pybind11 = ">=2.13"
 
 [tool.pixi.target.win-64.dependencies]
 cmake = "==3.26.0"
