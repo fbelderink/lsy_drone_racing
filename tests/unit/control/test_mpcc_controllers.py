@@ -5,6 +5,7 @@ import pytest
 
 from lsy_drone_racing.control.attitude_gp_cauchy import AttitudeGPCauchy
 from lsy_drone_racing.control.attitude_gp_linear import AttitudeGPLinear
+from lsy_drone_racing.control.attitude_gp_pp_gauss_rescaled import AttitudeGPPPGaussRescaled
 from lsy_drone_racing.control.attitude_gp_pp_linear import AttitudeGPPPLinear
 from lsy_drone_racing.control.attitude_gp_rational import AttitudeGPRational
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import AttitudeMPPIMPCCPMM
@@ -46,6 +47,7 @@ def real_track_obs() -> dict:
         AttitudeMPPIMPCCPP,
         AttitudeGPCauchy,
         AttitudeGPPPLinear,
+        AttitudeGPPPGaussRescaled,
         AttitudeGPRational,
     ],
 )

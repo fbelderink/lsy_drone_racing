@@ -44,6 +44,9 @@ SHAPE_B = 2.0  # Sharpness of the Gaussian shape, h = 0.02 at the previous gate
 # Factor on the lag and contour weights of the controllers that mainly follow the gate progress
 BARE_TRACKING_SCALE = 0.1
 TRACKING_WEIGHTS = ("q_lag", "q_contour_h", "q_contour_v")
+# Defaults of the controllers on the full MPCC++ cost: a gate progress weight small enough that
+# the MPCC++ terms lead
+PP_OVERRIDES = {"w_gate_progress": 30.0}
 
 
 @dataclass(frozen=True)

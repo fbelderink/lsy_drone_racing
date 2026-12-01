@@ -2,7 +2,7 @@
 
 Each function takes the normalized distance r = d / L of a drone position to the next gate, where d
 is its distance to the gate's center and L the distance from the previous gate's center (or the
-start position) to the next gate's center. All three are 1 at the gate (r = 0) and fall with r.
+start position) to the next gate's center. All are 1 at the gate (r = 0) and fall with r.
 """
 
 from __future__ import annotations
@@ -83,10 +83,28 @@ def clipped_rational_shape(r: Array, param: float) -> Array:
     return jnp.maximum(rational_shape(r, param), 0.0)
 
 
+def rescaled_gaussian_shape(r: Array, param: float) -> Array:
+    """Gaussian shape with b = 1 rescaled to 0 at the previous gate; it tends to -0.58.
+
+    h = (exp(-r^2) - exp(-1)) / (1 - exp(-1)), the Gaussian rescaled from [exp(-1), 1] to [0, 1]
+    over the segment, like `rational_shape`. Beyond the previous gate (r > 1) it is negative.
+
+    Args:
+        r: Normalized distances to the next gate with shape (...,).
+        param: Unused, for the same signature as the other shapes.
+
+    Returns:
+        The shape values with shape (...,).
+    """
+    at_previous_gate = jnp.exp(-1.0)
+    return (jnp.exp(-(r**2)) - at_previous_gate) / (1.0 - at_previous_gate)
+
+
 SHAPES = {
     "linear": linear_shape,
     "cauchy": cauchy_shape,
     "gauss": gaussian_shape,
     "rational": rational_shape,
     "rational_clipped": clipped_rational_shape,
+    "gauss_rescaled": rescaled_gaussian_shape,
 }

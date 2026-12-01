@@ -6,6 +6,7 @@ See `gate_progress/controller.py`.
 from __future__ import annotations
 
 from lsy_drone_racing.control.gate_progress.controller import GateProgressController
+from lsy_drone_racing.control.gate_progress.objective import PP_OVERRIDES
 
 
 class AttitudeGPPPLinear(GateProgressController):
@@ -13,3 +14,4 @@ class AttitudeGPPPLinear(GateProgressController):
 
     SHAPE = "linear"
     TRACKING_SCALE = 1.0
+    TUNED_OVERRIDES = PP_OVERRIDES

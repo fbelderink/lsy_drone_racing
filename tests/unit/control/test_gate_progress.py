@@ -14,6 +14,7 @@ from lsy_drone_racing.control.gate_progress.shape import (
     gaussian_shape,
     linear_shape,
     rational_shape,
+    rescaled_gaussian_shape,
 )
 from lsy_drone_racing.control.mpcc.cost_pp import MPCC_PP_WEIGHTS, MPCCPPParams
 
@@ -50,6 +51,14 @@ def test_rational_shape_is_the_rescaled_cauchy_shape_and_clipping_keeps_it_nonne
     # Cauchy with a = 1 rescaled from [1/2, 1] to [0, 1]
     np.testing.assert_allclose(rational_shape(r, 0.0), 2 * cauchy_shape(r, 1.0) - 1, atol=1e-6)
     np.testing.assert_allclose(clipped_rational_shape(r, 0.0), [1.0, 0.6, 0.0, 0.0], atol=1e-6)
+
+
+@pytest.mark.unit
+def test_rescaled_gaussian_shape_is_zero_at_the_previous_gate_and_negative_beyond():
+    r = jnp.array([0.0, 1.0, 1e3])
+    at_previous_gate = np.exp(-1.0)
+    expected = [1.0, 0.0, -at_previous_gate / (1.0 - at_previous_gate)]
+    np.testing.assert_allclose(rescaled_gaussian_shape(r, 0.0), expected, atol=1e-6)
 
 
 @pytest.mark.unit

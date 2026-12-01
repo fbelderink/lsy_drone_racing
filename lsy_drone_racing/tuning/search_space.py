@@ -22,6 +22,7 @@ from lsy_drone_racing.control.attitude_gp_rational import TUNED_OVERRIDES as GP_
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.gate_progress.objective import (
     BARE_TRACKING_SCALE,
+    PP_OVERRIDES,
     TRACKING_WEIGHTS,
     GateProgressParams,
 )
@@ -410,6 +411,62 @@ GP_RATIONAL_CLIPPED_SPACE = SearchSpace(
     partial(gp_untuned_default_values, "rational_clipped"),
 )
 
+# Gate progress on the full MPCC++ cost: the tracking weights are tuned directly, and the sparse
+# gate pass reward stays off
+GP_PP_BOUNDS = tuple(bound for bound in MPCC_PP_BOUNDS if bound.name != "w_gate_pass") + (
+    # Down to small values, where the gate progress only adds to the MPCC++ cost
+    Bound("w_gate_progress", 3.0, 3000.0, log=True),
+)
+
+
+def gp_pp_overrides(values: dict[str, float]) -> dict:
+    """Convert the search variables of gate progress on the full MPCC++ cost to overrides.
+
+    The MPCC++ variables are converted as in `mpcc_pp_overrides`, without w_gate_pass.
+
+    Args:
+        values: The search variables by name.
+
+    Returns:
+        The overrides by name, JSON-serializable.
+    """
+    overrides = mpcc_pp_overrides(mpcc_pp_default_values() | values)
+    del overrides["w_gate_pass"]
+    return overrides | {"w_gate_progress": values["w_gate_progress"]}
+
+
+def gp_pp_default_values(shape: str) -> dict[str, float]:
+    """The search variables of the gate progress controllers on the full MPCC++ cost.
+
+    Args:
+        shape: Name of the controller's shape function, which has no parameter.
+
+    Returns:
+        The search variables by name.
+    """
+    params = GateProgressParams.from_overrides(PP_OVERRIDES, shape, 1.0)
+    values = mpcc_pp_default_values(params.pp)
+    del values["w_gate_pass"]
+    return values | {"w_gate_progress": params.w_gate_progress}
+
+
+def gp_pp_space(shape: str) -> SearchSpace:
+    """The search space of a gate progress controller on the full MPCC++ cost.
+
+    Args:
+        shape: Name of the shape function, which has no parameter.
+
+    Returns:
+        The search space for `attitude_gp_pp_<shape>.py`.
+    """
+    return SearchSpace(
+        f"attitude_gp_pp_{shape}.py",
+        GP_PP_BOUNDS,
+        gp_pp_overrides,
+        partial(gp_pp_default_values, shape),
+    )
+
+
 # Search spaces by the name the tuning script takes
 SEARCH_SPACES = {
     "pp": MPCC_PP_SPACE,
@@ -418,4 +475,7 @@ SEARCH_SPACES = {
     "gp_cauchy": GP_CAUCHY_SPACE,
     "gp_rational": GP_RATIONAL_SPACE,
     "gp_rational_clipped": GP_RATIONAL_CLIPPED_SPACE,
+    "gp_pp_linear": gp_pp_space("linear"),
+    "gp_pp_rational": gp_pp_space("rational"),
+    "gp_pp_gauss_rescaled": gp_pp_space("gauss_rescaled"),
 }

@@ -137,6 +137,29 @@ def test_gp_defaults_round_trip_to_the_controllers_tuned_defaults(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("name", ["gp_pp_linear", "gp_pp_rational", "gp_pp_gauss_rescaled"])
+def test_gp_pp_defaults_round_trip_to_mpcc_pp_with_a_small_gate_progress_weight(name: str):
+    space = SEARCH_SPACES[name]
+    overrides = space.to_overrides(
+        space.unit_to_values(space.values_to_unit(space.default_values()))
+    )
+    # The tracking weights are tuned directly, the sparse gate pass reward stays off
+    assert {"q_lag", "q_contour_h", "q_contour_v"} <= overrides.keys()
+    assert "w_gate_pass" not in overrides and "tracking_scale" not in overrides
+    shape = name.removeprefix("gp_pp_")
+    params = GateProgressParams.from_overrides(overrides, shape, 1.0)
+    mpcc_pp = MPCCPPParams()
+    assert params.w_gate_progress == pytest.approx(30.0)
+    for name, value in mpcc_pp.weights.items():
+        np.testing.assert_allclose(params.pp.weights[name], value, rtol=1e-6, err_msg=name)
+    assert params.pp.collision_weights == pytest.approx(
+        mpcc_pp.collision_weights | {"w_gate_pass": 0.0}
+    )
+    assert params.pp.horizon == mpcc_pp.horizon
+    assert asdict(params.pp.sampling) == pytest.approx(asdict(mpcc_pp.sampling))
+
+
+@pytest.mark.unit
 def test_gp_cauchy_defaults_round_trip_with_the_shape_sharpness():
     space = GP_CAUCHY_SPACE
     overrides = space.to_overrides(
