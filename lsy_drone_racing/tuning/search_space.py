@@ -317,6 +317,21 @@ def gp_overrides(values: dict[str, float]) -> dict:
     return overrides
 
 
+def gp_values(params: GateProgressParams) -> dict[str, float]:
+    """The gate progress search variables of the given parameters, without shape parameters.
+
+    Args:
+        params: Parameters of a gate progress controller.
+
+    Returns:
+        The search variables by name.
+    """
+    pp_values = mpcc_pp_default_values(params.pp)
+    values = {name: v for name, v in pp_values.items() if name not in GP_UNTUNED}
+    values |= {"w_gate_progress": params.w_gate_progress, "tracking_scale": params.tracking_scale}
+    return values
+
+
 def gp_linear_default_values() -> dict[str, float]:
     """The gate progress search variables of `attitude_gp_linear.py`'s defaults.
 
@@ -324,15 +339,47 @@ def gp_linear_default_values() -> dict[str, float]:
         The search variables by name.
     """
     params = GateProgressParams.from_overrides(GP_LINEAR_OVERRIDES, "linear", BARE_TRACKING_SCALE)
-    pp_values = mpcc_pp_default_values(params.pp)
-    values = {name: v for name, v in pp_values.items() if name not in GP_UNTUNED}
-    values |= {"w_gate_progress": params.w_gate_progress, "tracking_scale": params.tracking_scale}
-    return values
+    return gp_values(params)
 
 
 GP_LINEAR_SPACE = SearchSpace(
     "attitude_gp_linear.py", GP_BOUNDS, gp_overrides, gp_linear_default_values
 )
 
+# The Cauchy shape adds its sharpness a, which sets h = 1 / (1 + a^2) at the previous gate
+GP_CAUCHY_BOUNDS = (*GP_BOUNDS, Bound("shape_a", 1.5, 20.0, log=True))
+
+
+def gp_cauchy_overrides(values: dict[str, float]) -> dict:
+    """Convert the Cauchy gate progress search variables to overrides, see `gp_overrides`.
+
+    Args:
+        values: The search variables by name.
+
+    Returns:
+        The overrides by name, JSON-serializable.
+    """
+    return gp_overrides(values) | {"shape_a": values["shape_a"]}
+
+
+def gp_cauchy_default_values() -> dict[str, float]:
+    """The search variables of `attitude_gp_cauchy.py`'s defaults.
+
+    Returns:
+        The search variables by name.
+    """
+    params = GateProgressParams.from_overrides({}, "cauchy", BARE_TRACKING_SCALE)
+    return gp_values(params) | {"shape_a": params.shape_a}
+
+
+GP_CAUCHY_SPACE = SearchSpace(
+    "attitude_gp_cauchy.py", GP_CAUCHY_BOUNDS, gp_cauchy_overrides, gp_cauchy_default_values
+)
+
 # Search spaces by the name the tuning script takes
-SEARCH_SPACES = {"pp": MPCC_PP_SPACE, "pmm": MPCC_PMM_SPACE, "gp_linear": GP_LINEAR_SPACE}
+SEARCH_SPACES = {
+    "pp": MPCC_PP_SPACE,
+    "pmm": MPCC_PMM_SPACE,
+    "gp_linear": GP_LINEAR_SPACE,
+    "gp_cauchy": GP_CAUCHY_SPACE,
+}
