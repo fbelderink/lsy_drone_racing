@@ -32,7 +32,7 @@ class CorridorParams:
     """Shape and cost of the corridor, see `half_width_profile` and `corridor_cost`."""
 
     # Clearance in meters to the gate opening's edge, beyond the drone's collision sphere
-    margin: float = 0.001
+    margin: float = 0.005
     w_nominal: float = 0.4  # Half-width in meters away from gates
     # Distance in meters from a gate at which the half-width is halfway between gate and nominal,
     # and the length over which it changes. The half-width is within 1 % of its value at the gate
@@ -40,8 +40,8 @@ class CorridorParams:
     d_mid: float = 0.35
     steepness: float = 0.05
     # Weight of the barrier, scaled from MPCC++ to the progress reward of `mppi/cost.py`
-    weight: float = 20.0
-    alpha: float = 100.0  # Slope of the barrier in 1/m
+    weight: float = 5.0
+    alpha: float = 1000.0  # Slope of the barrier in 1/m
 
 
 def half_width_profile(
