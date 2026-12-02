@@ -12,7 +12,7 @@ rng_seed = 0  # seed of the sampling noise
 progress_weight = 30.0
 contouring_weight = 0.4
 smoothness_weight = 0.01
-gate_weight = 20.0
+gate_weight = 10.0
 gate_miss_weight = 300.0
 obstacle_weight = 100.0
 discount_tau = 0.3
@@ -27,3 +27,8 @@ progress_max_speed = 10.0
 progress_behind = 0.1
 progress_ahead = 1.0
 progress_ds = 0.05
+
+[disturbance]
+alpha = 0.05
+max = 3.0
+axes = [0.0, 0.0, 1.0]
