@@ -22,6 +22,7 @@ import jax.numpy as jnp
 from jax import Array
 
 from lsy_drone_racing.control.mppi.config import CostConfig
+from lsy_drone_racing.control.mppi.corridor import CorridorParams, corridor_cost
 from lsy_drone_racing.control.utils.utils import GateGeometry
 
 
@@ -48,8 +49,12 @@ def trajectory_cost(
     w: Array,
     max_steps: Array,
     progress_behind: float,
+    corridor_half_width: Array | None = None,
+    corridor: CorridorParams | None = None,
 ) -> Array:
     """Cost of a single rollout: the weighted sum of the terms in this module.
+
+    With `corridor`, it adds the cost of leaving a corridor around the path, see `mppi/corridor.py`.
 
     Args:
         X: State trajectory with shape (H + 1, 13).
@@ -69,6 +74,9 @@ def trajectory_cost(
         w: Weight of every state's running costs with shape (H + 1,), e.g. a discount over time.
         max_steps: Largest progress in meters from one state to the next.
         progress_behind: Largest step back in meters of the progress from one state to the next.
+        corridor_half_width: Half-width in meters of the corridor at every point of the path window
+            with shape (P,), only used with `corridor`.
+        corridor: Parameters of the corridor cost, None for no corridor.
 
     Returns:
         The scalar cost.
@@ -85,14 +93,14 @@ def trajectory_cost(
     control_diff /= cc.smoothness_tolerance * jnp.maximum(1e-6, sigma)
     smoothness_cost = jnp.sum(jnp.linalg.norm(control_diff, axis=1))
 
-    path_s, path_dist_sq = _track_path(pos, path_window, progress_behind, max_steps)
+    path_s, path_dist_sq, nearest = _track_path(pos, path_window, progress_behind, max_steps)
     progress = progress_cost(path_s)
     contouring = contouring_cost(path_dist_sq, cc, w)
     gate_cost = gate_frame_cost(pos, gates, cg, w)
     miss_cost = gate_miss_cost(pos, target_gate, cc, cg)
     obstacles_cost = obstacle_cost(pos, obstacles_pos, obstacles_inflation, cc, cg, w)
 
-    return (
+    cost = (
         cc.progress_weight * progress
         + cc.contouring_weight * contouring
         + cc.smoothness_weight * smoothness_cost
@@ -100,6 +108,11 @@ def trajectory_cost(
         + cc.gate_miss_weight * miss_cost
         + cc.obstacle_weight * obstacles_cost
     )
+    if corridor is not None:
+        cost += corridor.weight * corridor_cost(
+            pos, path_window, corridor_half_width, nearest, corridor.alpha
+        )
+    return cost
 
 
 def progress_cost(path_s: Array) -> Array:
@@ -267,7 +280,7 @@ def _gate_frame_coordinates(offset: Array, normal: Array) -> tuple[Array, Array]
 
 def _track_path(
     pos: Array, path_window: Array, progress_behind: float, max_steps: Array
-) -> tuple[Array, Array]:
+) -> tuple[Array, Array, Array]:
     """Follow a rollout along the reference path: its progress and distance to the path per state.
 
     The progress is tracked state by state, starting at the drone's progress (0) at the first
@@ -287,8 +300,9 @@ def _track_path(
         max_steps: Largest progress in meters from one state to the next.
 
     Returns:
-        Progress (H,) in meters relative to the drone's progress and squared distance (H,) to the
-        path, of the states after the first.
+        Progress (H,) in meters relative to the drone's progress, squared distance (H,) to the
+        path and index (H,) of the window point each state is projected onto, of the states after
+        the first.
     """
     points, offsets = path_window[:, :3], path_window[:, 3]
     tangents = jnp.diff(points, axis=0, append=2 * points[-1:] - points[-2:-1])
@@ -301,7 +315,7 @@ def _track_path(
         )
         d = p - points[nearest]
         lateral = d - jnp.dot(d, tangents[nearest]) * tangents[nearest]
-        return offsets[nearest], (offsets[nearest], jnp.sum(jnp.square(lateral)))
+        return offsets[nearest], (offsets[nearest], jnp.sum(jnp.square(lateral)), nearest)
 
-    _, (s, dist_sq) = jax.lax.scan(step, jnp.asarray(0.0, dtype=offsets.dtype), pos[1:])
-    return s, dist_sq
+    _, (s, dist_sq, nearest) = jax.lax.scan(step, jnp.asarray(0.0, dtype=offsets.dtype), pos[1:])
+    return s, dist_sq, nearest

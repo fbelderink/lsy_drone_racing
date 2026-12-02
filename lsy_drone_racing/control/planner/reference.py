@@ -107,6 +107,11 @@ class ProgressReference:
         """Sparse samples at the knots in s."""
         return self.dense_s[:: self._M]  # (K, )
 
+    @property
+    def s_gates(self) -> NDArray:
+        """Progress in meters at every gate of the sequence, where the path crosses its center."""
+        return self.s_knots[self._get_gate_slots()]  # (n_gates, )
+
     @classmethod
     def initial_reference(
         cls,

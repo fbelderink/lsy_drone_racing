@@ -27,6 +27,7 @@ from scipy.spatial.transform import Rotation as R
 from lsy_drone_racing.control import Controller
 from lsy_drone_racing.control.mid_level.path_tracker import PathTracker
 from lsy_drone_racing.control.mppi.config import MPPIConfig, load_mppi_config
+from lsy_drone_racing.control.mppi.corridor import CorridorParams, half_width_profile
 from lsy_drone_racing.control.mppi.cost import CostGeometry, discount_weights, trajectory_cost
 from lsy_drone_racing.control.mppi.dynamics import (
     TimeGrid,
@@ -76,6 +77,7 @@ def mppi_step(
     path_window: Array,
     obstacles_pos: Array,
     obstacles_inflation: Array,
+    corridor_half_width: Array | None,
     *,
     sample_fn: SampleFunction,
     params: dict,
@@ -86,6 +88,7 @@ def mppi_step(
     sigma: Array,
     target_ess: float,
     render: bool,
+    corridor: CorridorParams | None,
 ) -> tuple[Array, StepInfo]:
     """One MPPI step of the controller, meant to be jitted as a whole.
 
@@ -105,6 +108,8 @@ def mppi_step(
         obstacles_pos: Obstacle positions with shape (n_obstacles, 3).
         obstacles_inflation: Largest offset in meters of every obstacle from its observed position
             with shape (n_obstacles,), 0 once its true position is revealed.
+        corridor_half_width: Half-width in meters of the corridor at every point of the path
+            window with shape (P,), None without a corridor.
         sample_fn: Sampler of the action sequences, see `SampleFunction`.
         params: Drone parameters of the prediction model.
         grid: Time grid of the horizon: the step lengths and the model's discretization per step.
@@ -114,6 +119,7 @@ def mppi_step(
         sigma: Per-channel noise standard deviation with shape (4,), for the smoothness cost.
         target_ess: Desired effective sample size as a fraction of the number of samples.
         render: Whether to select the rollouts to draw (static).
+        corridor: Parameters of the corridor cost, None for no corridor (static).
 
     Returns:
         - U_new: The updated nominal action sequence with shape (H, 4).
@@ -133,6 +139,8 @@ def mppi_step(
         w=discount_weights(grid.dts, cfg.costs.discount_tau),
         max_steps=max_steps,
         progress_behind=cfg.planner.progress_behind,
+        corridor_half_width=corridor_half_width,
+        corridor=corridor,
     )
     rollout_fn = partial(rollout, params=params, dts=grid.dts, disc=grid.disc)
 
@@ -151,6 +159,9 @@ def mppi_step(
 
 class AttitudeMPPI(Controller):
     """Sampling-based MPC using the collective thrust and attitude interface."""
+
+    # Whether the cost keeps the rollouts inside a corridor around the path, see `mppi/corridor.py`
+    use_corridor: bool = False
 
     def __init__(self, obs: dict[str, NDArray[np.floating]], info: dict, config: dict):
         """Initialize the controller.
@@ -197,10 +208,20 @@ class AttitudeMPPI(Controller):
         self._grid = TimeGrid(dts=jnp.asarray(dts), disc=discretize(self._params, dts))
 
         drone_radius = drone_collision_radius(config.sim.drone)
+        # Corridor parameters from the race config's `[controller.corridor]` section, if any
+        self._corridor = (
+            CorridorParams(**config.controller.get("corridor", {})) if self.use_corridor else None
+        )
         cost_geometry = CostGeometry(
             drone_radius=drone_radius,
             gate=gate_geometry(),
             obstacle_contact=drone_radius + obstacle_radius(),
+        )
+        # Half-width of the corridor at a gate: the opening minus the drone's collision sphere
+        self._corridor_w_gate = (
+            cost_geometry.gate.inner - drone_radius - self._corridor.margin
+            if self.use_corridor
+            else None
         )
         sigma = jnp.asarray(cfg.sigma, dtype=jnp.float32)  # noise std: r, p, y, thrust
         lo, hi = action_limits(self._params)
@@ -225,6 +246,7 @@ class AttitudeMPPI(Controller):
                 sigma=sigma,
                 target_ess=cfg.target_ess,
                 render=config.sim.render,
+                corridor=self._corridor,
             )
         )
 
@@ -316,6 +338,7 @@ class AttitudeMPPI(Controller):
 
     def _run_step(self, key: Array, obs: ObservationDict) -> tuple[Array, StepInfo]:
         """Run one jitted MPPI step with the per-step data taken from the observation."""
+        path_window = self._tracker.path_window()
         return self._step(
             key=key,
             x0=self._state(obs),
@@ -323,13 +346,24 @@ class AttitudeMPPI(Controller):
             u_prev=self._u_prev,
             gates=self._get_gates_pos_and_normal(obs),
             target_gate=self._target_gate(obs),
-            path_window=jnp.asarray(self._tracker.path_window(), dtype=jnp.float32),
+            path_window=jnp.asarray(path_window, dtype=jnp.float32),
             obstacles_pos=jnp.asarray(obs["obstacles_pos"], dtype=jnp.float32),
             obstacles_inflation=jnp.asarray(
                 np.where(obs["obstacles_visited"], 0.0, self._obstacle_uncertainty),
                 dtype=jnp.float32,
             ),
+            corridor_half_width=self._corridor_half_width(path_window),
         )
+
+    def _corridor_half_width(self, path_window: NDArray) -> Array | None:
+        """Half-width of the corridor at every point of the path window, None without a corridor."""
+        if not self.use_corridor:
+            return None
+        s = self._tracker.progress + path_window[:, 3]
+        half_width = half_width_profile(
+            s, self._tracker.reference.s_gates, self._corridor_w_gate, self._corridor
+        )
+        return jnp.asarray(half_width, dtype=jnp.float32)
 
     def _state(self, obs: ObservationDict) -> Array:
         """Convert an observation to the planning state [pos, rpy, vel, drpy, thrust]."""
