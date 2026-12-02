@@ -4,6 +4,13 @@ import numpy as np
 import pytest
 
 from lsy_drone_racing.control.attitude_gp_linear import TUNED_OVERRIDES as GP_LINEAR_OVERRIDES
+from lsy_drone_racing.control.attitude_gp_pp_gauss_rescaled import (
+    TUNED_OVERRIDES as GP_PP_GAUSS_RESCALED_OVERRIDES,
+)
+from lsy_drone_racing.control.attitude_gp_pp_linear import TUNED_OVERRIDES as GP_PP_LINEAR_OVERRIDES
+from lsy_drone_racing.control.attitude_gp_pp_rational import (
+    TUNED_OVERRIDES as GP_PP_RATIONAL_OVERRIDES,
+)
 from lsy_drone_racing.control.attitude_gp_rational import TUNED_OVERRIDES as GP_RATIONAL_OVERRIDES
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.gate_progress.objective import BARE_TRACKING_SCALE, GateProgressParams
@@ -137,8 +144,17 @@ def test_gp_defaults_round_trip_to_the_controllers_tuned_defaults(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["gp_pp_linear", "gp_pp_rational", "gp_pp_gauss_rescaled"])
-def test_gp_pp_defaults_round_trip_to_mpcc_pp_with_a_small_gate_progress_weight(name: str):
+@pytest.mark.parametrize(
+    ("name", "tuned_overrides"),
+    [
+        ("gp_pp_linear", GP_PP_LINEAR_OVERRIDES),
+        ("gp_pp_rational", GP_PP_RATIONAL_OVERRIDES),
+        ("gp_pp_gauss_rescaled", GP_PP_GAUSS_RESCALED_OVERRIDES),
+    ],
+)
+def test_gp_pp_defaults_round_trip_to_the_controllers_tuned_defaults(
+    name: str, tuned_overrides: dict
+):
     space = SEARCH_SPACES[name]
     overrides = space.to_overrides(
         space.unit_to_values(space.values_to_unit(space.default_values()))
@@ -148,15 +164,14 @@ def test_gp_pp_defaults_round_trip_to_mpcc_pp_with_a_small_gate_progress_weight(
     assert "w_gate_pass" not in overrides and "tracking_scale" not in overrides
     shape = name.removeprefix("gp_pp_")
     params = GateProgressParams.from_overrides(overrides, shape, 1.0)
-    mpcc_pp = MPCCPPParams()
-    assert params.w_gate_progress == pytest.approx(30.0)
-    for name, value in mpcc_pp.weights.items():
-        np.testing.assert_allclose(params.pp.weights[name], value, rtol=1e-6, err_msg=name)
-    assert params.pp.collision_weights == pytest.approx(
-        mpcc_pp.collision_weights | {"w_gate_pass": 0.0}
-    )
-    assert params.pp.horizon == mpcc_pp.horizon
-    assert asdict(params.pp.sampling) == pytest.approx(asdict(mpcc_pp.sampling))
+    defaults = GateProgressParams.from_overrides(tuned_overrides, shape, 1.0)
+    assert params.w_gate_progress == pytest.approx(defaults.w_gate_progress)
+    for weight, value in defaults.pp.weights.items():
+        np.testing.assert_allclose(params.pp.weights[weight], value, rtol=1e-6, err_msg=weight)
+    assert params.pp.collision_weights == pytest.approx(defaults.pp.collision_weights)
+    assert params.pp.collision_weights["w_gate_pass"] == 0.0
+    assert params.pp.horizon == defaults.pp.horizon
+    assert asdict(params.pp.sampling) == pytest.approx(asdict(defaults.pp.sampling))
 
 
 @pytest.mark.unit

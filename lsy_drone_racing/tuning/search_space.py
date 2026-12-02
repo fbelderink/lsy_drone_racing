@@ -18,11 +18,17 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lsy_drone_racing.control.attitude_gp_linear import TUNED_OVERRIDES as GP_LINEAR_OVERRIDES
+from lsy_drone_racing.control.attitude_gp_pp_gauss_rescaled import (
+    TUNED_OVERRIDES as GP_PP_GAUSS_RESCALED_OVERRIDES,
+)
+from lsy_drone_racing.control.attitude_gp_pp_linear import TUNED_OVERRIDES as GP_PP_LINEAR_OVERRIDES
+from lsy_drone_racing.control.attitude_gp_pp_rational import (
+    TUNED_OVERRIDES as GP_PP_RATIONAL_OVERRIDES,
+)
 from lsy_drone_racing.control.attitude_gp_rational import TUNED_OVERRIDES as GP_RATIONAL_OVERRIDES
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.gate_progress.objective import (
     BARE_TRACKING_SCALE,
-    PP_OVERRIDES,
     TRACKING_WEIGHTS,
     GateProgressParams,
 )
@@ -435,25 +441,27 @@ def gp_pp_overrides(values: dict[str, float]) -> dict:
     return overrides | {"w_gate_progress": values["w_gate_progress"]}
 
 
-def gp_pp_default_values(shape: str) -> dict[str, float]:
-    """The search variables of the gate progress controllers on the full MPCC++ cost.
+def gp_pp_default_values(overrides: dict, shape: str) -> dict[str, float]:
+    """The search variables of a gate progress controller on the full MPCC++ cost.
 
     Args:
+        overrides: The controller's `TUNED_OVERRIDES`.
         shape: Name of the controller's shape function, which has no parameter.
 
     Returns:
         The search variables by name.
     """
-    params = GateProgressParams.from_overrides(PP_OVERRIDES, shape, 1.0)
+    params = GateProgressParams.from_overrides(overrides, shape, 1.0)
     values = mpcc_pp_default_values(params.pp)
     del values["w_gate_pass"]
     return values | {"w_gate_progress": params.w_gate_progress}
 
 
-def gp_pp_space(shape: str) -> SearchSpace:
+def gp_pp_space(overrides: dict, shape: str) -> SearchSpace:
     """The search space of a gate progress controller on the full MPCC++ cost.
 
     Args:
+        overrides: The controller's `TUNED_OVERRIDES`, which give the defaults.
         shape: Name of the shape function, which has no parameter.
 
     Returns:
@@ -463,7 +471,7 @@ def gp_pp_space(shape: str) -> SearchSpace:
         f"attitude_gp_pp_{shape}.py",
         GP_PP_BOUNDS,
         gp_pp_overrides,
-        partial(gp_pp_default_values, shape),
+        partial(gp_pp_default_values, overrides, shape),
     )
 
 
@@ -475,7 +483,7 @@ SEARCH_SPACES = {
     "gp_cauchy": GP_CAUCHY_SPACE,
     "gp_rational": GP_RATIONAL_SPACE,
     "gp_rational_clipped": GP_RATIONAL_CLIPPED_SPACE,
-    "gp_pp_linear": gp_pp_space("linear"),
-    "gp_pp_rational": gp_pp_space("rational"),
-    "gp_pp_gauss_rescaled": gp_pp_space("gauss_rescaled"),
+    "gp_pp_linear": gp_pp_space(GP_PP_LINEAR_OVERRIDES, "linear"),
+    "gp_pp_rational": gp_pp_space(GP_PP_RATIONAL_OVERRIDES, "rational"),
+    "gp_pp_gauss_rescaled": gp_pp_space(GP_PP_GAUSS_RESCALED_OVERRIDES, "gauss_rescaled"),
 }
