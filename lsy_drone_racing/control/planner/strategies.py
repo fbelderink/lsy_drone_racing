@@ -225,7 +225,9 @@ class CollisionAvoidanceStrategy:
             self._clearance + ds / 2,
             push_margin,
         )
-        return self._push_out(ref, s, pos, tangent, collisions, max_pushes)
+        return self._push_out(
+            ref, s, pos, tangent, collisions, max_pushes, ProgressReference.OBSTACLE_EXTRA_LABEL
+        )
 
     def avoid_gate_collision(
         self,
@@ -249,7 +251,30 @@ class CollisionAvoidanceStrategy:
             self._clearance + ds / 2,
             push_margin,
         )
-        return self._push_out(ref, s, pos, tangent, collisions, max_pushes)
+        return self._push_out(
+            ref, s, pos, tangent, collisions, max_pushes, ProgressReference.GATE_EXTRA_LABEL
+        )
+
+    def collides(self, obs: ObservationDict, ref: ProgressReference) -> bool:
+        """Whether the reference touches a revealed obstacle or the frame of a revealed gate."""
+        s, pos, tangent, ds = self._sample(ref)
+        # inflate by ds/2: then clear samples guarantee a clear path in between
+        clearance = self._clearance + ds / 2
+        gates, obstacles = obs["gates_visited"], obs["obstacles_visited"]
+        hits = []
+        if obstacles.any():
+            hits.append(
+                obstacle_collisions(
+                    pos, tangent, obs["obstacles_pos"][obstacles], self._obstacle_radius, clearance
+                )
+            )
+        if gates.any():
+            hits.append(
+                gate_collisions(
+                    pos, obs["gates_pos"][gates], obs["gates_quat"][gates], self._gate, clearance
+                )
+            )
+        return any(bool((h.depth > -np.inf).any()) for h in hits)
 
     def _sample(self, ref: ProgressReference) -> tuple[NDArray, NDArray, NDArray, float]:
         """Sample the reference uniformly in progress: s, positions, tangents and spacing ds."""
@@ -264,6 +289,7 @@ class CollisionAvoidanceStrategy:
         tangent: NDArray,
         collisions: Collisions,
         max_pushes: int,
+        label: int,
     ) -> ProgressReference:
         """Insert the deepest sample of each colliding stretch, pushed out, as extra points.
 
@@ -289,4 +315,4 @@ class CollisionAvoidanceStrategy:
         v = np.where(straight[:, None], side * direction, v)
         a = np.where(straight[:, None], 0.0, a)
 
-        return ref.update_extras(s[idx], p, v, a)
+        return ref.update_extras(s[idx], p, v, a, label=label)

@@ -27,7 +27,9 @@ class ProgressReference:
 
     START_END_LABEL: int = -1
     GATES_LABEL: int = 0
-    UPDATEABLE_LABEL: int = 1
+    OBSTACLE_EXTRA_LABEL: int = 1  # extra knot inserted to avoid an obstacle
+    GATE_EXTRA_LABEL: int = 2  # extra knot inserted to avoid a gate's frame
+    EXTRA_LABELS: tuple[int, ...] = (OBSTACLE_EXTRA_LABEL, GATE_EXTRA_LABEL)
 
     def __init__(
         self,
@@ -246,7 +248,7 @@ class ProgressReference:
         """Returns reference without updateable points."""
         p, v, a = self._p.copy(), self._v.copy(), self._a.copy()
 
-        keep = self._pt_labels != self.UPDATEABLE_LABEL
+        keep = ~self._is_extra()
 
         return ProgressReference(
             p[keep],
@@ -279,6 +281,7 @@ class ProgressReference:
         a: NDArray,
         min_spacing: float = 0.3,
         min_fixed_dist: float = 0.1,
+        label: int = OBSTACLE_EXTRA_LABEL,
     ) -> "ProgressReference":
         """Insert extra waypoints, or replace existing extras closer than min_spacing.
 
@@ -292,12 +295,14 @@ class ProgressReference:
             a: (n_points, 3) second derivatives.
             min_spacing: Existing extras closer than this (in s) to a new point are replaced.
             min_fixed_dist: New points closer than this (in s) to a fixed knot are dropped.
+            label: Label of the new points, one of EXTRA_LABELS. Existing extras of either label
+                are replaced.
 
         Returns:
             New reference with all knots ordered by their progress s.
         """
         s = np.asarray(s)
-        is_extra = self._pt_labels == self.UPDATEABLE_LABEL
+        is_extra = self._is_extra()
 
         # fixed knots cannot give way, so new points too close to them are dropped
         too_close = (np.abs(s[:, None] - self.s_knots[~is_extra][None, :]) < min_fixed_dist).any(1)
@@ -313,7 +318,7 @@ class ProgressReference:
         new_p = np.concatenate([self._p[keep], p])
         new_v = np.concatenate([self._v[keep], v])
         new_a = np.concatenate([self._a[keep], a])
-        new_labels = np.concatenate([self._pt_labels[keep], np.full(len(s), self.UPDATEABLE_LABEL)])
+        new_labels = np.concatenate([self._pt_labels[keep], np.full(len(s), label)])
 
         order = np.argsort(new_s_knots, kind="stable")
 
@@ -326,8 +331,16 @@ class ProgressReference:
             M=self._M,
         )
 
+    def _is_extra(self) -> NDArray:
+        """Mask (K,) of the extra knots, inserted to avoid obstacles or gate frames."""
+        return np.isin(self._pt_labels, self.EXTRA_LABELS)
+
     def _get_gate_slots(self) -> NDArray:
         return np.flatnonzero(self._pt_labels == self.GATES_LABEL)
+
+    def get_gate_slots_dense(self) -> NDArray:
+        """Returns the gates indices in the densely sampled reference."""
+        return self._get_gate_slots() * self._M
 
     def sample_u(self, num_samples: int) -> tuple[NDArray, NDArray]:
         """Draw num_samples points from spline equally spaced across u."""

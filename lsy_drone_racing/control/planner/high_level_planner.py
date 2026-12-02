@@ -3,11 +3,14 @@
 The planner starts from a reference through the nominal gate poses. Whenever the observation
 reveals the exact pose of a gate or obstacle, it updates the gate knots (and the final waypoint
 once the last gate is revealed), drops the old extra waypoints and pushes the path away from the
-obstacles again. The returned flag tells the mid level controller when the path has changed.
+obstacles again. Once all gates and obstacles are revealed, it chooses the side every obstacle is
+passed on once (`SplinePathOptimizer`). The returned flag tells the mid level controller when the
+path has changed.
 """
 
 import numpy as np
 
+from lsy_drone_racing.control.planner.optimize import SplinePathOptimizer
 from lsy_drone_racing.control.planner.reference import ProgressReference
 from lsy_drone_racing.control.planner.strategies import CollisionAvoidanceStrategy
 from lsy_drone_racing.control.utils.types import ObservationDict
@@ -17,13 +20,21 @@ from lsy_drone_racing.control.utils.utils import gate_poses_in_sequence
 class SplinePlanner:
     """Spline Planner through the gates which pushes the path away from obstacles."""
 
-    def __init__(self, obs: ObservationDict, config: dict):
-        """Initialize high level spline-based planner."""
+    def __init__(self, obs: ObservationDict, config: dict, optimize_path: bool = True):
+        """Initialize high level spline-based planner.
+
+        Args:
+            obs: The initial observation.
+            config: The race configuration.
+            optimize_path: Choose the obstacles' sides once all gates and obstacles are revealed.
+        """
         self._overshoot = 0.5
         self._tangent_scale = 0.8
         self._current_reference = None
 
         self._ca_strat = CollisionAvoidanceStrategy(config)
+        self._optimizer = SplinePathOptimizer(obs, config) if optimize_path else None
+        self._optimized = False
 
         self._gates_visited = obs["gates_visited"]
         self._obstacles_visited = obs["obstacles_visited"]
@@ -76,4 +87,10 @@ class SplinePlanner:
         self._gates_visited = obs["gates_visited"]
         self._obstacles_visited = obs["obstacles_visited"]
 
-        return self._current_reference, gates_update or obstacles_update
+        changed = gates_update or obstacles_update
+        revealed = np.all(obs["gates_visited"]) and np.all(obs["obstacles_visited"])
+        if self._optimizer is not None and revealed and not self._optimized:
+            self._current_reference = self._optimizer.optimize(self._current_reference, obs)
+            self._optimized = changed = True
+
+        return self._current_reference, changed
