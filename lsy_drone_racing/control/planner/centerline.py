@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 OVERSHOOT = 1.0  # Length in meters of the straight extension past the last gate
+# Magnitude of the Hermite tangents at the gate centers, 1 at all other knots. Smaller values let
+# the centerline turn more sharply right before and after a gate.
+GATE_TANGENT_SCALE = 0.5
 # Horizontal clearance in meters between the drone's and a pole's collision spheres that the
 # centerline keeps
 POLE_MARGIN = 0.05
@@ -261,6 +264,7 @@ class CenterlinePlanner:
             poles_pos,
             self._pole_clearance + DETOUR_EXTRA,
         )
+        tangents[is_gate] *= GATE_TANGENT_SCALE
 
         all_normals = R.from_quat(np.asarray(obs["gates_quat"])).apply([1, 0, 0])
         gates = np.hstack((np.asarray(obs["gates_pos"]), all_normals))
