@@ -18,16 +18,24 @@ Note:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from lsy_drone_racing.utils.flight_log import StepRecord
 
 if TYPE_CHECKING:
     import numpy as np
     from crazyflow import Sim
     from numpy.typing import NDArray
 
+    from lsy_drone_racing.utils.flight_log import FlightLog
+
 
 class Controller(ABC):
     """Base class for controller implementations."""
+
+    # Log of the current flight, set by the sim and deploy scripts when logging is enabled. The
+    # scripts record every step with `log_step`; controllers may add events to it.
+    flight_log: FlightLog | None = None
 
     def __init__(self, obs: dict[str, NDArray[np.floating]], info: dict, config: dict):
         """Initialization of the controller.
@@ -110,6 +118,26 @@ class Controller(ABC):
         You can use this function to render additional information on the screen, such as the
         planned trajectory, the drone's target state, etc.
         """
+
+    def log_step(
+        self, t: float, obs: dict[str, NDArray[np.floating]], action: NDArray, compute_ms: float
+    ) -> StepRecord:
+        """The record of a control step for the flight log, called after `compute_control`.
+
+        Override it to return a subclass of `StepRecord` with the controller's internal state.
+
+        Args:
+            t: Time in seconds of the observation: wall time on the real drone, simulated time in
+                the simulation.
+            obs: The observation the action was computed from.
+            action: The action returned by `compute_control`.
+            compute_ms: Wall time in ms of `compute_control`.
+        """
+        return StepRecord(**StepRecord.base_fields(t, obs, action, compute_ms))
+
+    def log_config(self) -> Any:
+        """The controller's resolved parameters for the flight log's metadata."""
+        return {}
 
     def reset(self):
         """Reset internal variables if necessary."""
