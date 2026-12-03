@@ -29,3 +29,5 @@ ros_ws/log
 acados/
 
 MUJOCO_LOG.TXT
+
+wandb/

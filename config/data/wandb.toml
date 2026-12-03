@@ -1,0 +1,4 @@
+entity = "gate-crashers"  # W&B team (or user) that owns the project
+project = "flights"  # W&B project of the flight logs
+
+log_dir = "logs/flights"
