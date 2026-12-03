@@ -84,7 +84,6 @@ def mppi_step(
     grid: TimeGrid,
     cfg: MPPIConfig,
     cg: CostGeometry,
-    max_steps: Array,
     sigma: Array,
     target_ess: float,
     render: bool,
@@ -114,7 +113,6 @@ def mppi_step(
         grid: Time grid of the horizon: the step lengths and the model's discretization per step.
         cfg: Parameters of the controller, for the cost and the progress tracking.
         cg: Sizes of the drone, the gates and the obstacles, see `CostGeometry`.
-        max_steps: Largest progress in meters of a rollout from one state to the next.
         sigma: Per-channel noise standard deviation with shape (4,), for the smoothness cost.
         target_ess: Desired effective sample size as a fraction of the number of samples.
         render: Whether to select the rollouts to draw (static).
@@ -135,8 +133,7 @@ def mppi_step(
         cc=cfg.costs,
         cg=cg,
         w=discount_weights(grid.dts, cfg.costs.discount_tau),
-        max_steps=max_steps,
-        progress_behind=cfg.planner.progress_behind,
+        max_progress_ahead_per_step=cfg.planner.progress_max_speed * grid.dts,
     )
     rollout_fn = partial(rollout, params=params, dts=grid.dts, disc=grid.disc, dist_acc=dist_acc)
 
@@ -199,6 +196,7 @@ class AttitudeMPPI(Controller):
 
         dts = np.full(cfg.horizon, self._dt, dtype=np.float32)
         self._grid = TimeGrid(dts=jnp.asarray(dts), disc=discretize(self._params, dts))
+        self._horizon_duration = float(np.sum(dts))  # seconds, sets the path window's reach
 
         drone_radius = drone_collision_radius(config.sim.drone)
         cost_geometry = CostGeometry(
@@ -225,7 +223,6 @@ class AttitudeMPPI(Controller):
                 grid=self._grid,
                 cfg=self._cfg,
                 cg=cost_geometry,
-                max_steps=cfg.planner.progress_max_speed * self._dt,
                 sigma=sigma,
                 target_ess=cfg.target_ess,
                 render=config.sim.render,
@@ -258,7 +255,7 @@ class AttitudeMPPI(Controller):
         )
 
         # Initialize tracking
-        self._tracker.update(obs, cfg.horizon, self._dt)
+        self._tracker.update(obs, self._horizon_duration, self._dt)
 
         # Warm-up call so the jit compilation happens here and not in the first control step
         jax.block_until_ready(self._run_step(self._key, obs))
@@ -278,7 +275,7 @@ class AttitudeMPPI(Controller):
         # Correct the disturbance estimate with the error of the last step's prediction
         self._update_disturbance(obs)
 
-        self._tracker.update(obs, self._cfg.horizon, self._dt)
+        self._tracker.update(obs, self._horizon_duration, self._dt)
         if self._tracker.progress >= self._tracker.reference.length:
             self._finished = True
 

@@ -66,13 +66,14 @@ class PathTracker:
         """The drone's progress s in meters on the reference path."""
         return self._progress
 
-    def update(self, obs: ObservationDict, horizon: int, dt: float) -> bool:
+    def update(self, obs: ObservationDict, horizon_duration: float, dt: float) -> bool:
         """Follow the planner's path and the drone's progress on it.
 
         Args:
             obs: The current observation, passed on to the high level planner.
-            horizon: Number of steps of the low level controller's horizon.
-            dt: Time step in seconds of the horizon.
+            horizon_duration: Length in seconds of the low level controller's horizon, sets
+                the reach of the path window.
+            dt: Time in seconds since the last update, to predict the progress.
 
         Returns:
             Whether the path changed.
@@ -83,7 +84,7 @@ class PathTracker:
         if updated:
             self._on_new_reference(ref, obs)  # called for MLC's derived from this class
 
-        reach = self.window_speed * horizon * dt
+        reach = self.window_speed * horizon_duration
         if reach != self._reach:
             self._reach = reach
             self._offsets = np.arange(
