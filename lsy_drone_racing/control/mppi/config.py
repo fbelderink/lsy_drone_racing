@@ -36,7 +36,7 @@ class PlannerConfig:
 
     # Progress is tracked state by state along a rollout, so that it cannot jump to a later part
     # of the path that passes close by: from one state to the next it may advance by at most
-    # progress_max_speed * dt and go back by at most progress_back meters
+    # progress_max_speed * dt and go back by at most costs.progress_max_step_back meters
     progress_max_speed: float
     # Window of the reference path in which a rollout's progress is measured, around the drone's
     # progress. Its ends are given in multiples of the reach, the distance a rollout covers at
@@ -69,6 +69,8 @@ class CostConfig:
     # Fraction of the largest position offset by which unrevealed obstacles are inflated
     # (1.0 covers every possible position, 0.0 disables the inflation)
     obstacle_inflation: float
+    # Largest step back in meters of the progress from one rollout state to the next
+    progress_max_step_back: float
 
 
 @dataclass
