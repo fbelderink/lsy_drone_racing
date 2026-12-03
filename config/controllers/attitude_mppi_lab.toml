@@ -21,6 +21,7 @@ smoothness_tolerance = 0.3
 gate_miss_radius = 1.0
 obstacle_margin = 0.05
 obstacle_inflation = 0.5
+progress_max_step_back = 0.1
 
 [planner]
 progress_max_speed = 10.0

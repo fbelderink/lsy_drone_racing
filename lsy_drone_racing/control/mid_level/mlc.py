@@ -64,7 +64,7 @@ class MidLevelController(PathTracker, ABC):
         Returns:
             (H + 1, 6) positions and velocities [x, y, z, vx, vy, vz].
         """
-        self.update(obs, horizon, dt)
+        self.update(obs, horizon * dt, dt)
         ref = self._reference
 
         s = np.zeros(horizon + 1)
