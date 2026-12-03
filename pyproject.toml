@@ -109,7 +109,7 @@ evaluate = { cmd = "python scripts/evaluate.py", description = "Evaluate the con
 ### environments
 [tool.pixi.environments]
 default = { features = ["sim", "data"], solve-group = "default" }
-deploy = { features = ["sim", "gpu", "kilted", "deploy"] }
+deploy = { features = ["sim", "gpu", "kilted", "deploy", "data"] }
 gpu = { features = ["sim", "gpu"], solve-group = "default" }
 tests = { features = ["sim", "rl", "tests"], solve-group = "default" }
 gpu-tests = { features = ["sim", "rl", "gpu", "tests"], solve-group = "default" }
