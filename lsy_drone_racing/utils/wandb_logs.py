@@ -63,9 +63,25 @@ def load_wandb_config(file: Path = CONFIG_FILE) -> WandbConfig:
     if missing:
         raise ValueError(f"Set {', '.join(missing)} in {file}")
     log_dir = Path(cfg.get("log_dir", "logs/flights"))
+    _load_api_key(Path(cfg.get("api_key_file", "secrets/wandb_api_key")))
     return WandbConfig(
         cfg["entity"], cfg["project"], log_dir if log_dir.is_absolute() else ROOT / log_dir
     )
+
+
+def _load_api_key(file: Path):
+    """Use the API key in `file` unless WANDB_API_KEY is set, for machines shared by several users.
+
+    Without the file and the variable, wandb falls back to the key of `wandb login` in ~/.netrc.
+    """
+    file = file if file.is_absolute() else ROOT / file
+    if os.environ.get("WANDB_API_KEY") or not file.exists():
+        return
+    if file.stat().st_mode & 0o077:
+        logger.warning(f"{file} is readable by other users, restrict it with: chmod 600 {file}")
+    key = file.read_text().strip()
+    if key:
+        os.environ["WANDB_API_KEY"] = key
 
 
 def uploaded_flights(cfg: WandbConfig) -> dict[str, bool]:
