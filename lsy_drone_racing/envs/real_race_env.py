@@ -170,6 +170,7 @@ class RealRaceCoreEnv:
 
         self.drone.connect(timeout=10.0)
         self.battery = self._read_battery()
+        self._check_battery(options.get("min_battery_level", 70))
         self.drone.reset(arm=True)
 
         return self.obs(), self.info()
@@ -218,6 +219,26 @@ class RealRaceCoreEnv:
             return None
         logger.info(f"Battery of {self.drone_name}: {vbat:.2f} V ({level} %)")
         return vbat, level
+
+    def _check_battery(self, min_level: int) -> None:
+        """Refuse to fly below `min_level` percent of resting charge, 0 disables the check.
+
+        Raises:
+            RuntimeError: If the battery is below the minimum, or could not be read to check it.
+        """
+        if min_level <= 0:
+            return
+        if self.battery is None:
+            raise RuntimeError(
+                f"Could not read the battery of {self.drone_name} to check it against the minimum "
+                f"of {min_level} %. Retry, or set deploy.min_battery_level = 0 to skip the check."
+            )
+        vbat, level = self.battery
+        if level < min_level:
+            raise RuntimeError(
+                f"{self.drone_name} battery at {level} % ({vbat:.2f} V), below the minimum of "
+                f"{min_level} %. Charge or swap the battery, or lower deploy.min_battery_level."
+            )
 
     def obs(self) -> dict[str, NDArray]:
         """Return the observation of the environment."""

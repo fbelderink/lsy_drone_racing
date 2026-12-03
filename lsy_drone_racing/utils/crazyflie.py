@@ -172,7 +172,10 @@ class Crazyflie:
     def read_battery(self, timeout: float = 2.0) -> tuple[float, int]:
         """Read the battery voltage in V and the charge level in % from the drone.
 
-        Read before arming, the voltage is the resting voltage of the pack.
+        Read it before arming: under load the voltage sags, and so does the level computed from it.
+
+        Args:
+            timeout: Time in seconds to wait for the log sample.
         """
         return self._run(self._read_battery, timeout)
 
@@ -446,15 +449,6 @@ class Crazyflie:
         await param.set("flightmode.stabModeYaw", 1)
         await asyncio.sleep(0.1)
 
-    async def _unlock_thrust(self) -> None:
-        await self._change_commander_level("low")
-        await self.cf.commander().send_setpoint_rpyt(0.0, 0.0, 0.0, 0)
-
-    async def _send_external_pose(self) -> None:
-        pos = self._ros_connector.tf_pos[self.drone_name]
-        quat = self._ros_connector.tf_quat[self.drone_name]
-        await self.cf.localization().external_pose().send_external_pose(pos=pos, quat=quat)
-
     async def _read_battery(self, timeout: float) -> tuple[float, int]:
         block = await self.cf.log().create_block()
         await block.add_variable("pm.vbat")
@@ -465,6 +459,15 @@ class Crazyflie:
         finally:
             await stream.stop()
         return float(sample.data["pm.vbat"]), int(sample.data["pm.batteryLevel"])
+
+    async def _unlock_thrust(self) -> None:
+        await self._change_commander_level("low")
+        await self.cf.commander().send_setpoint_rpyt(0.0, 0.0, 0.0, 0)
+
+    async def _send_external_pose(self) -> None:
+        pos = self._ros_connector.tf_pos[self.drone_name]
+        quat = self._ros_connector.tf_quat[self.drone_name]
+        await self.cf.localization().external_pose().send_external_pose(pos=pos, quat=quat)
 
     async def _start_telemetry_blocks(self, period_ms: int) -> dict[str, Any]:
         log = self.cf.log()
