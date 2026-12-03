@@ -46,6 +46,7 @@ from lsy_drone_racing.control.utils.utils import (
     obstacle_position_uncertainty,
     obstacle_radius,
 )
+from lsy_drone_racing.utils.flight_log import MPPIStepRecord
 
 if TYPE_CHECKING:
     from crazyflow import Sim
@@ -64,6 +65,7 @@ class StepInfo(NamedTuple):
 
     ess: Array  # effective sample size of the update
     lam: Array  # softmin temperature chosen for the update
+    mean_path: Array  # (H + 1, 3) predicted positions of the updated nominal sequence
     preview: RolloutPreview | None  # rollouts to draw, None when not rendering
 
 
@@ -149,8 +151,9 @@ def mppi_step(
         rollout_fn=rollout_fn,
         target_ess=target_ess,
     )
-    preview = rollout_preview(info, rollout_fn(x0, U_new)[..., :3]) if render else None
-    return U_new, StepInfo(ess=info.ess, lam=info.lam, preview=preview)
+    mean_path = rollout_fn(x0, U_new)[..., :3]
+    preview = rollout_preview(info, mean_path) if render else None
+    return U_new, StepInfo(ess=info.ess, lam=info.lam, mean_path=mean_path, preview=preview)
 
 
 class AttitudeMPPI(Controller):
@@ -260,6 +263,12 @@ class AttitudeMPPI(Controller):
         # Initialize tracking
         self._tracker.update(obs, cfg.horizon, self._dt)
 
+        # Flight logging: what the last step planned with, see `log_step`
+        self._logged_reference = None  # reference whose path was last recorded as an event
+        self._step_info: StepInfo | None = None
+        self._plan_thrust = 0.0
+        self._plan_dist = self._dist
+
         # Warm-up call so the jit compilation happens here and not in the first control step
         jax.block_until_ready(self._run_step(self._key, obs))
 
@@ -281,10 +290,13 @@ class AttitudeMPPI(Controller):
         self._tracker.update(obs, self._cfg.horizon, self._dt)
         if self._tracker.progress >= self._tracker.reference.length:
             self._finished = True
+        if self.flight_log is not None and self._tracker.reference is not self._logged_reference:
+            self._log_reference()
 
         # Fresh noise every step: split the key, keep one half and use the other
         self._key, subkey = jax.random.split(self._key)
         U_new, step_info = jax.block_until_ready(self._run_step(subkey, obs))
+        self._step_info, self._plan_thrust, self._plan_dist = step_info, self._thrust, self._dist
 
         self._u_prev = U_new[0]
         self._U_nom = jnp.vstack((U_new[1:], U_new[-1:]))
@@ -355,8 +367,35 @@ class AttitudeMPPI(Controller):
         """
         self._visualizer.draw(sim)
 
+    def log_step(
+        self, t: float, obs: ObservationDict, action: NDArray, compute_ms: float
+    ) -> MPPIStepRecord:
+        """The record of the last control step, with what it planned with."""
+        info = self._step_info
+        return MPPIStepRecord(
+            **MPPIStepRecord.base_fields(t, obs, action, compute_ms),
+            thrust_est=float(self._plan_thrust),
+            dist=np.array(self._plan_dist, dtype=np.float32),
+            progress=float(self._tracker.progress),
+            ess=float(info.ess),
+            lam=float(info.lam),
+            mean_path=np.asarray(info.mean_path, dtype=np.float32),
+        )
+
+    def log_config(self) -> MPPIConfig:
+        """The resolved MPPI parameters."""
+        return self._cfg
+
+    def _log_reference(self):
+        """Record the current reference path, sampled densely, as (P, 4) positions and progress."""
+        ref = self._tracker.reference
+        s = ref.dense_s
+        self.flight_log.event("reference_path", np.column_stack([ref(s), s]).astype(np.float32))
+        self._logged_reference = ref
+
     def episode_callback(self):
         """Reset the internal state."""
+        self._logged_reference = None
         self._finished = False
         self._U_nom = self._U_hover
         self._u_prev = self._U_nom[0]
