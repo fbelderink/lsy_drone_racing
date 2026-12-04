@@ -1,0 +1,9 @@
+entity = "gate-crashers"  # W&B team (or user) that owns the project
+project = "flights"  # W&B project of the flight logs
+
+log_dir = "logs/flights"
+
+# API key for machines shared by several users, relative to the repository root. Used unless
+# WANDB_API_KEY is set; without either, the key of `wandb login` (~/.netrc) is used. The secrets/
+# directory is gitignored. Create it with: install -m 600 /dev/null secrets/wandb_api_key
+api_key_file = "secrets/wandb_api_key"
