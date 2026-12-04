@@ -65,7 +65,15 @@ class CostConfig:
     # Largest distance in meters from a gate's center at which crossing its plane counts as a
     # miss; further away the plane is crossed elsewhere on the track, not at the gate
     gate_miss_radius: float
+    # Margin in meters added to the drone's reach in the gate frame cost, a buffer for the gap
+    # between the planned and the flown path
+    gate_margin: float
     obstacle_margin: float
+    # Collision shape of the drone in the gate frame cost: "sphere" (the collision sphere, the
+    # same for every attitude) or "oriented_box" (the collision box the race environment uses,
+    # turned with the attitude of every state of a rollout). The gate miss and obstacle costs
+    # always use the sphere.
+    drone_shape: str
     # Fraction of the largest position offset by which unrevealed obstacles are inflated
     # (1.0 covers every possible position, 0.0 disables the inflation)
     obstacle_inflation: float
