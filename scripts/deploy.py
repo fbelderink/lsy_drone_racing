@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 import fire
 import gymnasium
+import numpy as np
 import rclpy
 
 from lsy_drone_racing.envs.race_core import RaceCoreEnv
@@ -108,12 +109,18 @@ def main(
         start_time = time.perf_counter()
         while rclpy.ok():
             t_loop = time.perf_counter()
+            if flight_log is not None:
+                t_wall, est_before = time.time(), _estimate_time(env)
             obs, info = env.unwrapped.obs(), env.unwrapped.info()
             obs = {k: v[0] for k, v in obs.items()}
+            if flight_log is not None:
+                est_after = _estimate_time(env)
             t_control = time.perf_counter()
             action = controller.compute_control(obs, info)
             if flight_log is not None:
                 compute_ms = 1e3 * (time.perf_counter() - t_control)
+                # When the state was read and when it was estimated, see `_estimate_time`
+                flight_log.event("timing", np.array([t_wall, est_before, est_after]))
                 flight_log.append(controller.log_step(t_loop, obs, action, compute_ms))
             next_obs, reward, terminated, truncated, info = env.step(action)
             if render:
@@ -150,6 +157,19 @@ def main(
                 log_root = Path(__file__).parents[1] / log_dir
                 path = flight_log.save(log_root, end_reason=reason, final_obs=next_obs)
                 logger.info(f"Flight log saved to {path}")
+
+
+def _estimate_time(env: RealDroneRaceEnv) -> float:
+    """Wall time (`time.time`) at which the drone's latest state estimate arrived.
+
+    Recorded every step as event `timing`, (3,): the wall time at the start of the step (the same
+    instant as the step's `t`, which is `time.perf_counter` time), and this time read right before
+    and right after the observation. Both are equal unless a new estimate arrived while the
+    observation was read, in which case its fields may come from two different estimates. The age
+    of the state at the start of the step is `timing[0] - timing[2]`.
+    """
+    env = env.unwrapped
+    return float(env._ros_connector.est_time[env.drone_name])
 
 
 if __name__ == "__main__":
