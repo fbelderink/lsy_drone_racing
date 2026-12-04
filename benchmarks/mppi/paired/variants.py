@@ -5,6 +5,8 @@ The long-horizon variants were measured before the merge of origin/dev's new def
 only some of these keys, so their old results do not carry over.
 """
 
+import itertools
+
 
 def long_horizon(
     max_length: float = 2.4,
@@ -52,6 +54,46 @@ VARIANTS = {
         }
     },
 }
+
+
+# Which of the dev defaults of 2026-12-03 changes the flights (JWS-18): all combinations of the four
+# changes, flown by the unchanged dev code (`--dev_tree`). A name lists the changes that are on, the
+# others are at their old values: "old" has none, "dev" above has all four. Names are joined with
+# "+" because `run.py` collects results by the glob "<name>_*.json".
+_OLD_NEW = {
+    "ess": ({"target_ess": 0.05}, {"target_ess": 0.01}),
+    "gate": ({"costs": {"gate_weight": 20.0}}, {"costs": {"gate_weight": 5.0}}),
+    "margin": ({"costs": {"obstacle_margin": 0.03}}, {"costs": {"obstacle_margin": 0.05}}),
+    "dist": ({"disturbance": {"alpha": 0.0}}, {"disturbance": {"alpha": 0.05}}),
+}
+
+
+def dev_defaults(*new: str) -> dict:
+    """The dev tree with the changes named in `new` at their new values, all others at the old."""
+    params: dict = {}
+    for name, values in _OLD_NEW.items():
+        for key, value in values[name in new].items():
+            if isinstance(value, dict):
+                params.setdefault(key, {}).update(value)
+            else:
+                params[key] = value
+    return {"tree": "dev", "params": params}
+
+
+for _k in range(len(_OLD_NEW)):
+    for _new in itertools.combinations(_OLD_NEW, _k):
+        VARIANTS["+".join(_new) or "old"] = dev_defaults(*_new)
+
+# The same flights with other sampling noise, to tell a crash caused by a setting from a chance one
+for _r in range(1, 10):
+    for _name, _new in (("old", ()), ("dev", tuple(_OLD_NEW))) + tuple((n, (n,)) for n in _OLD_NEW):
+        _v = dev_defaults(*_new)
+        _v["params"]["rng_seed"] = _r
+        VARIANTS[f"{_name}@r{_r}"] = _v
+    for _name in _OLD_NEW:
+        _v = dev_defaults(*(n for n in _OLD_NEW if n != _name))
+        _v["params"]["rng_seed"] = _r
+        VARIANTS[f"no-{_name}@r{_r}"] = _v
 
 
 # Lap-time sweep of long_T3 (JWS-22), starting from the values recommended in JWS-18 on both
