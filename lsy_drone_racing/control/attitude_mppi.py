@@ -39,6 +39,7 @@ from lsy_drone_racing.control.mppi.dynamics import (
     resample_actions,
     rollout,
     select_grid,
+    thrust_gain,
 )
 from lsy_drone_racing.control.mppi.sampling import gaussian_samples
 from lsy_drone_racing.control.mppi.update import mppi_update
@@ -200,7 +201,8 @@ class AttitudeMPPI(Controller):
         self._u_prev = self._U_nom[0]
         # The thrust is not observed, so it is estimated by passing the commands through the lag
         self._thrust = 0.0
-        self._thrust_dyn_coef = float(self._params["thrust_dyn_coef"])
+        # Share of the gap to the command closed in one control step, as in the rollouts
+        self._thrust_gain = float(thrust_gain(self._params, self._dt))
 
         self._finished = False
 
@@ -338,7 +340,7 @@ class AttitudeMPPI(Controller):
                 self._predict_vel(self._state(obs), jnp.asarray(action), jnp.asarray(self._dist))
             )
 
-        self._thrust += self._thrust_dyn_coef * (action[3] - self._thrust) * self._dt
+        self._thrust += self._thrust_gain * (action[3] - self._thrust)
 
         self._visualizer.update(obs, step_info.preview)
 
