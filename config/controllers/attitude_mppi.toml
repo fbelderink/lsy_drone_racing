@@ -2,24 +2,24 @@
 # The schema with the meaning of every parameter is `lsy_drone_racing/control/mppi/config.py`.
 # A race config can override any of them in its `[controller.mppi]` section.
 
-horizon = 30 # planning steps, 0.6 s at 50 Hz
+horizon = 30 # planning steps, spread over 1.0 to 3.0 s by [grid]
 n_samples = 1024  # sampled action sequences per step
 sigma = [0.9, 0.9, 0.0, 0.3]  # noise std: roll, pitch, yaw (rad), thrust (N)
-sigma_dt_exponent = 0.5  # longer steps get less noise
+sigma_dt_exponent = 2.0  # longer steps get less noise
 near_fraction = 0.0
-target_ess = 0.01  # fraction of samples that should effectively contribute to the update
+target_ess = 0.05  # fraction of samples that should effectively contribute to the update
 rng_seed = 0  # seed of the sampling noise
 
 [costs]
-progress_weight = 30.0
+progress_weight = 300.0
 contouring_weight = 0.4
 smoothness_weight = 0.01
-gate_weight = 5.0
-gate_miss_weight = 300.0
-obstacle_weight = 100.0
+gate_weight = 20.0
+gate_miss_weight = 600.0
+obstacle_weight = 200.0
 discount_tau = 0.3
-progress_tau = 0.0
-miss_tau = 0.0
+progress_tau = 0.2
+miss_tau = 0.3
 contouring_tolerance = 0.13
 smoothness_tolerance = 0.3
 gate_miss_radius = 1.0
@@ -29,7 +29,7 @@ obstacle_inflation = 0.5
 [planner]
 progress_max_speed = 10.0
 progress_behind = 0.1
-progress_ahead = 1.0
+progress_ahead = 0.4
 progress_ds = 0.05
 
 [disturbance]
@@ -38,11 +38,11 @@ max = 3.0
 axes = [0.0, 0.0, 1.0]
 
 [grid]
-n_fine = 30
-min_length = 0.6
-max_length = 0.6
-n_lengths = 1
-n_gates = 1
-gate_speed = 1.8
-margin = 0.2
-substep = 0.025
+n_fine = 15
+min_length = 1.0
+max_length = 3.0
+n_lengths = 15
+n_gates = 2
+gate_speed = 1.4
+margin = 0.3
+substep = 0.04
