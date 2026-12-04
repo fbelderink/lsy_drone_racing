@@ -136,6 +136,22 @@ def state_derivative(x: Array, u: Array, params: dict) -> Array:
     )
 
 
+def thrust_gain(params: dict, dts: NDArray | float) -> NDArray:
+    """Fraction of the gap between command and thrust that the first-order lag closes in a step.
+
+    Exact for a command held over the step. Shared by the rollouts (`discretize`) and the
+    controller's thrust estimate, so that both follow the same model.
+
+    Args:
+        params: Drone parameters.
+        dts: Step length or lengths in seconds.
+
+    Returns:
+        `1 - exp(-k_t * dt)`, with the shape of `dts`.
+    """
+    return 1 - np.exp(-float(params["thrust_dyn_coef"]) * np.asarray(dts))
+
+
 def discretize(params: dict, dts: NDArray) -> Discretization:
     """Exact zero-order-hold discretization of the linear attitude and thrust dynamics.
 
@@ -165,12 +181,11 @@ def discretize(params: dict, dts: NDArray) -> Discretization:
             M[1] = [k_a[axis], k_r[axis], k_c[axis]]
             E = expm(M * dt)
             Ad[i, axis], Bd[i, axis] = E[:2, :2], E[:2, 2]
-    thrust_gain = 1 - np.exp(-float(params["thrust_dyn_coef"]) * np.asarray(dts))
 
     return Discretization(
         Ad=jnp.asarray(Ad, dtype=jnp.float32),
         Bd=jnp.asarray(Bd, dtype=jnp.float32),
-        thrust_gain=jnp.asarray(thrust_gain, dtype=jnp.float32),
+        thrust_gain=jnp.asarray(thrust_gain(params, dts), dtype=jnp.float32),
     )
 
 
