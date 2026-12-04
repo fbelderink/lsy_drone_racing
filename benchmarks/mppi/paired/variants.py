@@ -39,6 +39,9 @@ SAFE |= {"gate_miss_weight": 600.0}
 VARIANTS = {
     "dev": {"tree": "dev"},  # origin/dev as it is, flown from --dev_tree
     "same": {},  # this checkout with its defaults (0.6 s uniform grid)
+    # Both sides with target_ess 0.05 instead of 0.01, which causes crashes (JWS-18)
+    "dev05": {"tree": "dev", "params": {"target_ess": 0.05}},
+    "same05": {"params": {"target_ess": 0.05}},
     # Best long horizon so far: two gates in view 100% of the time (32 unseen real_track seeds)
     "long_T3": long_horizon(3.0, grid={"gate_speed": 1.4, "margin": 0.3}, **SAFE),
     "long_T24": long_horizon(2.4, **SAFE),
