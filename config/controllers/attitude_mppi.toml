@@ -19,7 +19,9 @@ discount_tau = 0.3
 contouring_tolerance = 0.13
 smoothness_tolerance = 0.3
 gate_miss_radius = 1.0
-obstacle_margin = 0.05
+gate_margin = 0.01
+obstacle_margin = 0.03
+drone_shape = "oriented_box"  # collision shape in the gate frame cost: sphere or oriented_box
 obstacle_inflation = 0.5
 
 [planner]

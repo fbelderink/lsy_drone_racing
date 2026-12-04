@@ -20,6 +20,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 from jax import Array
+from jax.scipy.spatial.transform import Rotation
 
 from lsy_drone_racing.control.mppi.config import CostConfig
 from lsy_drone_racing.control.utils.utils import GateGeometry
@@ -31,6 +32,10 @@ class CostGeometry(NamedTuple):
     drone_radius: float  # Radius in meters of the drone's collision sphere
     gate: GateGeometry  # Frame geometry of the gates
     obstacle_contact: float  # Horizontal distance in meters from a pole's axis at contact
+    # Collision shape of the drone in the gate frame cost, see `drone_reach`: "sphere" or
+    # "oriented_box"
+    drone_shape: str = "sphere"
+    drone_box: tuple[float, float, float] = (0.0, 0.0, 0.0)  # Half sizes of the collision box
 
 
 def trajectory_cost(
@@ -73,7 +78,7 @@ def trajectory_cost(
     Returns:
         The scalar cost.
     """
-    pos = X[:, :3]  # Positions of the rollout
+    pos, rpy = X[:, :3], X[:, 3:6]  # Positions and attitudes of the rollout
 
     # Cost for control smoothness
     U_including_prev = jnp.vstack(
@@ -88,7 +93,7 @@ def trajectory_cost(
     path_s, path_dist_sq = _track_path(pos, path_window, progress_behind, max_steps)
     progress = progress_cost(path_s)
     contouring = contouring_cost(path_dist_sq, cc, w)
-    gate_cost = gate_frame_cost(pos, gates, cg, w)
+    gate_cost = gate_frame_cost(pos, rpy, gates, cc, cg, w)
     miss_cost = gate_miss_cost(pos, target_gate, cc, cg)
     obstacles_cost = obstacle_cost(pos, obstacles_pos, obstacles_inflation, cc, cg, w)
 
@@ -137,31 +142,40 @@ def contouring_cost(path_dist_sq: Array, cc: CostConfig, w: Array) -> Array:
     return jnp.sum(w[1:] * path_dist_sq / tol**2)
 
 
-def gate_frame_cost(pos: Array, gates: Array, cg: CostGeometry, w: Array) -> Array:
+def gate_frame_cost(
+    pos: Array, rpy: Array, gates: Array, cc: CostConfig, cg: CostGeometry, w: Array
+) -> Array:
     """Cost of the states inside a gate's frame, for every gate.
 
-    The frame is a square ring around the opening, inflated by the drone's radius. States in the
-    opening or beside the frame are free. Inside the inflated frame, the cost rises from 1 at its
-    edges with the depth into it, in multiples of the drone's radius.
+    The frame is a square ring around the opening, inflated by the drone's reach along the gate's
+    axes (see `drone_reach`) plus a tunable margin. States in the opening or beside the frame are
+    free. Inside the inflated frame, the cost rises from 1 at its edges with the depth into it, in
+    multiples of the drone's radius.
 
     Args:
         pos: Positions of the rollout with shape (H + 1, 3).
+        rpy: Attitudes of the rollout with shape (H + 1, 3).
         gates: Position and normal vector of every gate with shape (n_gates, 6).
+        cc: Weights and tunable constants of the cost.
         cg: Sizes of the drone and the gates.
         w: Weight of every state's running costs with shape (H + 1,).
 
     Returns:
         The scalar cost.
     """
-    r = cg.drone_radius
-    inner, outer = cg.gate.inner - r, cg.gate.outer + r
-    along_normal, in_plane = _gate_frame_coordinates(
-        pos[:, None, :] - gates[None, :, :3], gates[None, :, 3:]
-    )  # (H + 1, n_gates)
+    axes = _gate_axes(gates[:, 3:])  # (n_gates, 3, 3)
+    coords = jnp.abs(jnp.einsum("hgk,gak->hga", pos[:, None, :] - gates[None, :, :3], axes))
+    reach = drone_reach(rpy, axes[None], cg) + cc.gate_margin  # (H + 1, n_gates, 3)
+    # Per in-plane axis: how far a state is past the safe opening, and inside the outer edge
+    past_inner = coords[..., 1:] - (cg.gate.inner - reach[..., 1:])
+    inside_outer = (cg.gate.outer + reach[..., 1:]) - coords[..., 1:]
     in_frame = (
-        (jnp.abs(along_normal) < cg.gate.half_depth + r) & (in_plane > inner) & (in_plane < outer)
+        (coords[..., 0] < cg.gate.half_depth + reach[..., 0])
+        & jnp.any(past_inner > 0, axis=-1)
+        & jnp.all(inside_outer > 0, axis=-1)
     )
-    depth = jnp.minimum(in_plane - inner, outer - in_plane) / r
+    depth = jnp.minimum(jnp.max(past_inner, axis=-1), jnp.min(inside_outer, axis=-1))
+    depth /= cg.drone_radius
     return jnp.sum(w[:, None] * jnp.where(in_frame, (1 + depth) ** 2, 0.0))
 
 
@@ -263,6 +277,48 @@ def _gate_frame_coordinates(offset: Array, normal: Array) -> tuple[Array, Array]
         jnp.abs(jnp.sum(offset * horizontal_axis, axis=-1)), jnp.abs(offset[..., 2])
     )
     return along_normal, in_plane
+
+
+def drone_reach(rpy: Array, directions: Array, cg: CostGeometry) -> Array:
+    """How far the drone's collision shape reaches from its position along unit directions.
+
+    - "sphere": the collision sphere's radius, whatever the attitude.
+    - "oriented_box": the collision box, turned with the state's attitude. With half sizes a and
+      body axes e_i it reaches sum_i a_i |d . e_i| along d, e.g. for a 7 x 7 x 2 cm box: 7 cm
+      along a side, 9.9 cm along its horizontal diagonal, 10.1 cm towards a corner.
+
+    Args:
+        rpy: Attitudes with shape (T, 3).
+        directions: Unit vectors in the world frame with shape (T or 1, ..., 3).
+        cg: Shape and size of the drone.
+
+    Returns:
+        The reach in meters with shape (T, ...).
+    """
+    shape = (rpy.shape[0], *directions.shape[1:-1])
+    if cg.drone_shape == "sphere":
+        return jnp.full(shape, cg.drone_radius)
+    if cg.drone_shape != "oriented_box":
+        raise ValueError(f"Unknown drone shape {cg.drone_shape!r}")
+    body_axes = Rotation.from_euler("xyz", rpy).as_matrix()  # columns are the body axes, (T, 3, 3)
+    body_axes = body_axes.reshape(rpy.shape[0], *(1,) * (len(shape) - 1), 3, 3)
+    projections = jnp.abs(jnp.einsum("...k,...ki->...i", directions, body_axes))
+    return jnp.broadcast_to(projections @ jnp.asarray(cg.drone_box), shape)
+
+
+def _gate_axes(normal: Array) -> Array:
+    """A gate's axes in the world frame: its normal, horizontal and vertical axis.
+
+    Args:
+        normal: The gate's unit normal with shape (..., 3).
+
+    Returns:
+        The axes as rows with shape (..., 3, 3).
+    """
+    vertical = jnp.broadcast_to(jnp.array([0.0, 0.0, 1.0]), normal.shape)
+    horizontal = jnp.cross(normal, vertical)
+    horizontal /= jnp.maximum(jnp.linalg.norm(horizontal, axis=-1, keepdims=True), 1e-9)
+    return jnp.stack([normal, horizontal, vertical], axis=-2)
 
 
 def _track_path(
