@@ -41,6 +41,7 @@ from lsy_drone_racing.control.mppi.update import mppi_update
 from lsy_drone_racing.control.mppi.visualization import RolloutPreview, Visualizer, rollout_preview
 from lsy_drone_racing.control.planner.high_level_planner import SplinePlanner
 from lsy_drone_racing.control.utils.utils import (
+    drone_collision_box,
     drone_collision_radius,
     gate_geometry,
     obstacle_position_uncertainty,
@@ -205,6 +206,8 @@ class AttitudeMPPI(Controller):
             drone_radius=drone_radius,
             gate=gate_geometry(),
             obstacle_contact=drone_radius + obstacle_radius(),
+            drone_shape=cfg.costs.drone_shape,
+            drone_box=tuple(drone_collision_box(config.sim.drone)),
         )
         sigma = jnp.asarray(cfg.sigma, dtype=jnp.float32)  # noise std: r, p, y, thrust
         lo, hi = action_limits(self._params)
