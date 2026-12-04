@@ -52,3 +52,52 @@ VARIANTS = {
         }
     },
 }
+
+
+# Lap-time sweep of long_T3 (JWS-22), starting from the values recommended in JWS-18 on both
+# sides: target_ess 0.05 and gate_weight 20 (obstacle_margin 0.05 and the disturbance estimate are
+# the defaults already). Names have no "_", as `run.py` collects results by "<name>_*.json".
+def tuned(max_length: float = 3.0, rng_seed: int = 0, **changes: float) -> dict:
+    """long_T3 with the JWS-18 values; `changes` are long_horizon arguments or costs."""
+    costs = {**SAFE, "gate_weight": 20.0}
+    v = long_horizon(max_length, grid={"gate_speed": 1.4, "margin": 0.3}, **{**costs, **changes})
+    v["params"] |= {"target_ess": 0.05, "rng_seed": rng_seed}
+    return v
+
+
+VARIANTS["devrec"] = {"tree": "dev", "params": {"target_ess": 0.05, "costs": {"gate_weight": 20.0}}}
+VARIANTS |= {
+    "base": tuned(),
+    "gate40": tuned(gate_weight=40.0),
+    "w150": tuned(progress_weight=150.0),
+    "w300": tuned(progress_weight=300.0),
+    "w300crash": tuned(progress_weight=300.0, obstacle_weight=300.0, gate_miss_weight=900.0),
+    "ptau02": tuned(progress_tau=0.2),
+    "ptau045": tuned(progress_tau=0.45),
+    "exp10": tuned(sigma_dt_exponent=1.0),
+    "exp15": tuned(sigma_dt_exponent=1.5),
+    "fine20": tuned(n_fine=20),
+    "miss06": tuned(miss_tau=0.6),
+    "miss10": tuned(miss_tau=1.0),
+}
+# Second round: the faster levers combined with the ones that finished more often
+VARIANTS |= {
+    "w250": tuned(progress_weight=250.0),
+    "w300p02": tuned(progress_weight=300.0, progress_tau=0.2),
+    "w400p02": tuned(progress_weight=400.0, progress_tau=0.2),
+    "w300g40": tuned(progress_weight=300.0, gate_weight=40.0),
+    "w300m10": tuned(progress_weight=300.0, miss_tau=1.0),
+    "exp10p02": tuned(sigma_dt_exponent=1.0, progress_tau=0.2),
+    "exp10g40": tuned(sigma_dt_exponent=1.0, gate_weight=40.0),
+}
+# Third round: around the fastest settings that still finished as often as dev
+VARIANTS |= {
+    "w250p02": tuned(progress_weight=250.0, progress_tau=0.2),
+    "w300p015": tuned(progress_weight=300.0, progress_tau=0.15),
+    "w300p025": tuned(progress_weight=300.0, progress_tau=0.25),
+    "w350p02": tuned(progress_weight=350.0, progress_tau=0.2),
+    "w300p02f12": tuned(progress_weight=300.0, progress_tau=0.2, n_fine=12),
+    "w300p02e15": tuned(progress_weight=300.0, progress_tau=0.2, sigma_dt_exponent=1.5),
+    "w300p02g40": tuned(progress_weight=300.0, progress_tau=0.2, gate_weight=40.0),
+    "w300exp10p02": tuned(progress_weight=300.0, progress_tau=0.2, sigma_dt_exponent=1.0),
+}
