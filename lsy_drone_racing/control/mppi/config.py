@@ -59,6 +59,9 @@ class CostConfig:
 
     # Exponential discount for running costs, 0 for none.
     discount_tau: float
+    # Exponential discount for the progress, 0 to reward only the progress at the horizon's end
+    progress_tau: float
+    miss_tau: float  # Exponential discount for missing a gate, 0 for none
 
     contouring_tolerance: float  # Tolerance in meters for the distance to the path
     smoothness_tolerance: float  # Tolerance for control smoothness in multiples of sigma
@@ -86,14 +89,36 @@ class DisturbanceConfig:
 
 
 @dataclass
+class GridConfig:
+    """Parameters of the time grid: short steps first, then steps that grow geometrically.
+
+    The horizon length is chosen every control step, so that the drone reaches the gate
+    `n_gates` ahead within it, and is limited to [min_length, max_length]. The number of steps
+    stays the same, so the computation time does not depend on the length.
+    """
+
+    n_fine: int  # Number of leading steps with the length of the control period
+    min_length: float  # Shortest horizon in seconds
+    max_length: float  # Longest horizon in seconds, equal to min_length for a fixed horizon
+    n_lengths: int  # Number of horizon lengths between the limits that are prepared
+    n_gates: int  # Number of upcoming gates the horizon has to cover
+    gate_speed: float  # Speed in m/s at which the drone is expected to reach these gates
+    margin: float  # Time in seconds added to the expected time to reach them
+    substep: float  # Longest time in seconds between two states checked by the cost
+
+
+@dataclass
 class MPPIConfig:
     """Parameters of the MPPI controller."""
 
     horizon: int
     n_samples: int
     sigma: tuple[float, float, float, float]
+    sigma_dt_exponent: float  # The noise of a step scales with (dt_control / dt)^exponent
+    near_fraction: float  # Fraction of samples with noise on the first grid.n_fine steps only
     target_ess: float
     rng_seed: int
+    grid: GridConfig
     costs: CostConfig
     planner: PlannerConfig
     disturbance: DisturbanceConfig
