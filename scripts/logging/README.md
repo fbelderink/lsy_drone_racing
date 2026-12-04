@@ -46,6 +46,13 @@ The MPPI controller adds its internals: thrust and disturbance estimates, progre
 ESS, temperature, and the planned path of every step. It also records the reference path whenever
 the planner changes it.
 
+In the lab, every step also stores when the state was estimated, as event `timing`:
+`[wall time at the start of the step, estimate arrival time before reading the state, the same after]`,
+all `time.time()`. `t` is `time.perf_counter()` time, so `timing[:, 0]` aligns the two clocks,
+and `timing[:, 0] - timing[:, 2]` is the age of the state when the step started. If the two
+arrival times differ, a new estimate arrived while the state was read. See `_estimate_time` in
+`scripts/deploy.py`.
+
 Once per flight, the log also stores:
 
 - **Metadata:** controller, configs, git commit (and whether there were uncommitted changes),
