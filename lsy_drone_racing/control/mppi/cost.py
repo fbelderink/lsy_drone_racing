@@ -19,6 +19,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 from lsy_drone_racing.control.mppi.config import CostConfig
@@ -33,21 +34,82 @@ class CostGeometry(NamedTuple):
     obstacle_contact: float  # Horizontal distance in meters from a pole's axis at contact
 
 
+class CheckTimes(NamedTuple):
+    """Times at which the cost checks a rollout, between and at its states.
+
+    With long steps, a rollout could pass a gate's frame or a pole between two states unseen. The
+    position is therefore interpolated at S times with at most `grid.substep` between them.
+    """
+
+    step: Array  # (S,) step the time lies in
+    frac: Array  # (S,) where in the step, in (0, 1]
+    t: Array  # (S,) time in seconds
+    dt: Array  # (S,) time in seconds since the previous check
+
+
+def check_times(dts: Array, n_sub: Array) -> CheckTimes:
+    """Divide every step of a grid evenly.
+
+    Args:
+        dts: Step lengths with shape (H,).
+        n_sub: Number of checks per step (concrete integers) with shape (H,).
+
+    Returns:
+        The S = sum(n_sub) check times.
+    """
+    step = np.repeat(np.arange(len(n_sub)), n_sub)
+    frac = np.concatenate([np.arange(1, n + 1) / n for n in n_sub]).astype(np.float32)
+    t_start = jnp.cumsum(dts) - dts
+    return CheckTimes(
+        step=jnp.asarray(step),
+        frac=jnp.asarray(frac),
+        t=t_start[step] + frac * dts[step],
+        dt=dts[step] / jnp.asarray(n_sub)[step],
+    )
+
+
+def interpolate_positions(X: Array, dts: Array, ct: CheckTimes) -> Array:
+    """Positions of a rollout at the check times, by cubic Hermite interpolation.
+
+    Args:
+        X: State trajectory with shape (H + 1, 13).
+        dts: Step lengths with shape (H,).
+        ct: The check times.
+
+    Returns:
+        The initial position followed by the positions at the check times, (S + 1, 3).
+    """
+    f = ct.frac[:, None]
+    h = dts[ct.step][:, None]
+    p0, p1 = X[ct.step, :3], X[ct.step + 1, :3]
+    v0, v1 = X[ct.step, 6:9], X[ct.step + 1, 6:9]
+    pos = (
+        (1 + 2 * f) * (1 - f) ** 2 * p0
+        + f * (1 - f) ** 2 * h * v0
+        + f**2 * (3 - 2 * f) * p1
+        + f**2 * (f - 1) * h * v1
+    )
+    return jnp.vstack((X[:1, :3], pos))
+
+
 def trajectory_cost(
     X: Array,
     U: Array,
     u_prev: Array,
     gates: Array,
-    target_gate: Array,
+    target_gates: Array,
     path_window: Array,
     obstacles_pos: Array,
     obstacles_inflation: Array,
     sigma: Array,
     cc: CostConfig,
     cg: CostGeometry,
-    w: Array,
-    max_steps: Array,
+    dts: Array,
+    ct: CheckTimes,
+    dt_control: float,
+    max_speed: float,
     progress_behind: float,
+    path_reach: tuple[int, int],
 ) -> Array:
     """Cost of a single rollout: the weighted sum of the terms in this module.
 
@@ -56,7 +118,7 @@ def trajectory_cost(
         U: Action sequence with shape (H, 4).
         u_prev: Last applied action with shape (4,), for the smoothness of the first action.
         gates: Position and normal vector of every gate with shape (n_gates, 6).
-        target_gate: The next gate of the race with shape (7,), see `gate_miss_cost`.
+        target_gates: The next gates of the race with shape (n, 7), see `gate_miss_cost`.
         path_window: Points of the reference path around the drone's progress with shape (P, 4):
             positions and their progress relative to the drone's, in meters.
         obstacles_pos: Observed obstacle positions with shape (n_obstacles, 3).
@@ -66,14 +128,21 @@ def trajectory_cost(
             the smoothness cost.
         cc: Weights and tunable constants of the cost.
         cg: Sizes of the drone, the gates and the obstacles.
-        w: Weight of every state's running costs with shape (H + 1,), e.g. a discount over time.
-        max_steps: Largest progress in meters from one state to the next.
+        dts: Step lengths with shape (H,).
+        ct: Times at which the rollout is checked.
+        dt_control: Control period in seconds. A running cost that lasts this long counts once, so
+            the weights do not depend on the spacing of the checks.
+        max_speed: Largest progress in m/s of a rollout.
         progress_behind: Largest step back in meters of the progress from one state to the next.
+        path_reach: Number of window points a check can reach behind and ahead of the previous one.
 
     Returns:
         The scalar cost.
     """
-    pos = X[:, :3]  # Positions of the rollout
+    # Positions of the rollout at the check times
+    pos = interpolate_positions(X, dts, ct)
+    w = discount_weights(ct.t, cc.discount_tau) * ct.dt / dt_control
+    w = jnp.concatenate((jnp.ones(1), w))
 
     # Cost for control smoothness
     U_including_prev = jnp.vstack(
@@ -85,11 +154,13 @@ def trajectory_cost(
     control_diff /= cc.smoothness_tolerance * jnp.maximum(1e-6, sigma)
     smoothness_cost = jnp.sum(jnp.linalg.norm(control_diff, axis=1))
 
-    path_s, path_dist_sq = _track_path(pos, path_window, progress_behind, max_steps)
-    progress = progress_cost(path_s)
+    path_s, path_dist_sq = _track_path(
+        pos, path_window, progress_behind, max_speed * ct.dt, *path_reach
+    )
+    progress = progress_cost(path_s, discount_weights(ct.t, cc.progress_tau))
     contouring = contouring_cost(path_dist_sq, cc, w)
     gate_cost = gate_frame_cost(pos, gates, cg, w)
-    miss_cost = gate_miss_cost(pos, target_gate, cc, cg)
+    miss_cost = gate_miss_cost(pos, target_gates, discount_weights(ct.t, cc.miss_tau), cc, cg)
     obstacles_cost = obstacle_cost(pos, obstacles_pos, obstacles_inflation, cc, cg, w)
 
     return (
@@ -102,20 +173,24 @@ def trajectory_cost(
     )
 
 
-def progress_cost(path_s: Array) -> Array:
-    """Negative progress along the reference path at the end of the rollout, in meters.
+def progress_cost(path_s: Array, w: Array) -> Array:
+    """Negative progress along the reference path, in meters.
+
+    Progress made later weighs less. Without a discount (all weights 1) it is the progress at the
+    end of the rollout.
 
     As the softmin weights only depend on cost differences, rewarding progress is the same as
     penalizing the lack of it: hovering or flying backwards costs more than every rollout that
     advances.
 
     Args:
-        path_s: Progress (H,) in meters of the rollout's states after the first.
+        path_s: Progress (S,) in meters of the rollout at the check times.
+        w: Weight (S,) of the progress made up to every check since the previous one.
 
     Returns:
         The scalar cost, the negative progress.
     """
-    return -path_s[-1]
+    return -jnp.sum(w * jnp.diff(path_s, prepend=0.0))
 
 
 def contouring_cost(path_dist_sq: Array, cc: CostConfig, w: Array) -> Array:
@@ -125,10 +200,10 @@ def contouring_cost(path_dist_sq: Array, cc: CostConfig, w: Array) -> Array:
     a state is, so it does not pull a rollout towards a reference that runs ahead or behind.
 
     Args:
-        path_dist_sq: Squared distance (H,) of the rollout's states after the first to the
+        path_dist_sq: Squared distance (S,) of the rollout's positions after the first to the
             path.
         cc: Weights and tunable constants of the cost.
-        w: Weight of every state's running costs with shape (H + 1,).
+        w: Weight of every state's running costs with shape (S + 1,).
 
     Returns:
         The scalar cost.
@@ -145,10 +220,10 @@ def gate_frame_cost(pos: Array, gates: Array, cg: CostGeometry, w: Array) -> Arr
     edges with the depth into it, in multiples of the drone's radius.
 
     Args:
-        pos: Positions of the rollout with shape (H + 1, 3).
+        pos: Positions of the rollout with shape (S + 1, 3).
         gates: Position and normal vector of every gate with shape (n_gates, 6).
         cg: Sizes of the drone and the gates.
-        w: Weight of every state's running costs with shape (H + 1,).
+        w: Weight of every state's running costs with shape (S + 1,).
 
     Returns:
         The scalar cost.
@@ -157,7 +232,7 @@ def gate_frame_cost(pos: Array, gates: Array, cg: CostGeometry, w: Array) -> Arr
     inner, outer = cg.gate.inner - r, cg.gate.outer + r
     along_normal, in_plane = _gate_frame_coordinates(
         pos[:, None, :] - gates[None, :, :3], gates[None, :, 3:]
-    )  # (H + 1, n_gates)
+    )  # (S + 1, n_gates)
     in_frame = (
         (jnp.abs(along_normal) < cg.gate.half_depth + r) & (in_plane > inner) & (in_plane < outer)
     )
@@ -165,40 +240,49 @@ def gate_frame_cost(pos: Array, gates: Array, cg: CostGeometry, w: Array) -> Arr
     return jnp.sum(w[:, None] * jnp.where(in_frame, (1 + depth) ** 2, 0.0))
 
 
-def gate_miss_cost(pos: Array, target_gate: Array, cc: CostConfig, cg: CostGeometry) -> Array:
-    """Cost of missing the next gate: crossing its plane outside the opening.
+def gate_miss_cost(
+    pos: Array, target_gates: Array, w: Array, cc: CostConfig, cg: CostGeometry
+) -> Array:
+    """Cost of missing one of the next gates: crossing its plane outside the opening.
 
-    Only the next gate of the race is checked, in the direction it has to be passed. A crossing
-    outside the safe opening (the opening minus the drone's radius), but close enough to the
-    gate's center to belong to it, is a miss, which includes flying past the gate. Rollouts that
-    do not reach the plane are not judged here, how fast to get there is left to the other costs.
+    The next gates of the race are checked in order, each in the direction it has to be passed.
+    A crossing outside the safe opening (the opening minus the drone's radius), but close enough to
+    the gate's center to belong to it, is a miss, which includes flying past the gate. A later gate
+    is only checked after the gate before it was passed, as the path may cross its plane earlier.
+    Rollouts that do not reach the plane are not judged here, how fast to get there is left to the
+    other costs.
 
-    A miss is not discounted like the running costs: it decides the race wherever in the horizon
-    it happens, and a discounted miss far ahead would be cheaper than slowing down now to avoid
-    it.
+    A miss decides the race wherever in the horizon it happens, so it is discounted separately from
+    the running costs, with a longer time constant or not at all.
 
     Args:
-        pos: Positions of the rollout with shape (H + 1, 3).
-        target_gate: Position, normal in the passing direction and a validity flag (1 if there is
-            a next gate, else 0) of the next gate, shape (7,).
+        pos: Positions of the rollout with shape (S + 1, 3).
+        target_gates: Position, normal in the passing direction and a validity flag (1 if there is
+            such a gate, else 0) of the next gates, shape (n, 7).
+        w: Weight (S,) of a miss at every check time.
         cc: Weights and tunable constants of the cost.
         cg: Sizes of the drone and the gates.
 
     Returns:
-        The scalar cost, 1 if the rollout misses the gate, else 0.
+        The scalar cost: the weights of all misses summed, at most one per gate.
     """
-    center, normal, valid = target_gate[:3], target_gate[3:6], target_gate[6]
     opening = cg.gate.inner - cg.drone_radius
+    cost = 0.0
+    started = jnp.ones(len(pos) - 1, dtype=bool)  # steps after the previous gate's pass
+    for gate in target_gates:
+        center, normal, valid = gate[:3], gate[3:6], gate[6]
+        # steps (S,) that cross the plane forwards, and where between the two positions they do
+        x = (pos - center) @ normal
+        forward = (x[:-1] < 0) & (x[1:] >= 0)
+        t = x[:-1] / jnp.where(forward, x[:-1] - x[1:], 1.0)
+        crossing_pos = pos[:-1] + t[:, None] * (pos[1:] - pos[:-1])
+        _, in_plane = _gate_frame_coordinates(crossing_pos - center, normal)
 
-    # steps (H,) that cross the plane forwards, and where between the two states they cross it
-    x = (pos - center) @ normal
-    forward = (x[:-1] < 0) & (x[1:] >= 0)
-    t = x[:-1] / jnp.where(forward, x[:-1] - x[1:], 1.0)
-    crossing_pos = pos[:-1] + t[:, None] * (pos[1:] - pos[:-1])
-    _, in_plane = _gate_frame_coordinates(crossing_pos - center, normal)
-
-    miss = forward & (in_plane > opening) & (in_plane < cc.gate_miss_radius)
-    return valid * jnp.any(miss)
+        miss = started & forward & (in_plane > opening) & (in_plane < cc.gate_miss_radius)
+        cost += valid * jnp.max(w * miss)
+        passed = started & forward & (in_plane <= opening)
+        started = jnp.cumsum(passed) > 0
+    return cost
 
 
 def obstacle_cost(
@@ -218,13 +302,13 @@ def obstacle_cost(
     outside the tube and rises quadratically to 1 at the disk's edge, and further inside it.
 
     Args:
-        pos: Positions of the rollout with shape (H + 1, 3).
+        pos: Positions of the rollout with shape (S + 1, 3).
         obstacles_pos: Observed obstacle positions with shape (n_obstacles, 3).
         obstacles_inflation: Largest offset in meters of every obstacle from its observed position
             with shape (n_obstacles,), 0 once its true position is revealed.
         cc: Weights and tunable constants of the cost.
         cg: Sizes of the drone and the obstacles.
-        w: Weight of every state's running costs with shape (H + 1,).
+        w: Weight of every state's running costs with shape (S + 1,).
 
     Returns:
         The scalar cost.
@@ -236,12 +320,8 @@ def obstacle_cost(
     return jnp.sum(w[:, None] * tube_penetration**2)
 
 
-def discount_weights(dts: Array, tau: float) -> Array:
-    """Weight of every state's running costs, exp(-t / tau) at the state's time, shape (H + 1,).
-
-    tau = 0 disables the discount (all weights 1).
-    """
-    t = jnp.concatenate((jnp.zeros(1), jnp.cumsum(dts)))
+def discount_weights(t: Array, tau: float) -> Array:
+    """Weight exp(-t / tau) of a cost at the times t. tau = 0 disables the discount (all 1)."""
     return jnp.exp(-t / tau) if tau > 0 else jnp.ones_like(t)
 
 
@@ -266,7 +346,12 @@ def _gate_frame_coordinates(offset: Array, normal: Array) -> tuple[Array, Array]
 
 
 def _track_path(
-    pos: Array, path_window: Array, progress_behind: float, max_steps: Array
+    pos: Array,
+    path_window: Array,
+    progress_behind: float,
+    max_steps: Array,
+    n_behind: int,
+    n_ahead: int,
 ) -> tuple[Array, Array]:
     """Follow a rollout along the reference path: its progress and distance to the path per state.
 
@@ -280,28 +365,41 @@ def _track_path(
     the path's tangent there, so the spacing of the window's points does not add to it.
 
     Args:
-        pos: Positions of the rollout with shape (H + 1, 3).
+        pos: Positions of the rollout with shape (S + 1, 3).
         path_window: Points of the reference path with shape (P, 4): positions and their
             progress relative to the drone's current progress, in meters.
         progress_behind: Largest step back in meters of the progress from one state to the next.
-        max_steps: Largest progress in meters from one state to the next.
+        max_steps: Largest progress in meters from one position to the next with shape (S,).
+        n_behind: Number of window points a step back can reach.
+        n_ahead: Number of window points a step ahead can reach.
 
     Returns:
-        Progress (H,) in meters relative to the drone's progress and squared distance (H,) to the
-        path, of the states after the first.
+        Progress (S,) in meters relative to the drone's progress and squared distance (S,) to the
+        path, of the positions after the first.
     """
     points, offsets = path_window[:, :3], path_window[:, 3]
     tangents = jnp.diff(points, axis=0, append=2 * points[-1:] - points[-2:-1])
     tangents /= jnp.maximum(jnp.linalg.norm(tangents, axis=-1, keepdims=True), 1e-9)
 
-    def step(s_prev: Array, p: Array) -> tuple[Array, tuple[Array, Array]]:
-        reachable = (offsets >= s_prev - progress_behind) & (offsets <= s_prev + max_steps)
-        nearest = jnp.argmin(
-            jnp.where(reachable, jnp.sum(jnp.square(points - p), axis=-1), jnp.inf)
+    # the window is clipped at the path's start, which repeats its first point
+    distinct = jnp.append(jnp.diff(offsets) > 1e-6, True)
+    local = jnp.arange(-n_behind, n_ahead + 1)
+
+    def step(i_prev: Array, inputs: tuple[Array, Array]) -> tuple[Array, tuple[Array, Array]]:
+        p, max_step = inputs
+        # only the few points around the previous one can be reached, the rest is not looked at
+        idx = jnp.clip(i_prev + local, 0, len(points) - 1)
+        s_prev, s = offsets[i_prev], offsets[idx]
+        reachable = (
+            (s >= s_prev - progress_behind) & (s <= s_prev + max_step + 1e-4) & distinct[idx]
         )
+        reachable |= idx == i_prev
+        dist_sq = jnp.sum(jnp.square(points[idx] - p), axis=-1)
+        nearest = idx[jnp.argmin(jnp.where(reachable, dist_sq, jnp.inf))]
         d = p - points[nearest]
         lateral = d - jnp.dot(d, tangents[nearest]) * tangents[nearest]
-        return offsets[nearest], (offsets[nearest], jnp.sum(jnp.square(lateral)))
+        return nearest, (offsets[nearest], jnp.sum(jnp.square(lateral)))
 
-    _, (s, dist_sq) = jax.lax.scan(step, jnp.asarray(0.0, dtype=offsets.dtype), pos[1:])
+    start = jnp.argmin(jnp.abs(offsets) + jnp.where(distinct, 0.0, jnp.inf))
+    _, (s, dist_sq) = jax.lax.scan(step, start, (pos[1:], max_steps))
     return s, dist_sq
