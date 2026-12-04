@@ -14,6 +14,7 @@ State and input conventions follow the attitude MPC controller, with the thrust 
 
 from __future__ import annotations
 
+import time
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -172,6 +173,19 @@ def mppi_step(
     return U_new, StepInfo(ess=info.ess, lam=info.lam, preview=preview)
 
 
+def _compiler_options() -> dict[str, str]:
+    """XLA options for the jitted MPPI step.
+
+    On the CPU, XLA hands some small reductions inside loops to YNNPACK (from 128 samples on). In
+    the step, e.g. the distance to the path inside the `_track_path` scan, a YNNPACK call costs
+    far more than the computation, so the step is about twice as fast without them. The results
+    only change by float rounding.
+    """
+    if jax.default_backend() != "cpu":
+        return {}
+    return {"xla_cpu_experimental_ynn_fusion_type": ""}
+
+
 class AttitudeMPPI(Controller):
     """Sampling-based MPC using the collective thrust and attitude interface."""
 
@@ -264,7 +278,8 @@ class AttitudeMPPI(Controller):
                 sigma=sigma,
                 target_ess=cfg.target_ess,
                 render=config.sim.render,
-            )
+            ),
+            compiler_options=_compiler_options(),
         )
 
         # DEBUGGING INFO
@@ -323,7 +338,11 @@ class AttitudeMPPI(Controller):
 
         # Fresh noise every step: split the key, keep one half and use the other
         self._key, subkey = jax.random.split(self._key)
+        t_start = time.perf_counter()
         U_new, step_info = jax.block_until_ready(self._run_step(subkey, obs))
+        self._step_ms.append(1e3 * (time.perf_counter() - t_start))
+        self._ess = float(step_info.ess)
+        self._lam = float(step_info.lam)
 
         self._u_prev = U_new[0]
         # Shifted to the next control step and its grid inside the next MPPI step
@@ -341,13 +360,6 @@ class AttitudeMPPI(Controller):
         self._thrust += self._thrust_dyn_coef * (action[3] - self._thrust) * self._dt
 
         self._visualizer.update(obs, step_info.preview)
-
-        """ debugging info
-        t_start = time.perf_counter() TODO relocate to start
-        self._step_ms.append(1e3 * (time.perf_counter() - t_start))
-        self._ess = float(ess)
-        self._lam = float(lam)
-        """
 
         return action
 
@@ -404,6 +416,7 @@ class AttitudeMPPI(Controller):
         self._thrust = 0.0
         self._dist = np.zeros(3, dtype=np.float32)
         self._vel_pred = None
+        self._step_ms = []
 
     def _run_step(self, key: Array, obs: ObservationDict) -> tuple[Array, StepInfo]:
         """Run one jitted MPPI step with the per-step data taken from the observation."""

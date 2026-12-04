@@ -16,6 +16,7 @@ import warnings
 from pathlib import Path
 
 import gymnasium
+import jax
 import numpy as np
 from gymnasium.wrappers.jax_to_numpy import JaxToNumpy
 
@@ -51,6 +52,16 @@ def main(tree: str, config: str, seeds: str, out: str):
         obs, info = env.reset()
         ctrl = AttitudeMPPI(obs, info, cfg)
         steps, passed_at, n_passed, horizon, step_ms = 0, [], 0, [], []
+        # Time the jitted MPPI step alone too, the same way in every tree
+        mppi_ms, jitted_step = [], ctrl._step
+
+        def timed_step(*args: object, **kwargs: object) -> object:
+            t = time.perf_counter()
+            out = jax.block_until_ready(jitted_step(*args, **kwargs))
+            mppi_ms.append(1e3 * (time.perf_counter() - t))
+            return out
+
+        ctrl._step = timed_step
         while True:
             t0 = time.perf_counter()
             action = ctrl.compute_control(obs, info)
@@ -83,6 +94,8 @@ def main(tree: str, config: str, seeds: str, out: str):
                 "time": steps / cfg.env.freq,
                 "ms_median": float(np.median(step_ms)),
                 "ms_p95": float(np.percentile(step_ms, 95)),
+                "mppi_ms_median": float(np.median(mppi_ms)),
+                "mppi_ms_p95": float(np.percentile(mppi_ms, 95)),
                 "two_gate_coverage": float(np.mean(covered)) if covered else None,
                 "truncated": bool(truncated),
             }
