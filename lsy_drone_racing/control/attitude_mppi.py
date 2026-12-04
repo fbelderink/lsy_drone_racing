@@ -27,14 +27,18 @@ from scipy.spatial.transform import Rotation as R
 from lsy_drone_racing.control import Controller
 from lsy_drone_racing.control.mid_level.path_tracker import PathTracker
 from lsy_drone_racing.control.mppi.config import MPPIConfig, load_mppi_config
-from lsy_drone_racing.control.mppi.cost import CostGeometry, discount_weights, trajectory_cost
+from lsy_drone_racing.control.mppi.cost import CostGeometry, check_times, trajectory_cost
 from lsy_drone_racing.control.mppi.dynamics import (
     TimeGrid,
     action_limits,
+    build_grids,
     discretize,
     dynamics_step,
+    geometric_steps,
     hover_thrust,
+    resample_actions,
     rollout,
+    select_grid,
 )
 from lsy_drone_racing.control.mppi.sampling import gaussian_samples
 from lsy_drone_racing.control.mppi.update import mppi_update
@@ -75,18 +79,22 @@ def mppi_step(
     U_nom: Array,
     u_prev: Array,
     gates: Array,
-    target_gate: Array,
+    target_gates: Array,
     path_window: Array,
     obstacles_pos: Array,
     obstacles_inflation: Array,
     dist_acc: Array,
+    grid_index: Array,
+    grid_index_prev: Array,
     *,
     sample_fn: SampleFunction,
     params: dict,
-    grid: TimeGrid,
+    grids: TimeGrid,
+    n_sub: tuple[int, ...],
+    path_reach: tuple[int, int],
+    dt: float,
     cfg: MPPIConfig,
     cg: CostGeometry,
-    max_steps: Array,
     sigma: Array,
     target_ess: float,
     render: bool,
@@ -101,22 +109,26 @@ def mppi_step(
     Args:
         key: JAX PRNG key for the sampling noise.
         x0: Current state [pos, rpy, vel, drpy, thrust] with shape (13,).
-        U_nom: Nominal action sequence, shifted from the last step, with shape (H, 4).
+        U_nom: Action sequence of the last step on the last step's grid, with shape (H, 4).
         u_prev: Last applied action with shape (4,), for the smoothness cost.
         gates: Position and normal of every gate with shape (n_gates, 6).
-        target_gate: The next gate of the race with shape (7,), see `gate_miss_cost`.
+        target_gates: The next gates of the race with shape (n, 7), see `gate_miss_cost`.
         path_window: The reference path around the drone's progress with shape (P, 4).
         obstacles_pos: Obstacle positions with shape (n_obstacles, 3).
         obstacles_inflation: Largest offset in meters of every obstacle from its observed position
             with shape (n_obstacles,), 0 once its true position is revealed.
         dist_acc: Estimated disturbance acceleration in the world frame with shape (3,), zeros
             when the estimate is disabled.
+        grid_index: Index of the time grid to plan on.
+        grid_index_prev: Index of the time grid `U_nom` is on.
         sample_fn: Sampler of the action sequences, see `SampleFunction`.
         params: Drone parameters of the prediction model.
-        grid: Time grid of the horizon: the step lengths and the model's discretization per step.
+        grids: The prepared time grids, see `build_grids`.
+        n_sub: Number of times every step is checked by the cost with shape (H,).
+        path_reach: Number of path window points a check can reach, see `trajectory_cost`.
+        dt: Control period in seconds.
         cfg: Parameters of the controller, for the cost and the progress tracking.
         cg: Sizes of the drone, the gates and the obstacles, see `CostGeometry`.
-        max_steps: Largest progress in meters of a rollout from one state to the next.
         sigma: Per-channel noise standard deviation with shape (4,), for the smoothness cost.
         target_ess: Desired effective sample size as a fraction of the number of samples.
         render: Whether to select the rollouts to draw (static).
@@ -125,20 +137,27 @@ def mppi_step(
         - U_new: The updated nominal action sequence with shape (H, 4).
         - info: ESS, temperature and, when rendering, the preview, see `StepInfo`.
     """
+    grid = select_grid(grids, grid_index)
+    U_nom = resample_actions(U_nom, select_grid(grids, grid_index_prev).dts, grid.dts, dt)
+    sigma_steps = sigma * (dt / grid.dts[:, None]) ** cfg.sigma_dt_exponent
+
     cost_fn = partial(
         trajectory_cost,
         u_prev=u_prev,
         gates=gates,
-        target_gate=target_gate,
+        target_gates=target_gates,
         path_window=path_window,
         obstacles_pos=obstacles_pos,
         obstacles_inflation=obstacles_inflation,
         sigma=sigma,
         cc=cfg.costs,
         cg=cg,
-        w=discount_weights(grid.dts, cfg.costs.discount_tau),
-        max_steps=max_steps,
+        dts=grid.dts,
+        ct=check_times(grid.dts, n_sub),
+        dt_control=dt,
+        max_speed=cfg.planner.progress_max_speed,
         progress_behind=cfg.planner.progress_behind,
+        path_reach=path_reach,
     )
     rollout_fn = partial(rollout, params=params, dts=grid.dts, disc=grid.disc, dist_acc=dist_acc)
 
@@ -146,7 +165,7 @@ def mppi_step(
         key=key,
         x0=x0,
         U_nom=U_nom,
-        sample_fn=sample_fn,
+        sample_fn=partial(sample_fn, sigma=sigma_steps),
         cost_fn=cost_fn,
         rollout_fn=rollout_fn,
         target_ess=target_ess,
@@ -200,8 +219,21 @@ class AttitudeMPPI(Controller):
         # inflates every obstacle whose true position is not revealed yet
         self._obstacle_uncertainty = obstacle_position_uncertainty(config)
 
-        dts = np.full(cfg.horizon, self._dt, dtype=np.float32)
-        self._grid = TimeGrid(dts=jnp.asarray(dts), disc=discretize(self._params, dts))
+        # Prepared time grids, one per horizon length
+        self._lengths = np.linspace(cfg.grid.min_length, cfg.grid.max_length, cfg.grid.n_lengths)
+        steps = np.stack(
+            [geometric_steps(cfg.horizon, cfg.grid.n_fine, self._dt, t) for t in self._lengths]
+        )
+        self._lengths = steps.sum(axis=1)
+        self._grid_index = self._grid_index_prev = len(steps) - 1
+        # Checks per step: enough for the longest grid, so that they are the same for all grids
+        n_sub = tuple(int(n) for n in np.ceil(steps.max(axis=0) / cfg.grid.substep - 1e-4))
+        max_check = max(steps.max(axis=0) / n_sub)  # longest time between two checks
+        path_reach = (
+            int(np.ceil(cfg.planner.progress_behind / cfg.planner.progress_ds)),
+            int(np.ceil(cfg.planner.progress_max_speed * max_check / cfg.planner.progress_ds)),
+        )
+        self._path_reach_m = cfg.planner.progress_max_speed * self._lengths[-1]
 
         drone_radius = drone_collision_radius(config.sim.drone)
         cost_geometry = CostGeometry(
@@ -214,21 +246,24 @@ class AttitudeMPPI(Controller):
 
         self._sample_fn = partial(
             gaussian_samples,
-            sigma=sigma,
             n_samples=cfg.n_samples,
             lo=lo,
             hi=hi,
             U_hover=self._U_hover,
+            n_near=cfg.grid.n_fine,
+            near_fraction=cfg.near_fraction,
         )
         self._step = jax.jit(
             partial(
                 mppi_step,
                 sample_fn=self._sample_fn,
                 params=self._params,
-                grid=self._grid,
+                grids=build_grids(self._params, steps),
+                n_sub=n_sub,
+                path_reach=path_reach,
+                dt=self._dt,
                 cfg=self._cfg,
                 cg=cost_geometry,
-                max_steps=cfg.planner.progress_max_speed * self._dt,
                 sigma=sigma,
                 target_ess=cfg.target_ess,
                 render=config.sim.render,
@@ -255,13 +290,16 @@ class AttitudeMPPI(Controller):
         # The ground holds the drone before takeoff, which the model does not know about, so the
         # estimate is only updated once the drone is airborne
         self._z_takeoff = float(obs["pos"][2]) + 0.05
-        disc0 = jax.tree.map(lambda a: a[0], self._grid.disc)  # the first step's discretization
+        # One step of the control period, the time until the next observation
+        disc0 = jax.tree.map(lambda a: a[0], discretize(self._params, np.array([self._dt])))
         self._predict_vel = jax.jit(
-            lambda x, u, d: dynamics_step(x, u, self._params, self._grid.dts[0], disc0, d)[6:9]
+            lambda x, u, d: dynamics_step(x, u, self._params, self._dt, disc0, d)[6:9]
         )
 
         # Initialize tracking
-        self._tracker.update(obs, cfg.horizon, self._dt)
+        self._tracker.update(obs, cfg.horizon, self._dt, self._path_reach_m)
+        self._select_horizon(obs)
+        self._grid_index_prev = self._grid_index
 
         # Flight logging: what the last step planned with, see `log_step`
         self._logged_reference = None  # reference whose path was last recorded as an event
@@ -287,7 +325,8 @@ class AttitudeMPPI(Controller):
         # Correct the disturbance estimate with the error of the last step's prediction
         self._update_disturbance(obs)
 
-        self._tracker.update(obs, self._cfg.horizon, self._dt)
+        self._tracker.update(obs, self._cfg.horizon, self._dt, self._path_reach_m)
+        self._select_horizon(obs)
         if self._tracker.progress >= self._tracker.reference.length:
             self._finished = True
         if self.flight_log is not None and self._tracker.reference is not self._logged_reference:
@@ -299,7 +338,9 @@ class AttitudeMPPI(Controller):
         self._step_info, self._plan_thrust, self._plan_dist = step_info, self._thrust, self._dist
 
         self._u_prev = U_new[0]
-        self._U_nom = jnp.vstack((U_new[1:], U_new[-1:]))
+        # Shifted to the next control step and its grid inside the next MPPI step
+        self._U_nom = U_new
+        self._grid_index_prev = self._grid_index
         action = np.asarray(U_new[0], dtype=np.float32)
 
         if self._dist_cfg.alpha > 0:
@@ -411,7 +452,7 @@ class AttitudeMPPI(Controller):
             U_nom=self._U_nom,
             u_prev=self._u_prev,
             gates=self._get_gates_pos_and_normal(obs),
-            target_gate=self._target_gate(obs),
+            target_gates=self._target_gates(obs),
             path_window=jnp.asarray(self._tracker.path_window(), dtype=jnp.float32),
             obstacles_pos=jnp.asarray(obs["obstacles_pos"], dtype=jnp.float32),
             obstacles_inflation=jnp.asarray(
@@ -419,7 +460,17 @@ class AttitudeMPPI(Controller):
                 dtype=jnp.float32,
             ),
             dist_acc=jnp.asarray(self._dist),
+            grid_index=self._grid_index,
+            grid_index_prev=self._grid_index_prev,
         )
+
+    def _select_horizon(self, obs: ObservationDict):
+        """Choose the shortest prepared horizon in which the required gates are reached."""
+        gc = self._cfg.grid
+        index = int(obs["n_gates_passed"]) + gc.n_gates - 1
+        needed = self._tracker.distance_to_gate(index) / gc.gate_speed + gc.margin
+        i = int(np.searchsorted(self._lengths, needed))
+        self._grid_index = min(i, len(self._lengths) - 1)
 
     def _state(self, obs: ObservationDict) -> Array:
         """Convert an observation to the planning state [pos, rpy, vel, drpy, thrust]."""
@@ -436,13 +487,16 @@ class AttitudeMPPI(Controller):
         gates_normal = R.from_quat(obs["gates_quat"]).apply([1, 0, 0])
         return jnp.hstack([obs["gates_pos"], gates_normal])
 
-    def _target_gate(self, obs: ObservationDict) -> Array:
-        """Position, normal in the passing direction and validity flag of the next gate, (7,)."""
+    def _target_gates(self, obs: ObservationDict) -> Array:
+        """Position, normal in the passing direction and validity flag of the next gates, (n, 7)."""
+        targets = np.zeros((self._cfg.grid.n_gates, 7), dtype=np.float32)
         n_passed = int(obs["n_gates_passed"])
-        if not 0 <= n_passed < len(obs["gate_sequence"]):
-            return jnp.zeros(7)  # race finished: no gate to miss
-        gate = int(obs["gate_sequence"][n_passed])
-        direction = float(obs["gate_sequence_direction"][n_passed])
-        normal = direction * R.from_quat(obs["gates_quat"][gate]).apply([1.0, 0.0, 0.0])
-        center = jnp.asarray(obs["gates_pos"][gate])
-        return jnp.concatenate([center, jnp.asarray(normal), jnp.ones(1)])
+        for i in range(len(targets)):
+            k = n_passed + i
+            if n_passed < 0 or k >= len(obs["gate_sequence"]):
+                break  # no such gate to miss, its validity flag stays 0
+            gate = int(obs["gate_sequence"][k])
+            direction = float(obs["gate_sequence_direction"][k])
+            normal = direction * R.from_quat(obs["gates_quat"][gate]).apply([1.0, 0.0, 0.0])
+            targets[i] = np.concatenate((obs["gates_pos"][gate], normal, [1.0]))
+        return jnp.asarray(targets)

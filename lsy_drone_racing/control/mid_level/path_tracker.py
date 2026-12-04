@@ -66,13 +66,25 @@ class PathTracker:
         """The drone's progress s in meters on the reference path."""
         return self._progress
 
-    def update(self, obs: ObservationDict, horizon: int, dt: float) -> bool:
+    def distance_to_gate(self, index: int) -> float:
+        """Distance in meters along the path to a gate of the sequence, 0 if it lies behind.
+
+        For an index past the last gate, the distance to the last gate is returned.
+        """
+        s_gates = self._reference.s_gates
+        return float(max(s_gates[min(index, len(s_gates) - 1)] - self._progress, 0.0))
+
+    def update(
+        self, obs: ObservationDict, horizon: int, dt: float, reach: float | None = None
+    ) -> bool:
         """Follow the planner's path and the drone's progress on it.
 
         Args:
             obs: The current observation, passed on to the high level planner.
             horizon: Number of steps of the low level controller's horizon.
-            dt: Time step in seconds of the horizon.
+            dt: Control period in seconds.
+            reach: Distance in meters covered by the path window, None for the distance at
+                window_speed over `horizon` steps of `dt`.
 
         Returns:
             Whether the path changed.
@@ -83,7 +95,7 @@ class PathTracker:
         if updated:
             self._on_new_reference(ref, obs)  # called for MLC's derived from this class
 
-        reach = self.window_speed * horizon * dt
+        reach = self.window_speed * horizon * dt if reach is None else reach
         if reach != self._reach:
             self._reach = reach
             self._offsets = np.arange(
