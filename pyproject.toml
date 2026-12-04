@@ -47,8 +47,8 @@ deploy = [
 ]
 # option[rl]: train rl policy
 rl = ["torch == 2.8.0", "wandb"]
-# option[data]: upload and download flight logs with W&B
-data = ["wandb"]
+# option[data]: upload and download flight logs with W&B, view them with Rerun
+data = ["wandb", "rerun-sdk"]
 # option[gamepad]: use a gamepad as input for your drone
 gamepad = ["pygame"]
 

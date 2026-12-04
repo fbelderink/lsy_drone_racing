@@ -20,14 +20,12 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
-from lsy_drone_racing.utils.flight_log import StepRecord
-
 if TYPE_CHECKING:
     import numpy as np
     from crazyflow import Sim
     from numpy.typing import NDArray
 
-    from lsy_drone_racing.utils.flight_log import FlightLog
+    from lsy_drone_racing.utils.flight_log import FlightLog, StepRecord
 
 
 class Controller(ABC):
@@ -133,6 +131,10 @@ class Controller(ABC):
             action: The action returned by `compute_control`.
             compute_ms: Wall time in ms of `compute_control`.
         """
+        # Imported here: lsy_drone_racing.utils imports this module, a top-level import would be
+        # circular whenever lsy_drone_racing.control is imported first
+        from lsy_drone_racing.utils.flight_log import StepRecord
+
         return StepRecord(**StepRecord.base_fields(t, obs, action, compute_ms))
 
     def log_config(self) -> Any:
