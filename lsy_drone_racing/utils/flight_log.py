@@ -165,7 +165,8 @@ class FlightLog:
             final_obs: The observation after the last action. The steps hold the observations the
                 actions were computed from, so without it the last transition is missing and a gate
                 passed by the last action is not counted. It is stored as event `final_state`,
-                (13,) [pos, quat, vel, ang_vel].
+                (13,) [pos, quat, vel, ang_vel], unless the simulation moved the drone below the
+                floor because it disabled it.
 
         Returns:
             The path of the saved file, or None if nothing was recorded.
@@ -174,10 +175,13 @@ class FlightLog:
             return None
         gates_passed = self._steps[-1].n_gates_passed
         if final_obs is not None:
-            keys = ("pos", "quat", "vel", "ang_vel")
-            final_state = np.concatenate([np.asarray(final_obs[k], np.float32) for k in keys])
-            self._events["final_state"] = [(len(self._steps), final_state)]
             gates_passed = int(final_obs["n_gates_passed"])
+            # The simulation moves a drone it disables (collision, out of the flight area, finished)
+            # below the floor: that is no state the drone flew to, so it is not stored
+            if final_obs["pos"][2] > -0.5:
+                keys = ("pos", "quat", "vel", "ang_vel")
+                final_state = np.concatenate([np.asarray(final_obs[k], np.float32) for k in keys])
+                self._events["final_state"] = [(len(self._steps), final_state)]
 
         record_type = type(self._steps[0])
         arrays: dict[str, NDArray] = {
