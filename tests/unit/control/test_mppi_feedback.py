@@ -61,8 +61,8 @@ def _hover_state(z: float = 1.0) -> jnp.ndarray:
 
 
 @pytest.mark.unit
-def test_open_loop_is_the_default():
-    assert load_mppi_config().sampling == "open_loop"
+def test_feedback_is_the_default():
+    assert load_mppi_config().sampling == "feedback"
 
 
 @pytest.mark.unit

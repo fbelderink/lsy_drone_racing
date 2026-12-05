@@ -148,12 +148,15 @@ VARIANTS |= {
 # Feedback sampling (JWS-28): offsets around a tracking controller in the rollouts, on top of the
 # branch defaults (= w300p02). Names have no "_", as `run.py` collects results by "<name>_*.json".
 def feedback(feedback_cfg: dict | None = None, costs: dict | None = None, **params: object) -> dict:
-    """The branch defaults with feedback sampling and the given overrides."""
-    p = {"sampling": "feedback", **params}
+    """The defaults of d6ae965 with feedback sampling and the given overrides.
+
+    The discounts and delta_decay of d6ae965 are set explicitly, so that these variants fly as they
+    did in JWS-28 after the defaults changed to "fbT5D95".
+    """
+    old = {"discount_tau": 0.3, "progress_tau": 0.2, "miss_tau": 0.3}
+    p = {"sampling": "feedback", "delta_decay": 1.0, **params, "costs": old | (costs or {})}
     if feedback_cfg:
         p["feedback"] = feedback_cfg
-    if costs:
-        p["costs"] = costs
     return {"params": p}
 
 
@@ -244,4 +247,14 @@ VARIANTS |= {
     "fbT5D95": feedback(costs=_taus(0.5), delta_decay=0.95),
     "fbT5E15": feedback(costs=_taus(0.5), sigma_dt_exponent=1.5),
     "fbT5K2": feedback(costs=_taus(0.5) | {"contouring_weight": 0.2}),
+}
+
+# Since JWS-28 the defaults are feedback sampling with the settings of "fbT5D95". "openloop" is the
+# default before (d6ae965): open-loop sampling with its discounts.
+VARIANTS["openloop"] = {
+    "params": {
+        "sampling": "open_loop",
+        "delta_decay": 1.0,
+        "costs": {"discount_tau": 0.3, "progress_tau": 0.2, "miss_tau": 0.3},
+    }
 }
