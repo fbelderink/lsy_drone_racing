@@ -106,11 +106,11 @@ SLOW_MARGIN = 0.3
 HORIZON = 31
 # Sampling of MPPI, see `mppi_mpcc.SamplingParams` (tuned, except the number of samples)
 MPCC_PP_SAMPLING = SamplingParams(
-    n_samples=2048,
-    sigma_roll_pitch=0.29366494373845464,
-    sigma_thrust=0.10887988403997848,
-    sigma_dv_theta=1.777276004254787,
-    target_ess=0.04476879948746849,
+    n_samples=4096,
+    sigma_roll_pitch=1.1*0.29366494373845464,
+    sigma_thrust=1.1*0.10887988403997848,
+    sigma_dv_theta=1.1*1.777276004254787,
+    target_ess=0.4*0.04476879948746849,
 )
 
 # Obstacle and crash cost weights of MPCC++, see `mppi_mpcc.COLLISION_WEIGHTS` (w_obs and w_crash

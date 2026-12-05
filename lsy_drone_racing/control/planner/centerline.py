@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 OVERSHOOT = 1.0  # Length in meters of the straight extension past the last gate
 # Magnitude of the Hermite tangents at the gate centers, 1 at all other knots. Smaller values let
 # the centerline turn more sharply right before and after a gate.
-GATE_TANGENT_SCALE = 0.5
+GATE_TANGENT_SCALE = 0.6
 # Horizontal clearance in meters between the drone's and a pole's collision spheres that the
 # centerline keeps
 POLE_MARGIN = 0.05
