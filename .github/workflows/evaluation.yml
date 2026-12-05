@@ -26,7 +26,7 @@ on:
       n_seeds:
         description: Number of seeds (episodes)
         type: string
-        default: "30"
+        default: "50"
 
 # A new push to a pull request cancels its running evaluation. Evaluations of dev and main always
 # finish, as they are baselines.
@@ -41,7 +41,7 @@ permissions:
 
 env:
   CONFIG: real_track_shorter.toml
-  N_SEEDS: ${{ inputs.n_seeds || '30' }}
+  N_SEEDS: ${{ inputs.n_seeds || '50' }}
 
 jobs:
   evaluate:
@@ -109,10 +109,11 @@ jobs:
         if: >-
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository
-        uses: marocchino/sticky-pull-request-comment@v2
-        with:
-          header: evaluation # updates the same comment on every push
-          path: evaluation/report.md
+        # A new comment on every run, so the results of earlier commits stay visible
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file evaluation/report.md
 
       - name: Check for a regression
         run: jq -e '.regression == false' evaluation/summary.json > /dev/null
