@@ -1,0 +1,119 @@
+# Evaluates the MPPI controller on fixed seeds of the lab track (real_track_shorter.toml, see
+# scripts/bench_mppi.py) and publishes the results: as a comment on the pull request, in the job
+# summary, as artifact, and in W&B. It reports the success count, the lap times and the causes of
+# failures. The controller's compute time is not evaluated: the simulation does not depend on it,
+# and the runners' CPUs are not comparable with the lab machine.
+#
+# - Pull requests to dev or main: evaluate the PR's head and compare it with the last evaluation of
+#   the branch it is merged into.
+# - Pushes to dev or main: evaluate the branch. Its artifact is the baseline of the following pull
+#   requests into it.
+# - Manual runs (Actions tab, "Run workflow"): evaluate any branch, e.g. with more seeds.
+#
+# Settings (repository settings, "Secrets and variables" -> "Actions"):
+# - Secret WANDB_API_KEY: logs every evaluation to W&B. Without it, W&B is skipped.
+# - Variable EVAL_MAX_SUCCESS_DROP: fail the check if the success count drops by more than this
+#   against the baseline. Unset never fails on results, only on errors.
+name: Evaluation
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+    inputs:
+      n_seeds:
+        description: Number of seeds (episodes)
+        type: string
+        default: "50"
+
+# A new push to a pull request cancels its running evaluation. Evaluations of dev and main always
+# finish, as they are baselines.
+concurrency:
+  group: evaluation-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  actions: read # download the target branch's results as baseline
+  pull-requests: write # comment the results on the pull request
+
+env:
+  CONFIG: real_track_shorter.toml
+  N_SEEDS: ${{ inputs.n_seeds || '50' }}
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Pixi
+        uses: prefix-dev/setup-pixi@v0.9.3
+        with:
+          pixi-version: v0.70.0
+          cache: true
+          cache-write: ${{ github.event_name == 'push' }}
+          environments: default
+          activate-environment: false
+          locked: true
+
+      - name: Run the benchmark
+        # Each worker needs about 3 GB of memory and one physical core
+        run: |
+          workers=$(( $(nproc) / 2 > 0 ? $(nproc) / 2 : 1 ))
+          pixi run -e default python scripts/bench_mppi.py --variants=default \
+            --config="$CONFIG" --n_seeds="$N_SEEDS" --workers="$workers"
+
+      - name: Download the target branch's results as baseline
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow evaluation.yml \
+            --branch "$BASE" --event push --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId')
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name evaluation --dir baseline \
+              || echo "The baseline's artifact could not be downloaded, it may have expired"
+          else
+            echo "No evaluation of $BASE yet"
+          fi
+
+      - name: Report
+        env:
+          WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          MAX_DROP: ${{ vars.EVAL_MAX_SUCCESS_DROP }}
+        run: |
+          pixi run -e default python benchmarks/mppi/ci_report.py \
+            "benchmarks/mppi/results/${CONFIG%.toml}/default.json" \
+            --baseline=baseline/results.json --out_dir=evaluation \
+            --branch="$BRANCH" --commit="$COMMIT" --pr="$PR" --max_drop="$MAX_DROP"
+          cat evaluation/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Store the results
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation
+          path: evaluation/
+          retention-days: 90
+
+      - name: Comment on the pull request
+        # The token of pull requests from forks cannot comment
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        # A new comment on every run, so the results of earlier commits stay visible
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file evaluation/report.md
+
+      - name: Check for a regression
+        run: jq -e '.regression == false' evaluation/summary.json > /dev/null
