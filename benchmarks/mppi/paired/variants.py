@@ -141,3 +141,60 @@ for _r in range(1, 10):
         _v = dev_defaults(*(n for n in _OLD_NEW if n != _name))
         _v["params"]["rng_seed"] = _r
         VARIANTS[f"no-{_name}@r{_r}"] = _v
+
+
+# Feedback sampling (JWS-28): offsets around a tracking controller in the rollouts, on top of the
+# branch defaults (= w300p02). Names have no "_", as `run.py` collects results by "<name>_*.json".
+def feedback(feedback_cfg: dict | None = None, costs: dict | None = None, **params: object) -> dict:
+    """The branch defaults with feedback sampling and the given overrides."""
+    p = {"sampling": "feedback", **params}
+    if feedback_cfg:
+        p["feedback"] = feedback_cfg
+    if costs:
+        p["costs"] = costs
+    return {"params": p}
+
+
+VARIANTS |= {
+    # The tracking controller alone: no noise and no memory; the hover sample still competes
+    # (without the smoothness cost, which divides by sigma)
+    "fbpi": feedback(
+        n_samples=3, sigma=[0.0] * 4, delta_decay=0.0, costs={"smoothness_weight": 0.0}
+    ),
+    "fb": feedback(),
+}
+VARIANTS |= {"fbv2": feedback({"v_max": 2.0}), "fbv25": feedback({"v_max": 2.5})}
+
+# Gains from a search of the tracking controller alone in the prediction model (max distance to
+# the path after 0.3 s, over the first 2.5 s of real_track): A 0.06 m, B 0.06 m, C 0.09 m
+GAINS = {
+    "A": {
+        "kp": [12.0, 12.0, 24.0],
+        "kd": [5.0, 5.0, 7.5],
+        "lookahead": 0.5,
+        "v_max": 2.0,
+        "max_tilt": 0.5,
+    },
+    "B": {
+        "kp": [20.0, 20.0, 40.0],
+        "kd": [8.0, 8.0, 12.0],
+        "lookahead": 0.5,
+        "v_max": 2.0,
+        "max_tilt": 0.5,
+    },
+    "C": {
+        "kp": [12.0, 12.0, 24.0],
+        "kd": [5.0, 5.0, 7.5],
+        "lookahead": 0.5,
+        "v_max": 3.0,
+        "max_tilt": 0.8,
+    },
+}
+# The tracking controller alone: progress is the only cost, so the hover sample never wins
+ONLY_PROGRESS = {"smoothness_weight": 0.0, "contouring_weight": 0.0, "gate_weight": 0.0}
+ONLY_PROGRESS |= {"gate_miss_weight": 0.0, "obstacle_weight": 0.0}
+for _g, _fc in GAINS.items():
+    VARIANTS[f"fbpi{_g}"] = feedback(
+        _fc, ONLY_PROGRESS, n_samples=3, sigma=[0.0] * 4, delta_decay=0.0
+    )
+    VARIANTS[f"fb{_g}"] = feedback(_fc)
