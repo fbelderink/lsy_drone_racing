@@ -215,3 +215,31 @@ for _k in (10, 12, 14, 15, 17):
 for _k in (10, 12, 14, 15, 17):
     for _f in (125, 250):
         VARIANTS[f"f{_f}k{_k}"] = {"params": {"n_samples": 2**_k, "target_ess": _f / 1e4}}
+
+# Experiments of JWS-28 on top of the defaults of d6ae965 (16384 samples) with feedback sampling
+# and its default gains (= "C"). "fbT<tau x 10>": all three discounts; "fbE<exp x 10>": noise
+# exponent; "fbK0": no contouring cost; "fbD<decay x 100>": memory of the offsets.
+VARIANTS |= {
+    "fbT5": feedback(costs={"progress_tau": 0.5, "miss_tau": 0.5, "discount_tau": 0.5}),
+    "fbT10": feedback(costs={"progress_tau": 1.0, "miss_tau": 1.0, "discount_tau": 1.0}),
+    "fbE10": feedback(sigma_dt_exponent=1.0),
+    "fbE15": feedback(sigma_dt_exponent=1.5),
+    "fbK0": feedback(costs={"contouring_weight": 0.0}),
+    "fbD95": feedback(delta_decay=0.95),
+    "fbD0": feedback(delta_decay=0.0),
+}
+
+
+def _taus(t: float) -> dict:
+    return {"progress_tau": t, "miss_tau": t, "discount_tau": t}
+
+
+# Second round around fbT5, and open-loop sampling with the same discounts as its control
+VARIANTS |= {
+    "olT5": {"params": {"costs": _taus(0.5)}},
+    "fbT4": feedback(costs=_taus(0.4)),
+    "fbT7": feedback(costs=_taus(0.7)),
+    "fbT5D95": feedback(costs=_taus(0.5), delta_decay=0.95),
+    "fbT5E15": feedback(costs=_taus(0.5), sigma_dt_exponent=1.5),
+    "fbT5K2": feedback(costs=_taus(0.5) | {"contouring_weight": 0.2}),
+}
