@@ -4,6 +4,8 @@ Called by `run.py`, one process per batch of seeds. Usage:
 
     PARAMS='{"grid": {...}}' python episode.py <source tree> <config> <seed,seed,...> <out.json>
 
+With REALTIME=1 in the environment the control steps are paced, see below.
+
 The controller is imported from `<source tree>`, which must be first on PYTHONPATH, so another
 checkout (e.g. a `git worktree` of origin/dev) can be flown with the same script.
 """
@@ -53,19 +55,25 @@ def main(tree: str, config: str, seeds: str, out: str):
         ctrl = AttitudeMPPI(obs, info, cfg)
         steps, passed_at, n_passed, horizon, step_ms = 0, [], 0, [], []
         # Time the jitted MPPI step alone too, the same way in every tree
-        mppi_ms, jitted_step = [], ctrl._step
+        mppi_ms, jitted_step, devices = [], ctrl._step, set()
 
         def timed_step(*args: object, **kwargs: object) -> object:
             t = time.perf_counter()
             out = jax.block_until_ready(jitted_step(*args, **kwargs))
             mppi_ms.append(1e3 * (time.perf_counter() - t))
+            devices.update(str(d) for d in out[0].devices())
             return out
 
         ctrl._step = timed_step
+        # REALTIME=1 starts one step per control period, as on the drone, so that the device
+        # idles between steps as it would there
+        realtime = os.environ.get("REALTIME") == "1"
         while True:
             t0 = time.perf_counter()
             action = ctrl.compute_control(obs, info)
             step_ms.append(1e3 * (time.perf_counter() - t0))
+            if realtime:
+                time.sleep(max(0.0, 1.0 / cfg.env.freq - (time.perf_counter() - t0)))
             # Horizon length of this step; trees without the time grid plan a fixed 0.6 s
             lengths = getattr(ctrl, "_lengths", None)
             horizon.append(float(lengths[ctrl._grid_index]) if lengths is not None else 0.6)
@@ -96,6 +104,22 @@ def main(tree: str, config: str, seeds: str, out: str):
                 "ms_p95": float(np.percentile(step_ms, 95)),
                 "mppi_ms_median": float(np.median(mppi_ms)),
                 "mppi_ms_p95": float(np.percentile(mppi_ms, 95)),
+                "ms_max": float(np.max(step_ms)),
+                # Share of the steps that took longer than the control period
+                "over_budget": float(np.mean(np.array(step_ms) > 1e3 / cfg.env.freq)),
+                # The first of these steps as (index, ms, ms of it in the jitted MPPI step)
+                "over_budget_steps": [
+                    (k, round(t, 1), round(mppi_ms[k], 1))
+                    for k, t in enumerate(step_ms)
+                    if t > 1e3 / cfg.env.freq
+                ][:20],
+                "n_samples": ctrl._cfg.n_samples,
+                "devices": sorted(devices),  # where the MPPI step's result lives
+                # Peak of JAX's allocations on its default device since the process started,
+                # None on the CPU, which keeps no such statistics
+                "peak_mem_mb": (jax.devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0)
+                / 2**20
+                or None,
                 "two_gate_coverage": float(np.mean(covered)) if covered else None,
                 "truncated": bool(truncated),
             }
