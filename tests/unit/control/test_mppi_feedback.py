@@ -18,8 +18,11 @@ from lsy_drone_racing.control.mppi.dynamics import (
 from lsy_drone_racing.control.mppi.feedback import (
     SubSteps,
     TrackingPath,
+    at_checks,
+    check_map,
     feedback_rollout,
     feedback_samples,
+    first_action,
     target_speeds,
     tracking_action,
 )
@@ -165,3 +168,59 @@ def test_feedback_samples_anchor_samples():
     np.testing.assert_allclose(D[1], 0.0)
     np.testing.assert_allclose(D[2], U_hover)
     np.testing.assert_allclose(m, np.r_[1, 1, 0, np.ones(13)])
+
+
+@pytest.mark.unit
+def test_check_map_places_checks_among_sub_steps():
+    # one grid step of 4 checks over 2 sub-steps, one of 3 checks over 1, one of 1 over 1
+    cm = check_map((2, 1, 1), (4, 3, 1))
+    np.testing.assert_array_equal(cm.sub, [0, 0, 1, 1, 2, 2, 2, 3])
+    np.testing.assert_allclose(cm.frac, [0.5, 1, 0.5, 1, 1 / 3, 2 / 3, 1, 1], rtol=1e-6)
+    # equal counts: every check is the end of its sub-step
+    cm = check_map((1, 3), (1, 3))
+    np.testing.assert_array_equal(cm.sub, [0, 1, 2, 3])
+    np.testing.assert_allclose(cm.frac, 1.0)
+
+
+@pytest.mark.unit
+def test_coarse_sub_steps_match_fine_ones_at_the_checks(params: dict, cfg):  # noqa: ANN001
+    """Rollouts in sub-steps twice as long, interpolated at the checks, stay close to fine ones."""
+    dts = np.array([DT] * 4 + [0.16] * 4, dtype=np.float32)
+    n_checks = (1,) * 4 + (4,) * 4
+    n_coarse = (1,) * 4 + (2,) * 4
+    D = jnp.zeros((8, 4))
+    fine = _rollout(params, cfg, D, 1.0, _sub_steps(params, n_checks, dts))
+    sub = _sub_steps(params, n_coarse, dts)
+    coarse = _rollout(params, cfg, D, 1.0, sub)
+    pos, s, dist_sq = at_checks(
+        coarse, sub.dts, check_map(n_coarse, n_checks), jnp.asarray(0.0), jnp.asarray(0.0)
+    )
+    assert pos.shape == fine.X[:, :3].shape and s.shape == fine.s.shape
+    # the tracking controller runs half as often, so the paths differ by a few centimeters
+    np.testing.assert_allclose(pos, fine.X[:, :3], atol=0.05)
+    np.testing.assert_allclose(s, fine.s, atol=0.06)
+    # at the ends of the coarse sub-steps, the interpolation returns the simulated states
+    ends = np.flatnonzero(np.asarray(check_map(n_coarse, n_checks).frac) == 1.0)
+    np.testing.assert_allclose(pos[1:][ends], coarse.X[1:, :3], atol=1e-6)
+
+
+@pytest.mark.unit
+def test_first_action_is_the_rollouts_first_action(params: dict, cfg):  # noqa: ANN001
+    n_sub = (1,) * 4 + (3,) * 2
+    dts = np.array([DT] * 4 + [0.12] * 2, dtype=np.float32)
+    D = jnp.tile(jnp.array([0.05, -0.02, 0.0, 0.01]), (6, 1))
+    r = _rollout(params, cfg, D, 1.0, _sub_steps(params, n_sub, dts))
+    lo, hi = action_limits(params)
+    geom = _straight_path()
+    u0 = first_action(
+        _hover_state(),
+        D[0],
+        path=TrackingPath(geom, target_speeds(geom, cfg.feedback)),
+        lo=lo,
+        hi=hi,
+        params=params,
+        fc=cfg.feedback,
+        dist_acc=jnp.zeros(3),
+        n_lookahead=6,
+    )
+    np.testing.assert_allclose(u0, r.U[0], atol=1e-6)
