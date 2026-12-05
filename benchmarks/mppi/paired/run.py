@@ -40,6 +40,7 @@ def main(
     workers: int = 9,
     batch: int = 4,
     extra_pythonpath: str = "",
+    results: str | None = None,
 ):
     """Run every variant on every seed (half-open range "a-b") and print a paired summary.
 
@@ -51,10 +52,11 @@ def main(
         workers: Number of parallel single-threaded processes.
         batch: Seeds per process (each process compiles the controller once per seed).
         extra_pythonpath: Appended to PYTHONPATH, e.g. a folder with missing packages.
+        results: Folder for the records instead of the default, e.g. for a timing run.
     """
     names = variants.split(",") if isinstance(variants, str) else list(variants)
     seed_list = _seeds(seeds)
-    out = ROOT / "benchmarks/mppi/results/paired" / Path(config).stem
+    out = Path(results) if results else ROOT / "benchmarks/mppi/results/paired" / Path(config).stem
     out.mkdir(parents=True, exist_ok=True)
     jobs = [(n, seed_list[i : i + batch]) for i in range(0, len(seed_list), batch) for n in names]
     env_base = {
@@ -62,6 +64,8 @@ def main(
         "SCIPY_ARRAY_API": "1",
         "XLA_FLAGS": "--xla_cpu_multi_thread_eigen=false",
         "OMP_NUM_THREADS": "1",
+        # Several processes share the GPU; JAX would otherwise reserve most of it in the first
+        "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
     }
     running = []
     while jobs or running:
@@ -72,6 +76,7 @@ def main(
             tree = str(Path(dev_tree).resolve()) if v.get("tree") == "dev" else str(ROOT)
             path = ":".join(p for p in (tree, extra_pythonpath) if p)
             env = {**env_base, "PYTHONPATH": path, "PARAMS": json.dumps(v.get("params", {}))}
+            env |= v.get("env", {})  # e.g. JAX_PLATFORMS=cpu to fly a variant on the CPU
             f = out / f"{name}_{ss[0]}.json"
             cmd = [sys.executable, str(HERE / "episode.py"), tree, config, ",".join(map(str, ss))]
             log = open(out / f"{name}_{ss[0]}.err", "w")  # noqa: SIM115

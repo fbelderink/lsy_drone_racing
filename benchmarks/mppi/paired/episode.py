@@ -53,7 +53,7 @@ def main(tree: str, config: str, seeds: str, out: str):
         )
         obs, info = env.reset()
         ctrl = AttitudeMPPI(obs, info, cfg)
-        steps, passed_at, n_passed, horizon, step_ms = 0, [], 0, [], []
+        steps, passed_at, n_passed, horizon, step_ms, ess = 0, [], 0, [], [], []
         # Time the jitted MPPI step alone too, the same way in every tree
         mppi_ms, jitted_step, devices = [], ctrl._step, set()
 
@@ -72,6 +72,7 @@ def main(tree: str, config: str, seeds: str, out: str):
             t0 = time.perf_counter()
             action = ctrl.compute_control(obs, info)
             step_ms.append(1e3 * (time.perf_counter() - t0))
+            ess.append(ctrl._ess)  # effective sample size reached by this step's update
             if realtime:
                 time.sleep(max(0.0, 1.0 / cfg.env.freq - (time.perf_counter() - t0)))
             # Horizon length of this step; trees without the time grid plan a fixed 0.6 s
@@ -114,6 +115,11 @@ def main(tree: str, config: str, seeds: str, out: str):
                     if t > 1e3 / cfg.env.freq
                 ][:20],
                 "n_samples": ctrl._cfg.n_samples,
+                "target_ess": ctrl._cfg.target_ess,
+                # Effective sample size of the updates (count, not fraction); NaN steps had none
+                "ess_median": float(np.nanmedian(ess)),
+                "ess_p05": float(np.nanpercentile(ess, 5)),
+                "ess_p95": float(np.nanpercentile(ess, 95)),
                 "devices": sorted(devices),  # where the MPPI step's result lives
                 # Peak of JAX's allocations on its default device since the process started,
                 # None on the CPU, which keeps no such statistics
