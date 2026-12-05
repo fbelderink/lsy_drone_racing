@@ -105,6 +105,9 @@ class GridConfig:
     gate_speed: float  # Speed in m/s at which the drone is expected to reach these gates
     margin: float  # Time in seconds added to the expected time to reach them
     substep: float  # Longest time in seconds between two states checked by the cost
+    # Feedback sampling only: longest time in seconds of a rollout's simulation step, 0 for
+    # `substep`. If longer, the cost's checks in between are interpolated, see `mppi/feedback.py`
+    feedback_substep: float = 0.0
 
 
 @dataclass
