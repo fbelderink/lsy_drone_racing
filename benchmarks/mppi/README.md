@@ -2,18 +2,29 @@
 
 `scripts/bench_mppi.py` runs the MPPI controller (`lsy_drone_racing/control/attitude_mppi.py`)
 over many seeds in parallel processes. It records the outcome of every episode (success, gate,
-obstacle, ground, out of bounds, timeout, missed gate), the gates passed, the lap time and the time
-per MPPI update.
+obstacle, ground, out of bounds, timeout, missed gate), the gates passed, the lap time and the
+speed.
 
 ```bash
 # 300 episodes: seeds 1-100 of level2 x 3 seeds of the sampling noise, ~7 min with 6 workers
-python scripts/bench_mppi.py --names=default --n_seeds=100 --rngs=0,1,2
+python scripts/bench_mppi.py --variants=default --n_seeds=100 --rngs=0,1,2
 # compare variants seed by seed with stored results
-python scripts/bench_mppi.py --names=no_discount,no_dist --n_seeds=100 --rngs=0,1,2 --compare=default
-python scripts/bench_mppi.py --show --names=default,no_discount --compare=default
+python scripts/bench_mppi.py --variants=no_discount --n_seeds=100 --rngs=0,1,2 --compare=default
+python scripts/bench_mppi.py --show --variants=default,no_discount --compare=default
+# any controller config file is a variant too, named after the file
+python scripts/bench_mppi.py --variants=config/controllers/attitude_mppi_lab.toml --compare=default
 ```
 
-Variants are overrides of the controller's parameters, defined in [variants.py](variants.py).
+A variant is a TOML file of MPPI parameters in [variants/](variants/), applied as overrides on top
+of `config/controllers/attitude_mppi.toml`, like the `[controller.mppi]` section of a race config.
+`default.toml` is empty: the controller's parameters as they are. To add a variant, add a file with
+only the parameters that differ, e.g. `variants/no_discount.toml`:
+
+```toml
+[costs]
+discount_tau = 0.0
+```
+
 Results are written to `benchmarks/mppi/results/<config>/<variant>.json`.
 
 **Noise floor:** about ±2 successes per 100 episodes. Compare variants on the same seeds; the

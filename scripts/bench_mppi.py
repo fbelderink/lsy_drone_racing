@@ -2,13 +2,16 @@
 
 Run as:
 
-    $ python scripts/bench_mppi.py --names=default,no_discount --n_seeds=100 --rngs=0,1,2
+    $ python scripts/bench_mppi.py --variants=default,no_discount --n_seeds=100 --rngs=0,1,2
+    $ python scripts/bench_mppi.py --variants=config/controllers/attitude_mppi_lab.toml
 
-Variants are defined in `benchmarks/mppi/variants.py` as overrides of the MPPI parameters (see
-`DEFAULT_PARAMS` in `attitude_mppi.py`). Each variant is evaluated on the seeds 1 to `n_seeds` of
-the given config, so all variants run on identical tracks and disturbances. Every episode records
-the outcome (success, gate, obstacle, out of bounds, ground, timeout, missed gate), the number of
-gates passed, the lap time, and the wall time per MPPI update.
+A variant is a TOML file of MPPI parameters, applied as overrides on top of the controller's config
+(`config/controllers/attitude_mppi.toml`), like the `[controller.mppi]` section of a race config. A
+variant is given by name, for `benchmarks/mppi/variants/<name>.toml`, or as path to any such file,
+e.g. a full controller config; its name is then the file name without extension. Each variant is
+evaluated on the seeds 1 to `n_seeds` of the given race config, so all variants run on identical
+tracks and disturbances. Every episode records the outcome (success, gate, obstacle, out of bounds,
+ground, timeout, missed gate), the number of gates passed, the lap time and the speed.
 
 Results are written to `benchmarks/mppi/results/<config stem>/<variant>.json` and a summary table
 is printed. `--compare=default` prints paired differences against another variant's results.
@@ -21,10 +24,10 @@ import json
 import logging
 import os
 import shutil
-import sys
 import tempfile
 import threading
 import time
+import tomllib
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
@@ -38,6 +41,7 @@ ROOT = Path(__file__).parents[1]
 # (2.5-3 GB after 10 with the long horizon), so recycling keeps the total bounded
 TASKS_PER_WORKER = 5
 RESULTS = ROOT / "benchmarks" / "mppi" / "results"
+VARIANTS = ROOT / "benchmarks" / "mppi" / "variants"
 logger = logging.getLogger("bench_mppi")
 
 
@@ -131,12 +135,11 @@ def run_episode(config_name: str, controller: str, params: dict, seed: int) -> d
     obstacles_pos = np.asarray(data.obstacles_pos[0])
     n_total = len(config.env.track.gate_order)
 
-    steps, ess, speed = 0, [], []
+    steps, speed = 0, []
     last_pos = obs["pos"]
     outcome = None
     while True:
         action = ctrl.compute_control(obs, info)
-        ess.append(getattr(ctrl, "_ess", np.nan))
         last_pos = obs["pos"] + obs["vel"] / config.env.freq
         speed.append(float(np.linalg.norm(obs["vel"])))
         obs, reward, terminated, truncated, info = env.step(action)
@@ -154,16 +157,12 @@ def run_episode(config_name: str, controller: str, params: dict, seed: int) -> d
         if outcome is not None:
             break
     env.close()
-    step_ms = np.asarray(getattr(ctrl, "_step_ms", [np.nan]))
     return {
         "seed": seed,
         "rng": int(params.get("rng_seed", 0)),
         "outcome": outcome,
         "gates": int(obs["n_gates_passed"]),
         "time": steps / config.env.freq,
-        "ms_mean": float(np.mean(step_ms)),
-        "ms_p95": float(np.percentile(step_ms, 95)),
-        "ess_median": float(np.nanmedian(ess)),
         "v_max": float(np.max(speed)),
         "v_mean": float(np.mean(speed)),
         "init_s": init_s,
@@ -187,7 +186,6 @@ def summarize(name: str, records: list[dict]) -> dict:
         "time_mean": float(times.mean()) if len(ok) else float("nan"),
         "time_median": float(np.median(times)) if len(ok) else float("nan"),
         "time_std": float(times.std()) if len(ok) else float("nan"),
-        "ms_mean": float(np.mean([r["ms_mean"] for r in records])),
         "v_max": float(np.mean([r["v_max"] for r in records])),
         "failures": outcomes,
         "failed_seeds": sorted(
@@ -204,13 +202,13 @@ def fmt_row(s: dict) -> str:
     return (
         f"{s['name']:<28} {s['success']:>3}/{s['n']:<3} {s['rate']:5.1%} "
         f"{s['time_mean']:6.3f} {s['time_median']:6.3f} {s['time_std']:5.3f} "
-        f"{s['ms_mean']:6.1f} {s['v_max']:5.2f}  {fails}"
+        f"{s['v_max']:5.2f}  {fails}"
     )
 
 
 HEADER = (
     f"{'variant':<28} {'succ':>7} {'rate':>5} {'t_mean':>6} {'t_med':>6} {'t_std':>5} "
-    f"{'ms':>6} {'vmax':>5}  failures"
+    f"{'vmax':>5}  failures"
 )
 
 
@@ -237,11 +235,23 @@ def paired(base: list[dict], other: list[dict]) -> str:
     return f"{dts}, gained {len(gained)} {gained}, lost {len(lost)} {lost}"
 
 
+def variant_file(variant: str) -> Path:
+    """The TOML file of a variant: a path to an existing file, or a name in `VARIANTS`."""
+    path = Path(variant)
+    if path.suffix == ".toml" and path.is_file():
+        return path
+    path = VARIANTS / f"{variant}.toml"
+    if not path.is_file():
+        known = sorted(p.stem for p in VARIANTS.glob("*.toml"))
+        raise FileNotFoundError(f"No variant {variant!r}: neither a file nor one of {known}")
+    return path
+
+
 def main(
-    names: str | tuple = "default",
+    variants: str | tuple = "default",
     n_seeds: int = 50,
     seed_start: int = 1,
-    config: str = "level2.toml",
+    config: str = "real_track_shorter.toml",
     controller: str = "attitude_mppi.py",
     workers: int = 6,
     compare: str | None = None,
@@ -253,7 +263,8 @@ def main(
     """Benchmark the given variants.
 
     Args:
-        names: Comma-separated variant names from `benchmarks/mppi/variants.py`.
+        variants: Comma-separated variants: names of files in `benchmarks/mppi/variants/`, or paths
+            to TOML files of MPPI parameters.
         n_seeds: Number of seeds per variant.
         seed_start: First seed.
         config: Config file in `config/`.
@@ -266,10 +277,10 @@ def main(
             episode, so several rngs average over the sampling noise of the controller.
         core_offset: First physical core to pin workers to, to run two benchmarks side by side.
     """
-    sys.path.insert(0, str(ROOT / "benchmarks" / "mppi"))
-    from variants import VARIANTS
-
-    names = names.split(",") if isinstance(names, str) else list(names)
+    variants = variants.split(",") if isinstance(variants, str) else list(variants)
+    files = {f.stem: f for f in map(variant_file, variants)}
+    params = {name: tomllib.loads(f.read_text()) for name, f in files.items()}
+    names = list(files)
     out_dir = RESULTS / Path(config).stem
     out_dir.mkdir(parents=True, exist_ok=True)
     seeds = list(range(seed_start, seed_start + n_seeds))
@@ -294,14 +305,12 @@ def main(
             for name in todo:
                 t0 = time.time()
                 futures = [
-                    pool.submit(
-                        run_episode, config, controller, {**VARIANTS[name], "rng_seed": r}, s
-                    )
+                    pool.submit(run_episode, config, controller, {**params[name], "rng_seed": r}, s)
                     for r in rngs
                     for s in seeds
                 ]
                 records = [f.result() for f in futures]
-                out = {"variant": name, "params": VARIANTS[name], "config": config}
+                out = {"variant": name, "params": params[name], "config": config}
                 out["records"] = records
                 (out_dir / f"{name}.json").write_text(json.dumps(out, separators=(",", ":")))
                 print(f"[{name}] done in {time.time() - t0:.0f}s", flush=True)

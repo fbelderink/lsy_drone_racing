@@ -1,0 +1,2 @@
+# More samples, for a GPU (`JAX_PLATFORMS=cuda,cpu`); 1024 fit into 20 ms on a CPU.
+n_samples = 4096
