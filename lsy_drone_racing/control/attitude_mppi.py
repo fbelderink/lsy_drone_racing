@@ -48,11 +48,15 @@ from lsy_drone_racing.control.mppi.dynamics import (
     select_grid,
     thrust_gain,
 )
+from lsy_drone_racing.control.mppi.cost import track_path_step
 from lsy_drone_racing.control.mppi.feedback import (
     SubSteps,
     TrackingPath,
+    at_checks,
+    check_map,
     feedback_rollout,
     feedback_samples,
+    first_action,
     target_speeds,
 )
 from lsy_drone_racing.control.mppi.sampling import gaussian_samples
@@ -215,7 +219,9 @@ def mppi_step_feedback(
     grids: TimeGrid,
     sub_grids: TimeGrid,
     n_sub: tuple[int, ...],
+    n_rollout_sub: tuple[int, ...],
     path_reach: tuple[int, int],
+    rollout_path_reach: tuple[int, int],
     dt: float,
     cfg: MPPIConfig,
     cg: CostGeometry,
@@ -224,11 +230,12 @@ def mppi_step_feedback(
     render: bool,
     lo: Array,
     hi: Array,
+    unroll: int = 1,
 ) -> tuple[Array, Array, StepInfo]:
     """One MPPI step with feedback sampling (`mppi/feedback.py`), meant to be jitted as a whole.
 
     As `mppi_step`, but `U_nom` holds the offsets from the tracking controller, and the rollouts
-    run the controller at the check times. The offsets are warm-started with the factor
+    run the controller at every sub-step. The offsets are warm-started with the factor
     `cfg.delta_decay`, and past the old horizon's end they are 0, so the tail falls back to the
     tracking controller alone.
 
@@ -248,9 +255,11 @@ def mppi_step_feedback(
         sample_fn: Sampler of the offsets and feedback flags, see `feedback_samples`.
         params: Drone parameters of the prediction model.
         grids: The prepared time grids, see `build_grids`.
-        sub_grids: The prepared sub-steps of every grid, one per check time, see `build_grids`.
-        n_sub: Number of checks, and sub-steps, per grid step with shape (H,).
+        sub_grids: The prepared sub-steps of every grid, see `build_grids`.
+        n_sub: Number of checks per grid step with shape (H,).
+        n_rollout_sub: Number of sub-steps per grid step with shape (H,), at most `n_sub`.
         path_reach: Number of path window points a check can reach.
+        rollout_path_reach: Number of path window points a sub-step can reach.
         dt: Control period in seconds.
         cfg: Parameters of the controller.
         cg: Sizes of the drone, the gates and the obstacles.
@@ -259,6 +268,7 @@ def mppi_step_feedback(
         render: Whether to select the rollouts to draw (static).
         lo: Lower input limits with shape (4,).
         hi: Upper input limits with shape (4,).
+        unroll: Sub-steps per iteration of the rollouts' scan, see `feedback_rollout`.
 
     Returns:
         - U_new: The updated offsets with shape (H, 4).
@@ -275,13 +285,14 @@ def mppi_step_feedback(
 
     geom = path_geometry(path_window)
     path = TrackingPath(geom=geom, speed=target_speeds(geom, cfg.feedback))
-    first = np.concatenate([[True] + [False] * (n - 1) for n in n_sub])
+    first = np.concatenate([[True] + [False] * (n - 1) for n in n_rollout_sub])
     sub = SubSteps(
-        step=jnp.asarray(np.repeat(np.arange(len(n_sub)), n_sub)),
+        step=jnp.asarray(np.repeat(np.arange(len(n_rollout_sub)), n_rollout_sub)),
         first=jnp.asarray(first),
         dts=sub_grid.dts,
         disc=sub_grid.disc,
     )
+    n_lookahead = int(round(cfg.feedback.lookahead / cfg.planner.progress_ds))
     rollout_fn = partial(
         feedback_rollout,
         path=path,
@@ -293,16 +304,31 @@ def mppi_step_feedback(
         dist_acc=dist_acc,
         max_speed=cfg.planner.progress_max_speed,
         progress_behind=cfg.planner.progress_behind,
-        path_reach=path_reach,
-        n_lookahead=int(round(cfg.feedback.lookahead / cfg.planner.progress_ds)),
+        path_reach=rollout_path_reach,
+        n_lookahead=n_lookahead,
+        unroll=unroll,
     )
+    if n_rollout_sub == n_sub:  # the sub-steps are the check times
+
+        def checked(r: FeedbackRollout) -> tuple[Array, Array, Array]:
+            return r.X[:, :3], r.s, r.dist_sq
+
+    else:  # interpolated between the sub-steps
+        cm = check_map(n_rollout_sub, n_sub)
+        _, s0, dist_sq0 = track_path_step(
+            geom, geom.start, x0[:3], 0.0, cfg.planner.progress_behind, *path_reach
+        )
+
+        def checked(r: FeedbackRollout) -> tuple[Array, Array, Array]:
+            return at_checks(r, sub.dts, cm, s0, dist_sq0)
 
     def cost_fn(r: FeedbackRollout, _sample: tuple[Array, Array]) -> Array:
+        pos, s, dist_sq = checked(r)
         return tracked_cost(
-            r.X[:, :3],
+            pos,
             r.U,
-            r.s,
-            r.dist_sq,
+            s,
+            dist_sq,
             u_prev=u_prev,
             gates=gates,
             target_gates=target_gates,
@@ -325,16 +351,34 @@ def mppi_step_feedback(
         target_ess=target_ess,
         averaged_fn=lambda r, _sample: r.offsets,
     )
-    mean = rollout_fn(x0, (U_new, jnp.ones(())))
-    mean_path = mean.X[..., :3]
-    preview = None
-    if render:
-        preview = rollout_preview(info._replace(rollouts=info.rollouts.X), mean_path)
-    return (
-        U_new,
-        mean.U[0],
-        StepInfo(ess=info.ess, lam=info.lam, mean_path=mean_path, preview=preview),
+    # The action of the mean rollout's first sub-step, without simulating the rest of it (a
+    # sequential scan that costs a third of the step on the GPU)
+    action = first_action(
+        x0,
+        U_new[0],
+        path=path,
+        lo=lo,
+        hi=hi,
+        params=params,
+        fc=cfg.feedback,
+        dist_acc=dist_acc,
+        n_lookahead=n_lookahead,
     )
+    if render:
+        mean_path = rollout_fn(x0, (U_new, jnp.ones(()))).X[..., :3]
+        preview = rollout_preview(info._replace(rollouts=info.rollouts.X), mean_path)
+    else:
+        # The mean rollout is not simulated: NaN positions in its shape for the flight log
+        shape = jax.eval_shape(rollout_fn, x0, (U_new, jnp.ones(()))).X.shape[:-1]
+        mean_path, preview = jnp.full((*shape, 3), jnp.nan), None
+    info = StepInfo(ess=info.ess, lam=info.lam, mean_path=mean_path, preview=preview)
+    return U_new, action, info
+
+
+# Sub-steps per iteration of the feedback rollouts' scan. On the GPU (RTX 4080 SUPER, 16384
+# samples), the whole step takes 11.8 ms with 1 (and the full mean rollout), 7.6 ms with 2, 7.0 ms
+# with 3 and 4 (JWS-31). It changes the flights by float rounding only
+FEEDBACK_UNROLL = 3
 
 
 def _compiler_options() -> dict[str, str]:
@@ -444,14 +488,29 @@ class AttitudeMPPI(Controller):
                 n_near=cfg.grid.n_fine,
                 near_fraction=cfg.near_fraction,
             )
-            # The rollouts are simulated at the check times, a sub-step of every grid per check
-            sub_steps = np.stack([np.repeat(s / np.asarray(n_sub), n_sub) for s in steps])
+            # The rollouts are simulated in sub-steps of at most feedback_substep (substep if 0)
+            fb_substep = cfg.grid.feedback_substep or cfg.grid.substep
+            n_rollout_sub = tuple(
+                min(int(n), m)
+                for n, m in zip(np.ceil(steps.max(axis=0) / fb_substep - 1e-4), n_sub)
+            )
+            sub_steps = np.stack(
+                [np.repeat(s / np.asarray(n_rollout_sub), n_rollout_sub) for s in steps]
+            )
+            max_sub = max(steps.max(axis=0) / n_rollout_sub)
+            pl = cfg.planner
             step_fn = partial(
                 mppi_step_feedback,
                 sample_fn=self._sample_fn,
                 sub_grids=build_grids(self._params, sub_steps),
+                n_rollout_sub=n_rollout_sub,
+                rollout_path_reach=(
+                    path_reach[0],
+                    int(np.ceil(pl.progress_max_speed * max_sub / pl.progress_ds)),
+                ),
                 lo=lo,
                 hi=hi,
+                unroll=FEEDBACK_UNROLL,
                 **common,
             )
         else:
