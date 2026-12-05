@@ -9,8 +9,8 @@ sigma_dt_exponent = 2.0  # longer steps get less noise
 near_fraction = 0.0
 target_ess = 0.0125  # fraction of samples that should effectively contribute to the update (~205)
 rng_seed = 0  # seed of the sampling noise
-sampling = "open_loop"  # or "feedback": sample offsets around the tracking controller, see [feedback]
-delta_decay = 1.0  # feedback only: factor on the warm-started offsets
+sampling = "feedback"  # or "open_loop"; feedback samples around the tracking controller (JWS-28)
+delta_decay = 0.95  # feedback only: factor on the warm-started offsets
 
 [costs]
 progress_weight = 300.0
@@ -19,9 +19,9 @@ smoothness_weight = 0.01
 gate_weight = 20.0
 gate_miss_weight = 600.0
 obstacle_weight = 200.0
-discount_tau = 0.3
-progress_tau = 0.2
-miss_tau = 0.3
+discount_tau = 0.5
+progress_tau = 0.5
+miss_tau = 0.5
 contouring_tolerance = 0.13
 smoothness_tolerance = 0.3
 gate_miss_radius = 1.0
