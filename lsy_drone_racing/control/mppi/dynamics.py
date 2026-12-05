@@ -78,18 +78,23 @@ def select_grid(grids: TimeGrid, index: Array) -> TimeGrid:
     return jax.tree.map(lambda leaf: leaf[index], grids)
 
 
-def resample_actions(U: Array, dts: Array, dts_new: Array, shift: float) -> Array:
+def resample_actions(
+    U: Array, dts: Array, dts_new: Array, shift: float, hold_last: bool = True
+) -> Array:
     """Shift an action sequence in time and move it to another time grid.
 
     The actions are held over their steps. A new step gets the old sequence's average over its
     time span, so a long step summarizes all actions it covers. Past the old horizon's end the last
-    action is kept. On equal uniform grids, this drops the first and repeats the last action.
+    action is kept, or 0 without `hold_last`. On equal uniform grids, this drops the first and
+    repeats the last action.
 
     Args:
         U: Action sequence with shape (H, 4).
         dts: Its step lengths with shape (H,).
         dts_new: Step lengths of the new grid with shape (H,).
         shift: Time in seconds that has passed, at which the new grid starts.
+        hold_last: Whether to keep the last action past the old horizon's end, else fill with 0
+            (for offsets from a feedback controller, whose tail falls back to the controller).
 
     Returns:
         The action sequence on the new grid with shape (H, 4).
@@ -99,7 +104,8 @@ def resample_actions(U: Array, dts: Array, dts_new: Array, shift: float) -> Arra
     # integral of the held actions over time, extended past the end with the last action
     integral = jnp.vstack((jnp.zeros((1, U.shape[1])), jnp.cumsum(dts[:, None] * U, axis=0)))
     at_new = jax.vmap(lambda y: jnp.interp(t_new, t, y), in_axes=1, out_axes=1)(integral)
-    at_new += jnp.maximum(t_new - t[-1], 0.0)[:, None] * U[-1]
+    if hold_last:
+        at_new += jnp.maximum(t_new - t[-1], 0.0)[:, None] * U[-1]
     return jnp.diff(at_new, axis=0) / dts_new[:, None]
 
 
