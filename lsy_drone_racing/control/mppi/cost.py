@@ -141,6 +141,67 @@ def trajectory_cost(
     """
     # Positions of the rollout at the check times
     pos = interpolate_positions(X, dts, ct)
+    path_s, path_dist_sq = _track_path(
+        pos, path_window, progress_behind, max_speed * ct.dt, *path_reach
+    )
+    return tracked_cost(
+        pos,
+        U,
+        path_s,
+        path_dist_sq,
+        u_prev=u_prev,
+        gates=gates,
+        target_gates=target_gates,
+        obstacles_pos=obstacles_pos,
+        obstacles_inflation=obstacles_inflation,
+        sigma=sigma,
+        cc=cc,
+        cg=cg,
+        ct=ct,
+        dt_control=dt_control,
+    )
+
+
+def tracked_cost(
+    pos: Array,
+    U: Array,
+    path_s: Array,
+    path_dist_sq: Array,
+    u_prev: Array,
+    gates: Array,
+    target_gates: Array,
+    obstacles_pos: Array,
+    obstacles_inflation: Array,
+    sigma: Array,
+    cc: CostConfig,
+    cg: CostGeometry,
+    ct: CheckTimes,
+    dt_control: float,
+) -> Array:
+    """Cost of a rollout whose positions at the check times and progress are already known.
+
+    The part of `trajectory_cost` after the interpolation and the path tracking, which the
+    feedback rollouts (`mppi/feedback.py`) do themselves.
+
+    Args:
+        pos: The initial position and the positions at the check times with shape (S + 1, 3).
+        U: Applied action sequence with shape (H, 4), for the smoothness cost.
+        path_s: Progress (S,) in meters at the check times, see `_track_path`.
+        path_dist_sq: Squared distance (S,) to the path at the check times.
+        u_prev: Last applied action with shape (4,).
+        gates: Position and normal vector of every gate with shape (n_gates, 6).
+        target_gates: The next gates of the race with shape (n, 7), see `gate_miss_cost`.
+        obstacles_pos: Observed obstacle positions with shape (n_obstacles, 3).
+        obstacles_inflation: Largest offset in meters of every obstacle with shape (n_obstacles,).
+        sigma: Per-channel standard deviation of the sampling noise with shape (4,).
+        cc: Weights and tunable constants of the cost.
+        cg: Sizes of the drone, the gates and the obstacles.
+        ct: Times at which the rollout is checked.
+        dt_control: Control period in seconds.
+
+    Returns:
+        The scalar cost.
+    """
     w = discount_weights(ct.t, cc.discount_tau) * ct.dt / dt_control
     w = jnp.concatenate((jnp.ones(1), w))
 
@@ -154,9 +215,6 @@ def trajectory_cost(
     control_diff /= cc.smoothness_tolerance * jnp.maximum(1e-6, sigma)
     smoothness_cost = jnp.sum(jnp.linalg.norm(control_diff, axis=1))
 
-    path_s, path_dist_sq = _track_path(
-        pos, path_window, progress_behind, max_speed * ct.dt, *path_reach
-    )
     progress = progress_cost(path_s, discount_weights(ct.t, cc.progress_tau))
     contouring = contouring_cost(path_dist_sq, cc, w)
     gate_cost = gate_frame_cost(pos, gates, cg, w)
@@ -345,6 +403,67 @@ def _gate_frame_coordinates(offset: Array, normal: Array) -> tuple[Array, Array]
     return along_normal, in_plane
 
 
+class PathGeometry(NamedTuple):
+    """The path window prepared for following a rollout along it, see `track_path_step`."""
+
+    points: Array  # (P, 3) positions
+    offsets: Array  # (P,) progress relative to the drone's, in meters
+    tangents: Array  # (P, 3) unit tangents
+    distinct: Array  # (P,) False for the repeated points where the window is clipped at the start
+    start: Array  # index of the drone's progress, where every rollout starts
+
+
+def path_geometry(path_window: Array) -> PathGeometry:
+    """Prepare the path window (P, 4) for `track_path_step`."""
+    points, offsets = path_window[:, :3], path_window[:, 3]
+    tangents = jnp.diff(points, axis=0, append=2 * points[-1:] - points[-2:-1])
+    tangents /= jnp.maximum(jnp.linalg.norm(tangents, axis=-1, keepdims=True), 1e-9)
+
+    # the window is clipped at the path's start, which repeats its first point
+    distinct = jnp.append(jnp.diff(offsets) > 1e-6, True)
+    start = jnp.argmin(jnp.abs(offsets) + jnp.where(distinct, 0.0, jnp.inf))
+    return PathGeometry(points, offsets, tangents, distinct, start)
+
+
+def track_path_step(
+    geom: PathGeometry,
+    i_prev: Array,
+    p: Array,
+    max_step: Array,
+    progress_behind: float,
+    n_behind: int,
+    n_ahead: int,
+) -> tuple[Array, Array, Array]:
+    """Advance the progress of a rollout by one state, see `_track_path`.
+
+    Args:
+        geom: The prepared path window.
+        i_prev: Window index of the previous state's progress.
+        p: Position of the state with shape (3,).
+        max_step: Largest progress in meters since the previous state.
+        progress_behind: Largest step back in meters.
+        n_behind: Number of window points a step back can reach.
+        n_ahead: Number of window points a step ahead can reach.
+
+    Returns:
+        The state's window index, its progress in meters and its squared distance to the path.
+    """
+    points, offsets, tangents = geom.points, geom.offsets, geom.tangents
+    local = jnp.arange(-n_behind, n_ahead + 1)
+    # only the few points around the previous one can be reached, the rest is not looked at
+    idx = jnp.clip(i_prev + local, 0, len(points) - 1)
+    s_prev, s = offsets[i_prev], offsets[idx]
+    reachable = (
+        (s >= s_prev - progress_behind) & (s <= s_prev + max_step + 1e-4) & geom.distinct[idx]
+    )
+    reachable |= idx == i_prev
+    dist_sq = jnp.sum(jnp.square(points[idx] - p), axis=-1)
+    nearest = idx[jnp.argmin(jnp.where(reachable, dist_sq, jnp.inf))]
+    d = p - points[nearest]
+    lateral = d - jnp.dot(d, tangents[nearest]) * tangents[nearest]
+    return nearest, offsets[nearest], jnp.sum(jnp.square(lateral))
+
+
 def _track_path(
     pos: Array,
     path_window: Array,
@@ -377,29 +496,14 @@ def _track_path(
         Progress (S,) in meters relative to the drone's progress and squared distance (S,) to the
         path, of the positions after the first.
     """
-    points, offsets = path_window[:, :3], path_window[:, 3]
-    tangents = jnp.diff(points, axis=0, append=2 * points[-1:] - points[-2:-1])
-    tangents /= jnp.maximum(jnp.linalg.norm(tangents, axis=-1, keepdims=True), 1e-9)
-
-    # the window is clipped at the path's start, which repeats its first point
-    distinct = jnp.append(jnp.diff(offsets) > 1e-6, True)
-    local = jnp.arange(-n_behind, n_ahead + 1)
+    geom = path_geometry(path_window)
 
     def step(i_prev: Array, inputs: tuple[Array, Array]) -> tuple[Array, tuple[Array, Array]]:
         p, max_step = inputs
-        # only the few points around the previous one can be reached, the rest is not looked at
-        idx = jnp.clip(i_prev + local, 0, len(points) - 1)
-        s_prev, s = offsets[i_prev], offsets[idx]
-        reachable = (
-            (s >= s_prev - progress_behind) & (s <= s_prev + max_step + 1e-4) & distinct[idx]
+        nearest, s, dist_sq = track_path_step(
+            geom, i_prev, p, max_step, progress_behind, n_behind, n_ahead
         )
-        reachable |= idx == i_prev
-        dist_sq = jnp.sum(jnp.square(points[idx] - p), axis=-1)
-        nearest = idx[jnp.argmin(jnp.where(reachable, dist_sq, jnp.inf))]
-        d = p - points[nearest]
-        lateral = d - jnp.dot(d, tangents[nearest]) * tangents[nearest]
-        return nearest, (offsets[nearest], jnp.sum(jnp.square(lateral)))
+        return nearest, (s, dist_sq)
 
-    start = jnp.argmin(jnp.abs(offsets) + jnp.where(distinct, 0.0, jnp.inf))
-    _, (s, dist_sq) = jax.lax.scan(step, start, (pos[1:], max_steps))
+    _, (s, dist_sq) = jax.lax.scan(step, geom.start, (pos[1:], max_steps))
     return s, dist_sq

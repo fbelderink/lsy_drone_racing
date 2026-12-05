@@ -108,6 +108,27 @@ class GridConfig:
 
 
 @dataclass
+class FeedbackConfig:
+    """Tracking controller that the rollouts of `sampling = "feedback"` are sampled around.
+
+    A PD controller on position and velocity with gravity compensation and a tilt limit, see
+    `mppi/feedback.py`. Its reference is a point `lookahead` meters ahead of the rollout's own
+    progress along the path window (pure pursuit), with the path's tangent there times a target
+    speed as the desired velocity. The target speed is limited by `v_max`, by the lateral
+    acceleration `a_lat_max` in curves and by braking at `a_brake` before them.
+    """
+
+    kp: tuple[float, float, float]  # Position gains in 1/s^2 (x, y, z), lateral to the path only
+    kd: tuple[float, float, float]  # Velocity gains in 1/s (x, y, z)
+    lookahead: float  # Distance in meters of the reference point ahead of the progress
+    v_max: float  # Largest target speed in m/s
+    a_lat_max: float  # Largest lateral acceleration in m/s^2 in curves
+    a_brake: float  # Deceleration in m/s^2 the target speed may assume before a curve
+    max_tilt: float  # Largest tilt of the thrust direction in rad
+    min_thrust_acc: float  # Smallest vertical acceleration of the thrust in m/s^2
+
+
+@dataclass
 class MPPIConfig:
     """Parameters of the MPPI controller."""
 
@@ -118,10 +139,17 @@ class MPPIConfig:
     near_fraction: float  # Fraction of samples with noise on the first grid.n_fine steps only
     target_ess: float
     rng_seed: int
+    # "open_loop": sample action sequences. "feedback": sample offsets added to a tracking
+    # controller that runs inside the rollouts, see `FeedbackConfig`
+    sampling: str
+    # Feedback only: factor on the shifted offsets of the last step, 1 for the full warm start,
+    # 0 to start every step from the tracking controller alone
+    delta_decay: float
     grid: GridConfig
     costs: CostConfig
     planner: PlannerConfig
     disturbance: DisturbanceConfig
+    feedback: FeedbackConfig
 
 
 def load_mppi_config(

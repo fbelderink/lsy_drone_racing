@@ -8,3 +8,14 @@ sigma = [0.9, 0.9, 0.0, 0.3]  # noise std: roll, pitch, yaw (rad), thrust (N)
 sigma_dt_exponent = 2.0  # longer steps get less noise
 near_fraction = 0.0
 target_ess = 0.05  # fraction of samples that should effectively contribute to the update
+rng_seed = 0  # seed of the sampling noise
+sampling = "open_loop"  # or "feedback": sample offsets around the tracking controller [feedback]
+# from a search of the controller alone in the prediction model, see benchmarks/mppi/paired (JWS-28)
+kp = [12.0, 12.0, 24.0]
+kd = [5.0, 5.0, 7.5]
+lookahead = 0.5
+v_max = 3.0
+a_lat_max = 7.0
+a_brake = 8.0
+max_tilt = 0.8
+min_thrust_acc = 3.0
