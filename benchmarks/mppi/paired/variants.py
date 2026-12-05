@@ -174,3 +174,20 @@ VARIANTS |= {
     "w300p02g40": tuned(progress_weight=300.0, progress_tau=0.2, gate_weight=40.0),
     "w300exp10p02": tuned(progress_weight=300.0, progress_tau=0.2, sigma_dt_exponent=1.0),
 }
+
+
+# Sample count on the GPU (JWS-30), with the branch defaults otherwise. "cpu1024" is the current
+# setting, flown on the CPU, and the reference. "nA<k>" keeps target_ess at its default 0.05 of
+# 2^k samples; "nB<k>" sets it to about 51 effective samples, as 0.05 of 1024; "nC<k>" to about 200.
+VARIANTS["cpu1024"] = {"env": {"JAX_PLATFORMS": "cpu"}}
+for _k in (10, 12, 14, 15, 17):
+    _n = 2**_k
+    _gpu = {}  # the default device, the GPU in the gpu env (the simulator needs the CPU too)
+    VARIANTS[f"nA{_k}"] = _gpu | {"params": {"n_samples": _n, "target_ess": 0.05}}
+    VARIANTS[f"nB{_k}"] = _gpu | {"params": {"n_samples": _n, "target_ess": 51.2 / _n}}
+    VARIANTS[f"nC{_k}"] = _gpu | {"params": {"n_samples": _n, "target_ess": 204.8 / _n}}
+# Fixed fractions between A (5 %) and B/C at large counts: "f<permille x 10>k<k>", e.g. "f125k15"
+# is target_ess 0.0125 at 2^15 samples
+for _k in (10, 12, 14, 15, 17):
+    for _f in (125, 250):
+        VARIANTS[f"f{_f}k{_k}"] = {"params": {"n_samples": 2**_k, "target_ess": _f / 1e4}}
