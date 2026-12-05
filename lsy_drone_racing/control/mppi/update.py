@@ -5,7 +5,8 @@ passed in as functions. The softmin temperature is adapted every step so that th
 a target effective sample size (`adaptive_lambda`).
 """
 
-from typing import NamedTuple
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -17,7 +18,7 @@ from lsy_drone_racing.control.utils.types import CostFunction, RolloutFunction, 
 class MPPIInfo(NamedTuple):
     """Holds information from mppi rollouts."""
 
-    rollouts: Array  # (N, H + 1, 13) all sampled trajectories
+    rollouts: Any  # (N, H + 1, 13) all sampled trajectories, or the rollout function's pytree
     costs: Array  # (N, )
     weights: Array  # (N, ) softmin weights
     lam: Array  # softmin temperature
@@ -32,6 +33,7 @@ def mppi_update(
     cost_fn: CostFunction,
     rollout_fn: RolloutFunction,
     target_ess: float,
+    averaged_fn: Callable[[Any, Any], Array] | None = None,
 ) -> tuple[Array, MPPIInfo]:
     """Perform one MPPI iteration.
 
@@ -47,6 +49,9 @@ def mppi_update(
         cost_fn: Cost of one rollout, see `CostFunction`.
         rollout_fn: Simulates one action sequence from `x0`, see `RolloutFunction`.
         target_ess: Desired effective sample size as a fraction of N.
+        averaged_fn: Takes the rollouts and the samples and returns the sequences (N, H, 4) to
+            average, None for the samples themselves. Feedback sampling averages the offsets that
+            were applied (`mppi/feedback.py`), where the samples are a pytree.
 
     Returns:
         - U_new: The updated nominal action sequence with shape (H, 4).
@@ -64,7 +69,8 @@ def mppi_update(
     # calculate effective sample size (ESS) for debugging and logging
     ess = 1 / jnp.sum(weights**2)
 
-    U_new = jnp.sum(weights[:, None, None] * sampled_actions, axis=0)
+    averaged = sampled_actions if averaged_fn is None else averaged_fn(rollouts, sampled_actions)
+    U_new = jnp.sum(weights[:, None, None] * averaged, axis=0)
 
     return U_new, MPPIInfo(rollouts, costs, weights, lam, ess)
 

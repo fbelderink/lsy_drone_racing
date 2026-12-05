@@ -28,7 +28,13 @@ from scipy.spatial.transform import Rotation as R
 from lsy_drone_racing.control import Controller
 from lsy_drone_racing.control.mid_level.path_tracker import PathTracker
 from lsy_drone_racing.control.mppi.config import MPPIConfig, load_mppi_config
-from lsy_drone_racing.control.mppi.cost import CostGeometry, check_times, trajectory_cost
+from lsy_drone_racing.control.mppi.cost import (
+    CostGeometry,
+    check_times,
+    path_geometry,
+    tracked_cost,
+    trajectory_cost,
+)
 from lsy_drone_racing.control.mppi.dynamics import (
     TimeGrid,
     action_limits,
@@ -41,6 +47,13 @@ from lsy_drone_racing.control.mppi.dynamics import (
     rollout,
     select_grid,
     thrust_gain,
+)
+from lsy_drone_racing.control.mppi.feedback import (
+    SubSteps,
+    TrackingPath,
+    feedback_rollout,
+    feedback_samples,
+    target_speeds,
 )
 from lsy_drone_racing.control.mppi.sampling import gaussian_samples
 from lsy_drone_racing.control.mppi.update import mppi_update
@@ -59,6 +72,7 @@ if TYPE_CHECKING:
     from jax import Array
     from numpy.typing import NDArray
 
+    from lsy_drone_racing.control.mppi.feedback import FeedbackRollout
     from lsy_drone_racing.control.utils.types import ObservationDict, SampleFunction
 
 
@@ -100,7 +114,7 @@ def mppi_step(
     sigma: Array,
     target_ess: float,
     render: bool,
-) -> tuple[Array, StepInfo]:
+) -> tuple[Array, Array, StepInfo]:
     """One MPPI step of the controller, meant to be jitted as a whole.
 
     Binds the step's data into the cost and the rollout, runs the MPPI update, and, when rendering,
@@ -137,6 +151,7 @@ def mppi_step(
 
     Returns:
         - U_new: The updated nominal action sequence with shape (H, 4).
+        - action: The action to apply now with shape (4,), U_new[0].
         - info: ESS, temperature and, when rendering, the preview, see `StepInfo`.
     """
     grid = select_grid(grids, grid_index)
@@ -174,7 +189,152 @@ def mppi_step(
     )
     mean_path = rollout_fn(x0, U_new)[..., :3]
     preview = rollout_preview(info, mean_path) if render else None
-    return U_new, StepInfo(ess=info.ess, lam=info.lam, mean_path=mean_path, preview=preview)
+    return (
+        U_new,
+        U_new[0],
+        StepInfo(ess=info.ess, lam=info.lam, mean_path=mean_path, preview=preview),
+    )
+
+
+def mppi_step_feedback(
+    key: Array,
+    x0: Array,
+    U_nom: Array,
+    u_prev: Array,
+    gates: Array,
+    target_gates: Array,
+    path_window: Array,
+    obstacles_pos: Array,
+    obstacles_inflation: Array,
+    dist_acc: Array,
+    grid_index: Array,
+    grid_index_prev: Array,
+    *,
+    sample_fn: SampleFunction,
+    params: dict,
+    grids: TimeGrid,
+    sub_grids: TimeGrid,
+    n_sub: tuple[int, ...],
+    path_reach: tuple[int, int],
+    dt: float,
+    cfg: MPPIConfig,
+    cg: CostGeometry,
+    sigma: Array,
+    target_ess: float,
+    render: bool,
+    lo: Array,
+    hi: Array,
+) -> tuple[Array, Array, StepInfo]:
+    """One MPPI step with feedback sampling (`mppi/feedback.py`), meant to be jitted as a whole.
+
+    As `mppi_step`, but `U_nom` holds the offsets from the tracking controller, and the rollouts
+    run the controller at the check times. The offsets are warm-started with the factor
+    `cfg.delta_decay`, and past the old horizon's end they are 0, so the tail falls back to the
+    tracking controller alone.
+
+    Args:
+        key: JAX PRNG key for the sampling noise.
+        x0: Current state with shape (13,).
+        U_nom: Offsets of the last step on the last step's grid, with shape (H, 4).
+        u_prev: Last applied action with shape (4,), for the smoothness cost.
+        gates: Position and normal of every gate with shape (n_gates, 6).
+        target_gates: The next gates of the race with shape (n, 7).
+        path_window: The reference path around the drone's progress with shape (P, 4).
+        obstacles_pos: Obstacle positions with shape (n_obstacles, 3).
+        obstacles_inflation: Largest offset in meters of every obstacle with shape (n_obstacles,).
+        dist_acc: Estimated disturbance acceleration with shape (3,).
+        grid_index: Index of the time grid to plan on.
+        grid_index_prev: Index of the time grid `U_nom` is on.
+        sample_fn: Sampler of the offsets and feedback flags, see `feedback_samples`.
+        params: Drone parameters of the prediction model.
+        grids: The prepared time grids, see `build_grids`.
+        sub_grids: The prepared sub-steps of every grid, one per check time, see `build_grids`.
+        n_sub: Number of checks, and sub-steps, per grid step with shape (H,).
+        path_reach: Number of path window points a check can reach.
+        dt: Control period in seconds.
+        cfg: Parameters of the controller.
+        cg: Sizes of the drone, the gates and the obstacles.
+        sigma: Per-channel noise standard deviation with shape (4,), for the smoothness cost.
+        target_ess: Desired effective sample size as a fraction of the number of samples.
+        render: Whether to select the rollouts to draw (static).
+        lo: Lower input limits with shape (4,).
+        hi: Upper input limits with shape (4,).
+
+    Returns:
+        - U_new: The updated offsets with shape (H, 4).
+        - action: The action to apply now, the controller's action plus the first offset, (4,).
+        - info: ESS, temperature and, when rendering, the preview, see `StepInfo`.
+    """
+    grid = select_grid(grids, grid_index)
+    sub_grid = select_grid(sub_grids, grid_index)
+    U_nom = cfg.delta_decay * resample_actions(
+        U_nom, select_grid(grids, grid_index_prev).dts, grid.dts, dt, hold_last=False
+    )
+    sigma_steps = sigma * (dt / grid.dts[:, None]) ** cfg.sigma_dt_exponent
+    ct = check_times(grid.dts, n_sub)
+
+    geom = path_geometry(path_window)
+    path = TrackingPath(geom=geom, speed=target_speeds(geom, cfg.feedback))
+    first = np.concatenate([[True] + [False] * (n - 1) for n in n_sub])
+    sub = SubSteps(
+        step=jnp.asarray(np.repeat(np.arange(len(n_sub)), n_sub)),
+        first=jnp.asarray(first),
+        dts=sub_grid.dts,
+        disc=sub_grid.disc,
+    )
+    rollout_fn = partial(
+        feedback_rollout,
+        path=path,
+        sub=sub,
+        lo=lo,
+        hi=hi,
+        params=params,
+        fc=cfg.feedback,
+        dist_acc=dist_acc,
+        max_speed=cfg.planner.progress_max_speed,
+        progress_behind=cfg.planner.progress_behind,
+        path_reach=path_reach,
+        n_lookahead=int(round(cfg.feedback.lookahead / cfg.planner.progress_ds)),
+    )
+
+    def cost_fn(r: FeedbackRollout, _sample: tuple[Array, Array]) -> Array:
+        return tracked_cost(
+            r.X[:, :3],
+            r.U,
+            r.s,
+            r.dist_sq,
+            u_prev=u_prev,
+            gates=gates,
+            target_gates=target_gates,
+            obstacles_pos=obstacles_pos,
+            obstacles_inflation=obstacles_inflation,
+            sigma=sigma,
+            cc=cfg.costs,
+            cg=cg,
+            ct=ct,
+            dt_control=dt,
+        )
+
+    U_new, info = mppi_update(
+        key=key,
+        x0=x0,
+        U_nom=U_nom,
+        sample_fn=partial(sample_fn, sigma=sigma_steps),
+        cost_fn=cost_fn,
+        rollout_fn=rollout_fn,
+        target_ess=target_ess,
+        averaged_fn=lambda r, _sample: r.offsets,
+    )
+    mean = rollout_fn(x0, (U_new, jnp.ones(())))
+    mean_path = mean.X[..., :3]
+    preview = None
+    if render:
+        preview = rollout_preview(info._replace(rollouts=info.rollouts.X), mean_path)
+    return (
+        U_new,
+        mean.U[0],
+        StepInfo(ess=info.ess, lam=info.lam, mean_path=mean_path, preview=preview),
+    )
 
 
 def _compiler_options() -> dict[str, str]:
@@ -214,8 +374,12 @@ class AttitudeMPPI(Controller):
         self._U_hover = jnp.tile(
             jnp.array([0.0, 0.0, 0.0, hover_thrust(self._params)]), (cfg.horizon, 1)
         )
-        self._U_nom = self._U_hover
-        self._u_prev = self._U_nom[0]
+        if cfg.sampling not in ("open_loop", "feedback"):
+            raise ValueError(f"Unknown sampling {cfg.sampling!r}, use 'open_loop' or 'feedback'")
+        self._feedback = cfg.sampling == "feedback"
+        # Feedback sampling plans offsets from the tracking controller, which start at 0
+        self._U_nom = jnp.zeros_like(self._U_hover) if self._feedback else self._U_hover
+        self._u_prev = self._U_hover[0]
         # The thrust is not observed, so it is estimated by passing the commands through the lag
         self._thrust = 0.0
         # Share of the gap to the command closed in one control step, as in the rollouts
@@ -260,32 +424,48 @@ class AttitudeMPPI(Controller):
         sigma = jnp.asarray(cfg.sigma, dtype=jnp.float32)  # noise std: r, p, y, thrust
         lo, hi = action_limits(self._params)
 
-        self._sample_fn = partial(
-            gaussian_samples,
-            n_samples=cfg.n_samples,
-            lo=lo,
-            hi=hi,
-            U_hover=self._U_hover,
-            n_near=cfg.grid.n_fine,
-            near_fraction=cfg.near_fraction,
-        )
-        self._step = jax.jit(
-            partial(
-                mppi_step,
+        common = {
+            "params": self._params,
+            "grids": build_grids(self._params, steps),
+            "n_sub": n_sub,
+            "path_reach": path_reach,
+            "dt": self._dt,
+            "cfg": self._cfg,
+            "cg": cost_geometry,
+            "sigma": sigma,
+            "target_ess": cfg.target_ess,
+            "render": config.sim.render,
+        }
+        if self._feedback:
+            self._sample_fn = partial(
+                feedback_samples,
+                n_samples=cfg.n_samples,
+                U_hover=self._U_hover,
+                n_near=cfg.grid.n_fine,
+                near_fraction=cfg.near_fraction,
+            )
+            # The rollouts are simulated at the check times, a sub-step of every grid per check
+            sub_steps = np.stack([np.repeat(s / np.asarray(n_sub), n_sub) for s in steps])
+            step_fn = partial(
+                mppi_step_feedback,
                 sample_fn=self._sample_fn,
-                params=self._params,
-                grids=build_grids(self._params, steps),
-                n_sub=n_sub,
-                path_reach=path_reach,
-                dt=self._dt,
-                cfg=self._cfg,
-                cg=cost_geometry,
-                sigma=sigma,
-                target_ess=cfg.target_ess,
-                render=config.sim.render,
-            ),
-            compiler_options=_compiler_options(),
-        )
+                sub_grids=build_grids(self._params, sub_steps),
+                lo=lo,
+                hi=hi,
+                **common,
+            )
+        else:
+            self._sample_fn = partial(
+                gaussian_samples,
+                n_samples=cfg.n_samples,
+                lo=lo,
+                hi=hi,
+                U_hover=self._U_hover,
+                n_near=cfg.grid.n_fine,
+                near_fraction=cfg.near_fraction,
+            )
+            step_fn = partial(mppi_step, sample_fn=self._sample_fn, **common)
+        self._step = jax.jit(step_fn, compiler_options=_compiler_options())
 
         # DEBUGGING INFO
         self._ess = float("nan")
@@ -352,17 +532,17 @@ class AttitudeMPPI(Controller):
         # Fresh noise every step: split the key, keep one half and use the other
         self._key, subkey = jax.random.split(self._key)
         t_start = time.perf_counter()
-        U_new, step_info = jax.block_until_ready(self._run_step(subkey, obs))
+        U_new, action, step_info = jax.block_until_ready(self._run_step(subkey, obs))
         self._step_info, self._plan_thrust, self._plan_dist = step_info, self._thrust, self._dist
         self._step_ms.append(1e3 * (time.perf_counter() - t_start))
         self._ess = float(step_info.ess)
         self._lam = float(step_info.lam)
 
-        self._u_prev = U_new[0]
+        self._u_prev = action
         # Shifted to the next control step and its grid inside the next MPPI step
         self._U_nom = U_new
         self._grid_index_prev = self._grid_index
-        action = np.asarray(U_new[0], dtype=np.float32)
+        action = np.asarray(action, dtype=np.float32)
 
         if self._dist_cfg.alpha > 0:
             # Prediction that the next step's `_update_disturbance` compares with the observation,
@@ -452,14 +632,14 @@ class AttitudeMPPI(Controller):
         """Reset the internal state."""
         self._logged_reference = None
         self._finished = False
-        self._U_nom = self._U_hover
-        self._u_prev = self._U_nom[0]
+        self._U_nom = jnp.zeros_like(self._U_hover) if self._feedback else self._U_hover
+        self._u_prev = self._U_hover[0]
         self._thrust = 0.0
         self._dist = np.zeros(3, dtype=np.float32)
         self._vel_pred = None
         self._step_ms = []
 
-    def _run_step(self, key: Array, obs: ObservationDict) -> tuple[Array, StepInfo]:
+    def _run_step(self, key: Array, obs: ObservationDict) -> tuple[Array, Array, StepInfo]:
         """Run one jitted MPPI step with the per-step data taken from the observation."""
         return self._step(
             key=key,
