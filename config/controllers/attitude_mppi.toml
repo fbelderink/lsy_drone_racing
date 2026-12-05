@@ -9,8 +9,49 @@ sigma_dt_exponent = 2.0  # longer steps get less noise
 near_fraction = 0.0
 target_ess = 0.0125  # fraction of samples that should effectively contribute to the update (~205)
 rng_seed = 0  # seed of the sampling noise
-sampling = "open_loop"  # or "feedback": sample offsets around the tracking controller [feedback]
-# from a search of the controller alone in the prediction model, see benchmarks/mppi/paired (JWS-28)
+sampling = "open_loop"  # or "feedback": sample offsets around the tracking controller, see [feedback]
+delta_decay = 1.0  # feedback only: factor on the warm-started offsets
+
+[costs]
+progress_weight = 300.0
+contouring_weight = 0.4
+smoothness_weight = 0.01
+gate_weight = 20.0
+gate_miss_weight = 600.0
+obstacle_weight = 200.0
+discount_tau = 0.3
+progress_tau = 0.2
+miss_tau = 0.3
+contouring_tolerance = 0.13
+smoothness_tolerance = 0.3
+gate_miss_radius = 1.0
+obstacle_margin = 0.05
+obstacle_inflation = 0.5
+
+[planner]
+progress_max_speed = 10.0
+progress_behind = 0.1
+progress_ahead = 0.4
+progress_ds = 0.05
+
+[disturbance]
+alpha = 0.05
+max = 3.0
+axes = [0.0, 0.0, 1.0]
+
+[grid]
+n_fine = 15
+min_length = 1.0
+max_length = 3.0
+n_lengths = 15
+n_gates = 2
+gate_speed = 1.4
+margin = 0.3
+substep = 0.04
+
+[feedback]
+# Tracking controller of sampling = "feedback". Gains from a search of the controller alone in the
+# prediction model (JWS-28, variant "C" in benchmarks/mppi/paired/variants.py)
 kp = [12.0, 12.0, 24.0]
 kd = [5.0, 5.0, 7.5]
 lookahead = 0.5
