@@ -3,11 +3,11 @@
 # A race config can override any of them in its `[controller.mppi]` section.
 
 horizon = 30 # planning steps, spread over 1.0 to 3.0 s by [grid]
-n_samples = 1024  # sampled action sequences per step
+n_samples = 16384  # sampled action sequences per step; sized for the lab GPU (JWS-30)
 sigma = [0.9, 0.9, 0.0, 0.3]  # noise std: roll, pitch, yaw (rad), thrust (N)
 sigma_dt_exponent = 2.0  # longer steps get less noise
 near_fraction = 0.0
-target_ess = 0.05  # fraction of samples that should effectively contribute to the update
+target_ess = 0.0125  # fraction of samples that should effectively contribute to the update (~205)
 rng_seed = 0  # seed of the sampling noise
 sampling = "open_loop"  # or "feedback": sample offsets around the tracking controller [feedback]
 # from a search of the controller alone in the prediction model, see benchmarks/mppi/paired (JWS-28)
