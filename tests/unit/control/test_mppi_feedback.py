@@ -1,5 +1,7 @@
 """Tests of the feedback sampling of the MPPI controller (`mppi/feedback.py`)."""
 
+import dataclasses
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -224,3 +226,28 @@ def test_first_action_is_the_rollouts_first_action(params: dict, cfg):  # noqa: 
         n_lookahead=6,
     )
     np.testing.assert_allclose(u0, r.U[0], atol=1e-6)
+
+
+@pytest.mark.unit
+def test_target_speeds_ramp_up_from_the_current_speed(cfg):  # noqa: ANN001
+    geom = _straight_path()
+    fc = dataclasses.replace(cfg.feedback, a_accel=4.0)
+    v = np.asarray(target_speeds(geom, fc, jnp.asarray(0.5)))
+    d = np.maximum(np.asarray(geom.offsets) - float(geom.offsets[geom.start]), 0.0)
+    np.testing.assert_allclose(v, np.minimum(fc.v_max, np.sqrt(0.25 + 8.0 * d)), rtol=1e-5)
+    assert v[int(geom.start)] == pytest.approx(0.5)
+
+
+@pytest.mark.unit
+def test_gate_margin_widens_the_frame():
+    from lsy_drone_racing.control.mppi.cost import CostGeometry, gate_frame_cost
+    from lsy_drone_racing.control.utils.utils import GateGeometry
+
+    cg = CostGeometry(0.05, GateGeometry(inner=0.2, outer=0.3, half_depth=0.02), 0.1)
+    gate = jnp.array([[0.0, 0.0, 1.0, 1.0, 0.0, 0.0]])
+    # in the opening, 0.13 m from the center: free with the drone's radius only (0.2 - 0.05)
+    pos = jnp.array([[0.0, 0.13, 1.0]])
+    w = jnp.ones(1)
+    assert float(gate_frame_cost(pos, gate, cg, w)) == 0.0
+    assert float(gate_frame_cost(pos, jnp.hstack((gate, jnp.zeros((1, 1)))), cg, w)) == 0.0
+    assert float(gate_frame_cost(pos, jnp.hstack((gate, jnp.full((1, 1), 0.05))), cg, w)) > 0.0

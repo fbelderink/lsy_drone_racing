@@ -117,7 +117,8 @@ def trajectory_cost(
         X: State trajectory with shape (H + 1, 13).
         U: Action sequence with shape (H, 4).
         u_prev: Last applied action with shape (4,), for the smoothness of the first action.
-        gates: Position and normal vector of every gate with shape (n_gates, 6).
+        gates: Position and normal vector of every gate with shape (n_gates, 6), or (n_gates, 7)
+            with the margin of every gate's frame, see `gate_frame_cost`.
         target_gates: The next gates of the race with shape (n, 7), see `gate_miss_cost`.
         path_window: Points of the reference path around the drone's progress with shape (P, 4):
             positions and their progress relative to the drone's, in meters.
@@ -189,7 +190,8 @@ def tracked_cost(
         path_s: Progress (S,) in meters at the check times, see `_track_path`.
         path_dist_sq: Squared distance (S,) to the path at the check times.
         u_prev: Last applied action with shape (4,).
-        gates: Position and normal vector of every gate with shape (n_gates, 6).
+        gates: Position and normal vector of every gate with shape (n_gates, 6), or (n_gates, 7)
+            with the margin of every gate's frame, see `gate_frame_cost`.
         target_gates: The next gates of the race with shape (n, 7), see `gate_miss_cost`.
         obstacles_pos: Observed obstacle positions with shape (n_obstacles, 3).
         obstacles_inflation: Largest offset in meters of every obstacle with shape (n_obstacles,).
@@ -273,23 +275,25 @@ def contouring_cost(path_dist_sq: Array, cc: CostConfig, w: Array) -> Array:
 def gate_frame_cost(pos: Array, gates: Array, cg: CostGeometry, w: Array) -> Array:
     """Cost of the states inside a gate's frame, for every gate.
 
-    The frame is a square ring around the opening, inflated by the drone's radius. States in the
+    The frame is a square ring around the opening, inflated by the drone's radius plus the gate's
+    margin, if `gates` has one (e.g. for a gate whose true pose is not revealed yet). States in the
     opening or beside the frame are free. Inside the inflated frame, the cost rises from 1 at its
-    edges with the depth into it, in multiples of the drone's radius.
+    edges with the depth into it, in multiples of the inflation.
 
     Args:
         pos: Positions of the rollout with shape (S + 1, 3).
-        gates: Position and normal vector of every gate with shape (n_gates, 6).
+        gates: Position and normal vector of every gate with shape (n_gates, 6), or (n_gates, 7)
+            with the margin of every gate's frame, see `gate_frame_cost`.
         cg: Sizes of the drone and the gates.
         w: Weight of every state's running costs with shape (S + 1,).
 
     Returns:
         The scalar cost.
     """
-    r = cg.drone_radius
+    r = cg.drone_radius + (gates[None, :, 6] if gates.shape[-1] > 6 else 0.0)
     inner, outer = cg.gate.inner - r, cg.gate.outer + r
     along_normal, in_plane = _gate_frame_coordinates(
-        pos[:, None, :] - gates[None, :, :3], gates[None, :, 3:]
+        pos[:, None, :] - gates[None, :, :3], gates[None, :, 3:6]
     )  # (S + 1, n_gates)
     in_frame = (
         (jnp.abs(along_normal) < cg.gate.half_depth + r) & (in_plane > inner) & (in_plane < outer)
