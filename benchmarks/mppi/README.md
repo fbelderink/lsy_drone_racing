@@ -25,7 +25,32 @@ only the parameters that differ, e.g. `variants/no_discount.toml`:
 discount_tau = 0.0
 ```
 
-Results are written to `benchmarks/mppi/results/<config>/<variant>.json`.
+Results are written to `benchmarks/mppi/results/<config>/<variant>.json`, with the commit they
+were run on.
+
+## Central evaluations in W&B
+
+All evaluations, from CI and local ones, can go to one W&B project (`eval_project` in
+`config/data/wandb.toml`), one run per evaluation:
+
+```bash
+# upload right after the run
+python scripts/bench_mppi.py --variants=default --n_seeds=100 --upload
+# upload stored results; results of older versions record no commit, give it explicitly
+python scripts/upload_eval.py benchmarks/mppi/results/real_track_shorter/default.json
+python scripts/upload_eval.py <results.json> --commit=abc1234 --branch=dev
+```
+
+Each run holds the race config, variant, params, seeds and rngs, the branch and commit, whether
+the code had uncommitted changes (`dirty`) and where it ran (`source`: `ci` or `local`), the success
+count, rate and lap times, and the full results as `results.json`. The same evaluation (commit,
+config, variant, params, episodes) always gets the same run, so evaluating it again overwrites it:
+the runs table holds the latest result of every evaluation. Runs with uncommitted changes are
+always new runs. Filter the table by `config` and `n_seeds` to compare evaluations on the same
+episodes, and by `branch` for the state of a branch.
+
+Uploading needs `wandb login` or `WANDB_API_KEY` (in CI, the repository secret). Run it in a
+committed state to make the result reproducible.
 
 **Noise floor:** about ±2 successes per 100 episodes. Compare variants on the same seeds; the
 paired comparison (`--compare`) reports the time difference on episodes that both variants finish,

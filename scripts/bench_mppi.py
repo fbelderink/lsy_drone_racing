@@ -13,8 +13,10 @@ evaluated on the seeds 1 to `n_seeds` of the given race config, so all variants 
 tracks and disturbances. Every episode records the outcome (success, gate, obstacle, out of bounds,
 ground, timeout, missed gate), the number of gates passed, the lap time and the speed.
 
-Results are written to `benchmarks/mppi/results/<config stem>/<variant>.json` and a summary table
-is printed. `--compare=default` prints paired differences against another variant's results.
+Results are written to `benchmarks/mppi/results/<config stem>/<variant>.json`, with the git commit
+they were run on, and a summary table is printed. `--compare=default` prints paired differences
+against another variant's results. `--upload` logs every evaluated variant to the central W&B
+project of evaluations, see `lsy_drone_racing/utils/eval_wandb.py`.
 """
 
 from __future__ import annotations
@@ -259,6 +261,7 @@ def main(
     show: bool = False,
     rngs: str | int | tuple = 0,
     core_offset: int = 0,
+    upload: bool = False,
 ):
     """Benchmark the given variants.
 
@@ -276,6 +279,7 @@ def main(
         rngs: Comma-separated seeds of the MPPI sampling noise. Every (seed, rng) pair is one
             episode, so several rngs average over the sampling noise of the controller.
         core_offset: First physical core to pin workers to, to run two benchmarks side by side.
+        upload: Log the evaluated variants to W&B, see `lsy_drone_racing/utils/eval_wandb.py`.
     """
     variants = variants.split(",") if isinstance(variants, str) else list(variants)
     files = {f.stem: f for f in map(variant_file, variants)}
@@ -288,6 +292,10 @@ def main(
 
     todo = [] if show else [n for n in names if rerun or load_results(config, n) is None]
     if todo:
+        from lsy_drone_racing.utils.eval_wandb import git_info
+
+        # Taken before the run, as the code may change while it runs
+        meta = {"controller": controller, "git": git_info(), "source": "local"}
         # Snapshot the controller, so that editing it during a long run does not change the results
         snap_dir = Path(tempfile.mkdtemp(prefix="bench_mppi_"))
         snapshot = snap_dir / controller
@@ -310,7 +318,7 @@ def main(
                     for s in seeds
                 ]
                 records = [f.result() for f in futures]
-                out = {"variant": name, "params": params[name], "config": config}
+                out = {"variant": name, "params": params[name], "config": config, **meta}
                 out["records"] = records
                 (out_dir / f"{name}.json").write_text(json.dumps(out, separators=(",", ":")))
                 print(f"[{name}] done in {time.time() - t0:.0f}s", flush=True)
@@ -330,6 +338,13 @@ def main(
         if (rec := load_results(config, name)) is not None:
             fails = summarize(name, rec)["failed_seeds"]
             print(f"  {name} failed (seed, rng, cause, gates): {fails}")
+    if upload:
+        from lsy_drone_racing.utils.eval_wandb import upload as upload_eval
+
+        for name in todo:
+            results = json.loads((out_dir / f"{name}.json").read_text())
+            url = upload_eval(results, summarize(name, results["records"]))
+            print(f"  {name} uploaded: {url}")
 
 
 if __name__ == "__main__":
