@@ -470,7 +470,7 @@ class AttitudeMPPI(Controller):
             "cg": cost_geometry,
             "sigma": sigma,
             "target_ess": cfg.target_ess,
-            "render": config.sim.render,
+            "render": config.sim.render and cfg.draw_plan,
         }
         if self._feedback:
             self._sample_fn = partial(
@@ -528,6 +528,7 @@ class AttitudeMPPI(Controller):
             cost_geometry.gate,
             cost_geometry.obstacle_contact + cfg.costs.obstacle_margin,
             self._tracker,
+            draw_plan=cfg.draw_plan,
         )
 
         # Disturbance estimate and the one-step prediction it is updated from

@@ -73,7 +73,12 @@ class Visualizer:
     """
 
     def __init__(
-        self, sim_config: dict, gate: GateGeometry, obstacle_radius: float, tracker: PathTracker
+        self,
+        sim_config: dict,
+        gate: GateGeometry,
+        obstacle_radius: float,
+        tracker: PathTracker,
+        draw_plan: bool = False,
     ):
         """Initialize the visualizer.
 
@@ -82,11 +87,13 @@ class Visualizer:
             gate: Frame geometry of the gates.
             obstacle_radius: Radius in meters of the obstacle cost's penalty tube.
             tracker: The controller's path tracker, for the reference path and the progress.
+            draw_plan: Whether to also draw the perceived gates and obstacles and the rollouts.
         """
         # static attributes
         self.gate = gate
         self.drone_radius = drone_collision_radius(sim_config.drone)
         self.obstacle_radius = obstacle_radius
+        self.draw_plan = draw_plan
 
         self._tracker = tracker
 
@@ -147,7 +154,9 @@ class Visualizer:
             size=0.03,
         )
 
-        """
+        if not self.draw_plan:
+            return
+
         self._draw_gate_perception(sim)
         self._draw_obstacle_perception(sim)
 
@@ -174,7 +183,6 @@ class Visualizer:
         # Chosen mean action sequence, drawn last so it is on top
         draw_line(sim, mean_path, rgba=(1.0, 0.0, 1.0, 1.0), start_size=4.5, end_size=4.5)
         draw_points(sim, mean_path, rgba=(1.0, 0.0, 1.0, 1.0), size=0.01)
-        """
 
     def _track_gate_perception(self, obs: ObservationDict):
         """Store the previously perceived pose of every gate whose observed pose just changed."""

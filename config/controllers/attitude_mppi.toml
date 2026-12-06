@@ -11,6 +11,7 @@ target_ess = 0.0125  # fraction of samples that should effectively contribute to
 rng_seed = 0  # seed of the sampling noise
 sampling = "feedback"  # or "open_loop"; feedback samples around the tracking controller (JWS-28)
 delta_decay = 0.95  # feedback only: factor on the warm-started offsets
+draw_plan = false  # when rendering, also draw the perception and the rollouts
 
 [costs]
 progress_weight = 300.0
