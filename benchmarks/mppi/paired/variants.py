@@ -255,7 +255,9 @@ VARIANTS["openloop"] = {
     "params": {
         "sampling": "open_loop",
         "delta_decay": 1.0,
-        "costs": {"discount_tau": 0.3, "progress_tau": 0.2, "miss_tau": 0.3},
+        # since JWS-31 the defaults also change obstacle_weight and gate_margin, pinned here
+        "costs": {"discount_tau": 0.3, "progress_tau": 0.2, "miss_tau": 0.3}
+        | {"obstacle_weight": 200.0, "gate_margin": 0.0},
     }
 }
 
@@ -264,7 +266,14 @@ VARIANTS["openloop"] = {
 # compute changes keep the flights. "sub<ms/10>": `grid.feedback_substep`, e.g. "sub08" = 0.08 s;
 # "H<n>": horizon steps; "n8k": 8192 samples with ~205 effective samples.
 VARIANTS["basefb"] = {"tree": "dev"}
-VARIANTS["baseol"] = {"tree": "dev", "params": VARIANTS["openloop"]["params"]}
+VARIANTS["baseol"] = {
+    "tree": "dev",
+    "params": {
+        "sampling": "open_loop",
+        "delta_decay": 1.0,
+        "costs": {"discount_tau": 0.3, "progress_tau": 0.2, "miss_tau": 0.3},
+    },
+}
 for _s in (6, 8, 12):
     VARIANTS[f"sub{_s:02d}"] = {"params": {"grid": {"feedback_substep": _s / 100}}}
 VARIANTS |= {
@@ -309,4 +318,10 @@ VARIANTS |= {
     "D1": {"params": _C1 | {"costs": _C1["costs"] | {"gate_margin": 0.03}}},
     "D2": {"params": {"costs": {"obstacle_weight": 300.0, "gate_margin": 0.03}}},
     "D3": {"params": _C1 | {"costs": _C1["costs"] | {"gate_margin": 0.06}}},
+}
+# Obstacle 2 after gate 1 is D1's main failure on 3000-3063: unrevealed obstacles inflated more
+_D1 = VARIANTS["D1"]["params"]
+VARIANTS |= {
+    f"E{_i}": {"params": _D1 | {"costs": _D1["costs"] | {"obstacle_inflation": _i / 100}}}
+    for _i in (75, 100)
 }
