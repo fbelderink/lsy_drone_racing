@@ -123,15 +123,18 @@ class TrackingPath(NamedTuple):
     speed: Array  # (P,) target speed in m/s
 
 
-def target_speeds(geom: PathGeometry, fc: FeedbackConfig) -> Array:
+def target_speeds(geom: PathGeometry, fc: FeedbackConfig, v0: Array | None = None) -> Array:
     """Target speed at every point of the path window, limited in curves and before them.
 
     The speed is at most v_max and sqrt(a_lat_max / curvature), and a backward pass limits it so
-    that the drone can brake at a_brake to the speed of every later point.
+    that the drone can brake at a_brake to the speed of every later point. With `fc.a_accel`, it
+    is also at most sqrt(v0^2 + 2 a_accel d) at the distance d ahead of the drone's progress, a
+    ramp from the drone's current speed v0.
 
     Args:
         geom: The prepared path window.
         fc: Parameters of the tracking controller.
+        v0: The drone's current speed in m/s, needed with `fc.a_accel`.
 
     Returns:
         The target speeds with shape (P,).
@@ -149,6 +152,9 @@ def target_speeds(geom: PathGeometry, fc: FeedbackConfig) -> Array:
         return v_here, v_here
 
     _, v = jax.lax.scan(brake, v[-1], (v, ds), reverse=True)
+    if fc.a_accel > 0:
+        ahead = jnp.maximum(geom.offsets - geom.offsets[geom.start], 0.0)
+        v = jnp.minimum(v, jnp.sqrt(v0**2 + 2 * fc.a_accel * ahead))
     return v
 
 

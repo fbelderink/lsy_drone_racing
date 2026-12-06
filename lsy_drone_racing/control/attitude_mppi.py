@@ -129,7 +129,8 @@ def mppi_step(
         x0: Current state [pos, rpy, vel, drpy, thrust] with shape (13,).
         U_nom: Action sequence of the last step on the last step's grid, with shape (H, 4).
         u_prev: Last applied action with shape (4,), for the smoothness cost.
-        gates: Position and normal of every gate with shape (n_gates, 6).
+        gates: Position and normal of every gate with shape (n_gates, 6), and the margin of its
+            frame (n_gates, 7) with `costs.gate_margin`, see `gate_frame_cost`.
         target_gates: The next gates of the race with shape (n, 7), see `gate_miss_cost`.
         path_window: The reference path around the drone's progress with shape (P, 4).
         obstacles_pos: Obstacle positions with shape (n_obstacles, 3).
@@ -237,7 +238,7 @@ def mppi_step_feedback(
         x0: Current state with shape (13,).
         U_nom: Offsets of the last step on the last step's grid, with shape (H, 4).
         u_prev: Last applied action with shape (4,), for the smoothness cost.
-        gates: Position and normal of every gate with shape (n_gates, 6).
+        gates: Position and normal of every gate, see `mppi_step`.
         target_gates: The next gates of the race with shape (n, 7).
         path_window: The reference path around the drone's progress with shape (P, 4).
         obstacles_pos: Obstacle positions with shape (n_obstacles, 3).
@@ -277,7 +278,9 @@ def mppi_step_feedback(
     ct = check_times(grid.dts, n_sub)
 
     geom = path_geometry(path_window)
-    path = TrackingPath(geom=geom, speed=target_speeds(geom, cfg.feedback))
+    path = TrackingPath(
+        geom=geom, speed=target_speeds(geom, cfg.feedback, jnp.linalg.norm(x0[6:9]))
+    )
     first = np.concatenate([[True] + [False] * (n - 1) for n in n_rollout_sub])
     sub = SubSteps(
         step=jnp.asarray(np.repeat(np.arange(len(n_rollout_sub)), n_rollout_sub)),
@@ -689,10 +692,17 @@ class AttitudeMPPI(Controller):
         )
 
     def _get_gates_pos_and_normal(self, obs: ObservationDict) -> Array:
-        """Return the position and the normal vector of every gate with shape (n_gates, 6)."""
+        """Return the position and the normal vector of every gate with shape (n_gates, 6).
+
+        With `costs.gate_margin`, a seventh column holds the margin of every gate's frame: the
+        margin while the gate's true pose is not revealed, 0 after.
+        """
         # The gate normal is the gate's local x-axis in the world frame
         gates_normal = R.from_quat(obs["gates_quat"]).apply([1, 0, 0])
-        return jnp.hstack([obs["gates_pos"], gates_normal])
+        if self._cfg.costs.gate_margin <= 0:
+            return jnp.hstack([obs["gates_pos"], gates_normal])
+        margin = np.where(obs["gates_visited"], 0.0, self._cfg.costs.gate_margin)
+        return jnp.hstack([obs["gates_pos"], gates_normal, margin[:, None]]).astype(jnp.float32)
 
     def _target_gates(self, obs: ObservationDict) -> Array:
         """Position, normal in the passing direction and validity flag of the next gates, (n, 7)."""

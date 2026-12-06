@@ -72,6 +72,9 @@ class CostConfig:
     # Fraction of the largest position offset by which unrevealed obstacles are inflated
     # (1.0 covers every possible position, 0.0 disables the inflation)
     obstacle_inflation: float
+    # Distance in meters by which the frame of a gate is inflated beyond the drone's radius while
+    # the gate's true pose is not revealed yet, 0 for none
+    gate_margin: float = 0.0
 
 
 @dataclass
@@ -129,6 +132,9 @@ class FeedbackConfig:
     a_brake: float  # Deceleration in m/s^2 the target speed may assume before a curve
     max_tilt: float  # Largest tilt of the thrust direction in rad
     min_thrust_acc: float  # Smallest vertical acceleration of the thrust in m/s^2
+    # Acceleration in m/s^2 the target speed may assume from the drone's current speed along the
+    # path ahead, 0 for none (the target jumps to v_max at once, e.g. at takeoff)
+    a_accel: float = 0.0
 
 
 @dataclass
