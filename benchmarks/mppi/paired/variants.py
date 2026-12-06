@@ -258,3 +258,55 @@ VARIANTS["openloop"] = {
         "costs": {"discount_tau": 0.3, "progress_tau": 0.2, "miss_tau": 0.3},
     }
 }
+
+# JWS-31: robustness and compute of feedback sampling, on top of the defaults of a19d5fd (fbT5D95).
+# "basefb"/"baseol": a19d5fd itself (`--dev_tree`), feedback and open-loop, to check that the
+# compute changes keep the flights. "sub<ms/10>": `grid.feedback_substep`, e.g. "sub08" = 0.08 s;
+# "H<n>": horizon steps; "n8k": 8192 samples with ~205 effective samples.
+VARIANTS["basefb"] = {"tree": "dev"}
+VARIANTS["baseol"] = {"tree": "dev", "params": VARIANTS["openloop"]["params"]}
+for _s in (6, 8, 12):
+    VARIANTS[f"sub{_s:02d}"] = {"params": {"grid": {"feedback_substep": _s / 100}}}
+VARIANTS |= {
+    "H24": {"params": {"horizon": 24}},
+    "H20": {"params": {"horizon": 20}},
+    "n8k": {"params": {"n_samples": 8192, "target_ess": 0.025}},
+}
+
+# Robustness sweep of JWS-31, one change each on top of the defaults (feedback, 0.04 s sub-steps)
+VARIANTS |= {
+    "v20": {"params": {"feedback": {"v_max": 2.0}}},
+    "v25": {"params": {"feedback": {"v_max": 2.5}}},
+    "alat5": {"params": {"feedback": {"a_lat_max": 5.0}}},
+    "gw40": {"params": {"costs": {"gate_weight": 40.0}}},
+    "miss900": {"params": {"costs": {"gate_miss_weight": 900.0}}},
+    "obs300": {"params": {"costs": {"obstacle_weight": 300.0}}},
+    "T45": {"params": {"costs": _taus(0.45)}},
+    "T4": {"params": {"costs": _taus(0.4)}},
+    "K6": {"params": {"costs": {"contouring_weight": 0.6}}},
+    "K8": {"params": {"costs": {"contouring_weight": 0.8}}},
+}
+# Speed ramp of the tracking controller from the drone's current speed (`feedback.a_accel`)
+VARIANTS |= {f"acc{_a}": {"params": {"feedback": {"a_accel": float(_a)}}} for _a in (3, 4, 6)}
+# Combinations of the single changes that cost no lap time on 101-132: discounts 0.45 s,
+# obstacle_weight 300, v_max 2.5 ("C1"); with gate_weight 40 ("C2") or contouring 0.6 ("C3")
+_C1 = {"costs": _taus(0.45) | {"obstacle_weight": 300.0}, "feedback": {"v_max": 2.5}}
+VARIANTS |= {
+    "C1": {"params": _C1},
+    "C2": {"params": _C1 | {"costs": _C1["costs"] | {"gate_weight": 40.0}}},
+    "C3": {"params": _C1 | {"costs": _C1["costs"] | {"contouring_weight": 0.6}}},
+}
+# First-gate crashes (side post after a 90 degree turn at ~4 m/s): a margin around the gate frames
+# ("gm<cm>"), and the pure-pursuit reference closer to the progress ("look<dm>", now 0.5 m)
+VARIANTS |= {f"gm{_m:02d}": {"params": {"costs": {"gate_margin": _m / 100}}} for _m in (3, 6)}
+VARIANTS |= {f"look{_l}": {"params": {"feedback": {"lookahead": _l / 10}}} for _l in (2, 3)}
+# Since the margin applies only to gates whose true pose is not revealed yet ("gu<cm>"); the
+# "gm" results above were measured with the margin on every gate
+VARIANTS |= {f"gu{_m:02d}": {"params": {"costs": {"gate_margin": _m / 100}}} for _m in (3, 6, 10)}
+# Combinations with the margin of unrevealed gates: "D1" = C1 + 3 cm, "D2" = obstacle_weight 300
+# + 3 cm, "D3" = C1 + 6 cm
+VARIANTS |= {
+    "D1": {"params": _C1 | {"costs": _C1["costs"] | {"gate_margin": 0.03}}},
+    "D2": {"params": {"costs": {"obstacle_weight": 300.0, "gate_margin": 0.03}}},
+    "D3": {"params": _C1 | {"costs": _C1["costs"] | {"gate_margin": 0.06}}},
+}
