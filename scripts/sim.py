@@ -3,6 +3,7 @@
 Run as:
 
     $ python scripts/sim.py --config level0.toml
+    $ python scripts/sim.py --config level0.toml --seed 42
 
 Look for instructions in `README.md` and in the official documentation.
 """
@@ -33,6 +34,7 @@ def simulate(
     controller: str | None = None,
     n_runs: int = 1,
     render: bool | None = None,
+    seed: int | None = None,
 ) -> list[float]:
     """Evaluate the drone controller over multiple episodes.
 
@@ -42,6 +44,7 @@ def simulate(
             the controller specified in the config file is used.
         n_runs: The number of episodes.
         render: Enable/disable rendering the simulation.
+        seed: Seed of the environment, overrides `env.seed` of the config. -1 is a random seed.
 
     Returns:
         A list of episode times.
@@ -52,6 +55,8 @@ def simulate(
         render = config.sim.render
     else:
         config.sim.render = render
+    if seed is not None:
+        config.env.seed = seed
     # Load the controller module
     control_path = Path(__file__).parents[1] / "lsy_drone_racing/control"
     controller_path = control_path / (controller or config.controller.file)
