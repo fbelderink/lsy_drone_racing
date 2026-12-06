@@ -46,8 +46,7 @@ def trajectory_cost(
     cc: CostConfig,
     cg: CostGeometry,
     w: Array,
-    max_steps: Array,
-    progress_behind: float,
+    max_progress_ahead_per_step: Array,
 ) -> Array:
     """Cost of a single rollout: the weighted sum of the terms in this module.
 
@@ -67,8 +66,8 @@ def trajectory_cost(
         cc: Weights and tunable constants of the cost.
         cg: Sizes of the drone, the gates and the obstacles.
         w: Weight of every state's running costs with shape (H + 1,), e.g. a discount over time.
-        max_steps: Largest progress in meters from one state to the next.
-        progress_behind: Largest step back in meters of the progress from one state to the next.
+        max_progress_ahead_per_step: Largest progress in meters from every state to the next with
+            shape (H,), the speed limit times the step's length.
 
     Returns:
         The scalar cost.
@@ -85,7 +84,9 @@ def trajectory_cost(
     control_diff /= cc.smoothness_tolerance * jnp.maximum(1e-6, sigma)
     smoothness_cost = jnp.sum(jnp.linalg.norm(control_diff, axis=1))
 
-    path_s, path_dist_sq = _track_path(pos, path_window, progress_behind, max_steps)
+    path_s, path_dist_sq = _track_path(
+        pos, path_window, cc.progress_max_step_back, max_progress_ahead_per_step
+    )
     progress = progress_cost(path_s)
     contouring = contouring_cost(path_dist_sq, cc, w)
     gate_cost = gate_frame_cost(pos, gates, cg, w)
@@ -266,7 +267,10 @@ def _gate_frame_coordinates(offset: Array, normal: Array) -> tuple[Array, Array]
 
 
 def _track_path(
-    pos: Array, path_window: Array, progress_behind: float, max_steps: Array
+    pos: Array,
+    path_window: Array,
+    max_progress_behind_per_step: float,
+    max_progress_ahead_per_step: Array,
 ) -> tuple[Array, Array]:
     """Follow a rollout along the reference path: its progress and distance to the path per state.
 
@@ -283,8 +287,10 @@ def _track_path(
         pos: Positions of the rollout with shape (H + 1, 3).
         path_window: Points of the reference path with shape (P, 4): positions and their
             progress relative to the drone's current progress, in meters.
-        progress_behind: Largest step back in meters of the progress from one state to the next.
-        max_steps: Largest progress in meters from one state to the next.
+        max_progress_behind_per_step: Largest step back in meters of the progress from one
+            state to the next.
+        max_progress_ahead_per_step: Largest progress in meters from every state to the next with
+            shape (H,).
 
     Returns:
         Progress (H,) in meters relative to the drone's progress and squared distance (H,) to the
@@ -294,8 +300,9 @@ def _track_path(
     tangents = jnp.diff(points, axis=0, append=2 * points[-1:] - points[-2:-1])
     tangents /= jnp.maximum(jnp.linalg.norm(tangents, axis=-1, keepdims=True), 1e-9)
 
-    def step(s_prev: Array, p: Array) -> tuple[Array, tuple[Array, Array]]:
-        reachable = (offsets >= s_prev - progress_behind) & (offsets <= s_prev + max_steps)
+    def step(s_prev: Array, xs: tuple[Array, Array]) -> tuple[Array, tuple[Array, Array]]:
+        p, ahead = xs
+        reachable = (offsets >= s_prev - max_progress_behind_per_step) & (offsets <= s_prev + ahead)
         nearest = jnp.argmin(
             jnp.where(reachable, jnp.sum(jnp.square(points - p), axis=-1), jnp.inf)
         )
@@ -303,5 +310,7 @@ def _track_path(
         lateral = d - jnp.dot(d, tangents[nearest]) * tangents[nearest]
         return offsets[nearest], (offsets[nearest], jnp.sum(jnp.square(lateral)))
 
-    _, (s, dist_sq) = jax.lax.scan(step, jnp.asarray(0.0, dtype=offsets.dtype), pos[1:])
+    _, (s, dist_sq) = jax.lax.scan(
+        step, jnp.asarray(0.0, dtype=offsets.dtype), (pos[1:], max_progress_ahead_per_step)
+    )
     return s, dist_sq
