@@ -31,6 +31,84 @@ class TimeGrid(NamedTuple):
     disc: Discretization
 
 
+def geometric_steps(n_steps: int, n_fine: int, dt: float, length: float) -> NDArray:
+    """Step lengths that start at the control period and grow until they fill the horizon.
+
+    The first `n_fine` steps have length dt, every later one is longer than the one before by the
+    same factor. If n_steps * dt already covers the length, the grid is uniform.
+
+    Args:
+        n_steps: Number of steps H.
+        n_fine: Number of leading steps with length dt.
+        dt: Control period in seconds.
+        length: Length of the horizon in seconds.
+
+    Returns:
+        The step lengths in seconds with shape (H,).
+    """
+    n_coarse = n_steps - n_fine
+    if n_coarse <= 0 or length <= n_steps * dt + 1e-9:
+        return np.full(n_steps, dt, dtype=np.float32)
+    powers = np.arange(1, n_coarse + 1)
+    # the factor has no closed form, but the length grows monotonically with it
+    lo, hi = 1.0, 2.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        too_short = dt * (n_fine + np.sum(mid**powers)) < length
+        lo, hi = (mid, hi) if too_short else (lo, mid)
+    return np.concatenate((np.full(n_fine, dt), dt * lo**powers)).astype(np.float32)
+
+
+def build_grids(params: dict, steps: NDArray) -> TimeGrid:
+    """Prepare several time grids, stacked along the first axis.
+
+    Args:
+        params: Drone parameters.
+        steps: Step lengths of every grid with shape (G, H).
+
+    Returns:
+        The stacked grids, see `select_grid`.
+    """
+    grids = [TimeGrid(dts=jnp.asarray(dts), disc=discretize(params, dts)) for dts in steps]
+    return jax.tree.map(lambda *leaves: jnp.stack(leaves), *grids)
+
+
+def select_grid(grids: TimeGrid, index: Array) -> TimeGrid:
+    """Pick one of the stacked grids of `build_grids`."""
+    return jax.tree.map(lambda leaf: leaf[index], grids)
+
+
+def resample_actions(
+    U: Array, dts: Array, dts_new: Array, shift: float, hold_last: bool = True
+) -> Array:
+    """Shift an action sequence in time and move it to another time grid.
+
+    The actions are held over their steps. A new step gets the old sequence's average over its
+    time span, so a long step summarizes all actions it covers. Past the old horizon's end the last
+    action is kept, or 0 without `hold_last`. On equal uniform grids, this drops the first and
+    repeats the last action.
+
+    Args:
+        U: Action sequence with shape (H, 4).
+        dts: Its step lengths with shape (H,).
+        dts_new: Step lengths of the new grid with shape (H,).
+        shift: Time in seconds that has passed, at which the new grid starts.
+        hold_last: Whether to keep the last action past the old horizon's end, else fill with 0
+            (for offsets from a feedback controller, whose tail falls back to the controller).
+
+    Returns:
+        The action sequence on the new grid with shape (H, 4).
+    """
+    t = jnp.concatenate((jnp.zeros(1), jnp.cumsum(dts)))
+    t_new = shift + jnp.concatenate((jnp.zeros(1), jnp.cumsum(dts_new)))
+    # integral of the held actions over time, extended past the end with the last action
+    integral = jnp.vstack((jnp.zeros((1, U.shape[1])), jnp.cumsum(dts[:, None] * U, axis=0)))
+    at_new = jax.vmap(lambda y: jnp.interp(t_new, t, y), in_axes=1, out_axes=1)(integral)
+    if hold_last:
+        at_new += jnp.maximum(t_new - t[-1], 0.0)[:, None] * U[-1]
+    return jnp.diff(at_new, axis=0) / dts_new[:, None]
+
+
 def state_derivative(x: Array, u: Array, params: dict) -> Array:
     """Continuous-time derivative of the so_rpy_rotor_drag model.
 
@@ -64,6 +142,22 @@ def state_derivative(x: Array, u: Array, params: dict) -> Array:
     )
 
 
+def thrust_gain(params: dict, dts: NDArray | float) -> NDArray:
+    """Fraction of the gap between command and thrust that the first-order lag closes in a step.
+
+    Exact for a command held over the step. Shared by the rollouts (`discretize`) and the
+    controller's thrust estimate, so that both follow the same model.
+
+    Args:
+        params: Drone parameters.
+        dts: Step length or lengths in seconds.
+
+    Returns:
+        `1 - exp(-k_t * dt)`, with the shape of `dts`.
+    """
+    return 1 - np.exp(-float(params["thrust_dyn_coef"]) * np.asarray(dts))
+
+
 def discretize(params: dict, dts: NDArray) -> Discretization:
     """Exact zero-order-hold discretization of the linear attitude and thrust dynamics.
 
@@ -83,9 +177,6 @@ def discretize(params: dict, dts: NDArray) -> Discretization:
     """
     from scipy.linalg import expm
 
-    # NOTE: Currently we use a uniform dts, therefore all Ad, Bd will be equal.
-    # We still keep this general version to test reimplementing nonuniform grid.
-
     k_a, k_r, k_c = (np.asarray(params[k]) for k in ("rpy_coef", "rpy_rates_coef", "cmd_rpy_coef"))
     Ad = np.zeros((len(dts), 3, 2, 2))
     Bd = np.zeros((len(dts), 3, 2))
@@ -96,12 +187,11 @@ def discretize(params: dict, dts: NDArray) -> Discretization:
             M[1] = [k_a[axis], k_r[axis], k_c[axis]]
             E = expm(M * dt)
             Ad[i, axis], Bd[i, axis] = E[:2, :2], E[:2, 2]
-    thrust_gain = 1 - np.exp(-float(params["thrust_dyn_coef"]) * np.asarray(dts))
 
     return Discretization(
         Ad=jnp.asarray(Ad, dtype=jnp.float32),
         Bd=jnp.asarray(Bd, dtype=jnp.float32),
-        thrust_gain=jnp.asarray(thrust_gain, dtype=jnp.float32),
+        thrust_gain=jnp.asarray(thrust_gain(params, dts), dtype=jnp.float32),
     )
 
 
