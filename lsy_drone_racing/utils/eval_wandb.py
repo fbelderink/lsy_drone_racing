@@ -7,6 +7,8 @@ Evaluations from CI (`benchmarks/mppi/ci_report.py`) and local ones (`bench_mppi
 - config: what was evaluated (race config, variant, MPPI params, controller), on which episodes
   (number of seeds, first and last seed, rngs) and from where (source, branch, commit, dirty, PR)
 - summary: the success count and rate, lap times and the counts of the failure causes
+- panels: a table of the episodes, a table and bar chart of the outcomes with their mean and median
+  times, and a histogram of the lap times
 - files: the results with every episode, as `results.json`, for paired comparisons on equal seeds
 
 The run id is derived from the commit, the race config, the variant, its params, the controller and
@@ -26,8 +28,11 @@ import os
 import subprocess
 import tempfile
 import tomllib
+from collections import Counter
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +133,7 @@ def upload(results: dict, summary: dict) -> str:
     )
     wb.config.update(config, allow_val_change=True)
     wb.summary.update({**numbers, "failures": summary["failures"]})
+    wb.log(_panels(results["records"]))
     with tempfile.TemporaryDirectory() as tmp:
         file = Path(tmp) / "results.json"
         file.write_text(json.dumps(results, separators=(",", ":")))
@@ -135,6 +141,42 @@ def upload(results: dict, summary: dict) -> str:
         url = wb.url or "offline"
         wb.finish()
     return url
+
+
+EPISODE_COLUMNS = ("seed", "rng", "outcome", "gates", "time", "v_max", "v_mean")
+
+
+def _panels(records: list[dict]) -> dict[str, Any]:
+    """Table and charts of the episodes, shown as panels of the run."""
+    import wandb
+
+    rows = [[r.get(c) for c in EPISODE_COLUMNS] for r in sorted(records, key=_episode)]
+    outcomes = Counter(r["outcome"] for r in records)
+    # Successes first, then the failure causes by frequency
+    order = sorted(outcomes, key=lambda k: (k != "success", -outcomes[k], k))
+    # The time of a success is its lap time, of a failure the time until it failed
+    times = {k: [r["time"] for r in records if r["outcome"] == k] for k in order}
+    outcome_table = wandb.Table(
+        ["outcome", "episodes", "mean time (s)", "median time (s)"],
+        [[k, outcomes[k], _round(np.mean(times[k])), _round(np.median(times[k]))] for k in order],
+    )
+    laps = [[r["time"]] for r in records if r["outcome"] == "success"]
+    return {
+        "episodes": wandb.Table(list(EPISODE_COLUMNS), rows),
+        # Also logs the table, with the mean and median times, as `outcomes_table`
+        "outcomes": wandb.plot.bar(outcome_table, "outcome", "episodes", title="Outcomes"),
+        "lap_times": wandb.plot.histogram(
+            wandb.Table(["lap time (s)"], laps), "lap time (s)", title="Lap times of successes"
+        ),
+    }
+
+
+def _round(x: float) -> float:
+    return round(float(x), 3)
+
+
+def _episode(record: dict) -> tuple[int, int]:
+    return record["seed"], record.get("rng", 0)
 
 
 def _load_config() -> dict:
