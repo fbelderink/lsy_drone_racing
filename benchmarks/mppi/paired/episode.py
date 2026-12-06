@@ -26,6 +26,9 @@ import lsy_drone_racing
 from lsy_drone_racing.control.attitude_mppi import AttitudeMPPI
 from lsy_drone_racing.utils import load_config
 
+sys.path.insert(0, str(Path(__file__).parents[3] / "scripts"))
+from bench_mppi import classify  # noqa: E402
+
 warnings.filterwarnings("ignore")
 
 
@@ -65,6 +68,10 @@ def main(tree: str, config: str, seeds: str, out: str):
             return out
 
         ctrl._step = timed_step
+        data = env.unwrapped.data
+        gates_pos = np.asarray(data.gates_pos[0])
+        obstacles_pos = np.asarray(data.obstacles_pos[0])
+        last_pos, last_vel = obs["pos"], obs["vel"]
         # REALTIME=1 starts one step per control period, as on the drone, so that the device
         # idles between steps as it would there
         realtime = os.environ.get("REALTIME") == "1"
@@ -78,6 +85,8 @@ def main(tree: str, config: str, seeds: str, out: str):
             # Horizon length of this step; trees without the time grid plan a fixed 0.6 s
             lengths = getattr(ctrl, "_lengths", None)
             horizon.append(float(lengths[ctrl._grid_index]) if lengths is not None else 0.6)
+            # where the drone would be at the next observation, for the cause of a crash
+            last_pos, last_vel = obs["pos"] + obs["vel"] / cfg.env.freq, obs["vel"]
             obs, reward, terminated, truncated, info = env.step(action)
             steps += 1
             if int(obs["n_gates_passed"]) > n_passed:
@@ -128,6 +137,23 @@ def main(tree: str, config: str, seeds: str, out: str):
                 or None,
                 "two_gate_coverage": float(np.mean(covered)) if covered else None,
                 "truncated": bool(truncated),
+                # How the episode ended when it did not finish: likely cause (see
+                # `scripts/bench_mppi.py`), nearest gate and obstacle, position and speed
+                "end": {
+                    "cause": classify(np.asarray(last_pos), gates_pos, obstacles_pos)
+                    if terminated and n_passed < len(obs["gate_sequence"])
+                    else ("timeout" if truncated else ("missed_gate" if n_passed < len(obs["gate_sequence"]) else None)),
+                    "gate": int(np.argmin(np.linalg.norm(gates_pos - last_pos, axis=-1))),
+                    "d_gate": float(np.min(np.linalg.norm(gates_pos - last_pos, axis=-1))),
+                    "obstacle": int(
+                        np.argmin(np.linalg.norm(obstacles_pos[:, :2] - last_pos[:2], axis=-1))
+                    ),
+                    "d_obstacle": float(
+                        np.min(np.linalg.norm(obstacles_pos[:, :2] - last_pos[:2], axis=-1))
+                    ),
+                    "pos": [round(float(v), 3) for v in last_pos],
+                    "speed": float(np.linalg.norm(last_vel)),
+                },
             }
         )
         env.close()
