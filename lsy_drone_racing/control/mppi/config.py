@@ -159,6 +159,9 @@ class MPPIConfig:
     planner: PlannerConfig
     disturbance: DisturbanceConfig
     feedback: FeedbackConfig
+    # Draw the perceived gates and obstacles and the sampled rollouts into the viewer when
+    # rendering. Off by default because selecting and drawing the rollouts costs time every step
+    draw_plan: bool = False
 
 
 def load_mppi_config(
