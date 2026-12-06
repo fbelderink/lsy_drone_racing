@@ -33,6 +33,16 @@ def drone_collision_radius(drone: str) -> float:
     return float(geom.get("size").split()[0])
 
 
+def drone_collision_box(drone: str) -> NDArray:
+    """Half sizes of the drone's collision box from crazyflow's MuJoCo model.
+
+    The race environment collides the drone as this box instead of the sphere.
+    """
+    xml_path = Path(crazyflow.__file__).parent / "drones" / f"{drone}.xml"
+    geom = ET.parse(xml_path).getroot().find(".//geom[@name='col_box']")
+    return np.array([float(v) for v in geom.get("size").split()])
+
+
 def obstacle_radius() -> float:
     """Radius of the obstacle poles from the environment's MuJoCo model."""
     xml_path = Path(__file__).parents[2] / "envs" / "assets" / "obstacle.xml"
