@@ -47,6 +47,8 @@ deploy = [
 ]
 # option[rl]: train rl policy
 rl = ["torch == 2.8.0", "wandb"]
+# option[data]: upload and download flight logs with W&B, view them with Rerun
+data = ["wandb", "rerun-sdk"]
 # option[gamepad]: use a gamepad as input for your drone
 gamepad = ["pygame"]
 
@@ -106,7 +108,7 @@ evaluate = { cmd = "python scripts/evaluate.py", description = "Evaluate the con
 
 ### environments
 [tool.pixi.environments]
-default = { features = ["sim"], solve-group = "default" }
+default = { features = ["sim", "data"], solve-group = "default" }
 deploy = { features = ["sim", "gpu", "kilted", "deploy"] }
 gpu = { features = ["sim", "gpu"], solve-group = "default" }
 tests = { features = ["sim", "rl", "tests"], solve-group = "default" }

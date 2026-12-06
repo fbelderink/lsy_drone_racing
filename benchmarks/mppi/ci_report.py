@@ -9,9 +9,8 @@ branch it is compared with (the target of a pull request) as baseline, and write
   and the job summary.
 - `summary.json`: the key numbers, and whether the success count dropped by more than `max_drop`.
 
-If `WANDB_API_KEY` is set and `config/data/wandb.toml` exists, the evaluation is also logged as a
-W&B run (project `eval_project` in that file), grouped by branch, so that the latest results of
-every branch are in one table.
+If `WANDB_API_KEY` is set, the evaluation is also logged to the central W&B project of
+evaluations, like local ones, see `lsy_drone_racing/utils/eval_wandb.py`.
 
 Run as:
 
@@ -24,7 +23,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import tomllib
 from pathlib import Path
 
 import fire
@@ -32,6 +30,8 @@ import fire
 ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from bench_mppi import paired, summarize  # noqa: E402
+
+from lsy_drone_racing.utils.eval_wandb import upload  # noqa: E402
 
 TIMES = ("time_mean", "time_median")  # NaN if no episode finished
 
@@ -44,6 +44,7 @@ def main(
     commit: str = "",
     pr: str | int = "",
     max_drop: str | int | None = None,
+    base_commit: str = "",
 ):
     """Write the report of an evaluation and log it to W&B.
 
@@ -57,9 +58,12 @@ def main(
         pr: Number of the pull request, if any.
         max_drop: Largest tolerated drop of the success count against the baseline. Empty or
             None never reports a regression.
+        base_commit: The target branch's commit the pull request is based on. If the baseline was
+            evaluated on another commit, the report points it out.
     """
     run = json.loads(Path(results).read_text())
-    run["ci"] = {"branch": branch, "commit": commit, "pr": str(pr)}
+    run["git"] = {"branch": branch, "commit": commit, "dirty": False}
+    run["source"], run["pr"] = "ci", str(pr)
     base = None
     if baseline is not None and Path(baseline).exists():
         base = json.loads(Path(baseline).read_text())
@@ -72,7 +76,8 @@ def main(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps(run, separators=(",", ":")))
-    (out / "report.md").write_text(_report(run, s, base, b, regression, max_drop))
+    report = _report(run, s, base, b, regression, max_drop, base_commit)
+    (out / "report.md").write_text(report)
     # NaN is not valid JSON, it is stored as null
     summary = {
         **{k: s[k] if s[k] == s[k] else None for k in ("n", "success", "rate", *TIMES)},
@@ -85,13 +90,13 @@ def main(
     print((out / "report.md").read_text())
 
     if os.environ.get("WANDB_API_KEY"):
-        _log_wandb(run, summary, out / "results.json")
+        print(f"Logged to W&B: {upload(run, s)}")
 
 
 def _label(results: dict) -> str:
-    ci = results.get("ci", {})
-    commit = ci.get("commit", "")[:7]
-    return f"{ci.get('branch') or '?'} ({commit})" if commit else ci.get("branch") or "?"
+    git = results.get("git") or results.get("ci", {})  # "ci": baselines of earlier versions
+    commit = git.get("commit", "")[:7]
+    return f"{git.get('branch') or '?'} ({commit})" if commit else git.get("branch") or "?"
 
 
 def _row(s: dict) -> str:
@@ -109,6 +114,7 @@ def _report(
     b: dict | None,
     regression: bool,
     max_drop: str | int | None,
+    base_commit: str = "",
 ) -> str:
     lines = [
         f"### Evaluation: {run['config']}, {s['n']} episodes",
@@ -120,6 +126,14 @@ def _report(
     if b is not None:
         paired_text = paired(base["records"], run["records"])
         lines += [_row(b), "", f"**Paired vs {_label(base)}:** {paired_text}"]
+        evaluated = (base.get("git") or base.get("ci", {})).get("commit", "")
+        if base_commit and evaluated != base_commit:
+            lines += [
+                "",
+                f"**Note:** the baseline is of commit {evaluated[:7] or '?'}, not of "
+                f"{base_commit[:7]} the pull request is based on (its evaluation is missing or "
+                "failed). The comparison includes changes of the target branch.",
+            ]
     else:
         lines += ["", "No baseline yet: the first evaluation of the target branch creates it."]
     # Standard deviation of a success count with the observed rate, from episode to episode
@@ -137,31 +151,6 @@ def _report(
         ]
     lines += ["", f"Failed episodes (seed, rng, cause, gates): {s['failed_seeds']}"]
     return "\n".join(lines) + "\n"
-
-
-def _log_wandb(run: dict, summary: dict, results_file: Path):
-    settings = ROOT / "config" / "data" / "wandb.toml"
-    if not settings.exists():
-        print(f"{settings} does not exist, not logging to W&B")
-        return
-    import wandb
-
-    with open(settings, "rb") as f:
-        cfg = tomllib.load(f)
-    ci = run["ci"]
-    wb = wandb.init(
-        entity=cfg["entity"],
-        project=cfg.get("eval_project", "evaluation"),
-        name=f"{ci['branch']}@{ci['commit'][:7]}",
-        group=ci["branch"],
-        job_type="eval",
-        tags=[t for t in (ci["branch"][:64], Path(run["config"]).stem) if t],
-        config={**ci, "config": run["config"], "variant": run["variant"], "params": run["params"]},
-        settings=wandb.Settings(silent=True),
-    )
-    wb.summary.update(summary)
-    wb.save(str(results_file), base_path=str(results_file.parent), policy="now")
-    wb.finish()
 
 
 if __name__ == "__main__":
