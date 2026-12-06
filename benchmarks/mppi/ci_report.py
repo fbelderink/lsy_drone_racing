@@ -44,6 +44,7 @@ def main(
     commit: str = "",
     pr: str | int = "",
     max_drop: str | int | None = None,
+    base_commit: str = "",
 ):
     """Write the report of an evaluation and log it to W&B.
 
@@ -57,6 +58,8 @@ def main(
         pr: Number of the pull request, if any.
         max_drop: Largest tolerated drop of the success count against the baseline. Empty or
             None never reports a regression.
+        base_commit: The target branch's commit the pull request is based on. If the baseline was
+            evaluated on another commit, the report points it out.
     """
     run = json.loads(Path(results).read_text())
     run["git"] = {"branch": branch, "commit": commit, "dirty": False}
@@ -73,7 +76,8 @@ def main(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps(run, separators=(",", ":")))
-    (out / "report.md").write_text(_report(run, s, base, b, regression, max_drop))
+    report = _report(run, s, base, b, regression, max_drop, base_commit)
+    (out / "report.md").write_text(report)
     # NaN is not valid JSON, it is stored as null
     summary = {
         **{k: s[k] if s[k] == s[k] else None for k in ("n", "success", "rate", *TIMES)},
@@ -110,6 +114,7 @@ def _report(
     b: dict | None,
     regression: bool,
     max_drop: str | int | None,
+    base_commit: str = "",
 ) -> str:
     lines = [
         f"### Evaluation: {run['config']}, {s['n']} episodes",
@@ -121,6 +126,14 @@ def _report(
     if b is not None:
         paired_text = paired(base["records"], run["records"])
         lines += [_row(b), "", f"**Paired vs {_label(base)}:** {paired_text}"]
+        evaluated = (base.get("git") or base.get("ci", {})).get("commit", "")
+        if base_commit and evaluated != base_commit:
+            lines += [
+                "",
+                f"**Note:** the baseline is of commit {evaluated[:7] or '?'}, not of "
+                f"{base_commit[:7]} the pull request is based on (its evaluation is missing or "
+                "failed). The comparison includes changes of the target branch.",
+            ]
     else:
         lines += ["", "No baseline yet: the first evaluation of the target branch creates it."]
     # Standard deviation of a success count with the observed rate, from episode to episode

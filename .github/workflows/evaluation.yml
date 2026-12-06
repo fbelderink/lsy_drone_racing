@@ -68,14 +68,31 @@ jobs:
             --config="$CONFIG" --n_seeds="$N_SEEDS" --workers="$workers"
 
       - name: Download the target branch's results as baseline
+        # The baseline is the evaluation of the target branch's commit the pull request is based on
+        # (with "require branches to be up to date", the current one). Right after a merge into it,
+        # that evaluation may still run: wait for it. Fall back to the latest successful one, which
+        # the report then points out.
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow evaluation.yml \
-            --branch "$BASE" --event push --status success --limit 1 \
-            --json databaseId --jq '.[0].databaseId')
+          runs() {
+            gh run list --repo "$GITHUB_REPOSITORY" --workflow evaluation.yml \
+              --branch "$BASE" --event push --limit 50 "$@" --json databaseId,headSha
+          }
+          run_id=$(runs | jq -r --arg sha "$BASE_SHA" \
+            '[.[] | select(.headSha == $sha)][0].databaseId // empty')
+          if [ -n "$run_id" ] && ! gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" \
+              --exit-status --interval 60 > /dev/null; then
+            echo "The evaluation of $BASE at ${BASE_SHA::7} failed"
+            run_id=""
+          fi
+          if [ -z "$run_id" ]; then
+            echo "No evaluation of $BASE at ${BASE_SHA::7}, using the latest successful one"
+            run_id=$(runs --status success | jq -r '.[0].databaseId // empty')
+          fi
           if [ -n "$run_id" ]; then
             gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name evaluation --dir baseline \
               || echo "The baseline's artifact could not be downloaded, it may have expired"
@@ -89,12 +106,14 @@ jobs:
           BRANCH: ${{ github.head_ref || github.ref_name }}
           COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           PR: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MAX_DROP: ${{ vars.EVAL_MAX_SUCCESS_DROP }}
         run: |
           pixi run -e default python benchmarks/mppi/ci_report.py \
             "benchmarks/mppi/results/${CONFIG%.toml}/default.json" \
             --baseline=baseline/results.json --out_dir=evaluation \
-            --branch="$BRANCH" --commit="$COMMIT" --pr="$PR" --max_drop="$MAX_DROP"
+            --branch="$BRANCH" --commit="$COMMIT" --pr="$PR" --max_drop="$MAX_DROP" \
+            --base_commit="$BASE_SHA"
           cat evaluation/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Store the results
