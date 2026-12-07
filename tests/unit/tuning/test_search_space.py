@@ -8,7 +8,8 @@ from lsy_drone_racing.control.attitude_mppi_mpcc_pp import default_params as pp_
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     PARAMS_FILE as PP_SPLINE_FILE,
 )
-from lsy_drone_racing.control.mpcc.config import MPCCPPParams, load_params
+from lsy_drone_racing.control.gate_progress.controller import load_gate_progress_params
+from lsy_drone_racing.control.mpcc.config import CONFIG_DIR, MPCCPPParams, load_params
 from lsy_drone_racing.tuning.search_space import (
     MPCC_PMM_SPACE,
     MPCC_PP_SPACE,
@@ -154,3 +155,46 @@ def test_pp_spline_start_must_not_change_unsearched_parameters(tmp_path: Path):
     start_file.write_text(text)
     with pytest.raises(ValueError, match="not searched"):
         pp_spline_space(start_file)
+
+
+def gp_params_round_trip(name: str) -> tuple:
+    """Parameters from the round trip of a gp search space's defaults, and the file's ones."""
+    space = SEARCH_SPACES[name]
+    overrides = space.to_overrides(
+        space.unit_to_values(space.values_to_unit(space.default_values()))
+    )
+    path = CONFIG_DIR / f"attitude_{name}.toml"
+    return overrides, load_gate_progress_params(path, overrides), load_gate_progress_params(path)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["gp_linear", "gp_rational"])
+def test_gp_defaults_round_trip_to_the_controllers_parameters(name: str):
+    overrides, params, defaults = gp_params_round_trip(name)
+    # The tracking weights and the sparse gate pass reward are not overridden
+    assert not {"q_lag", "q_contour_h", "q_contour_v", "w_gate_pass"} & overrides.keys()
+    assert params.w_gate_progress == pytest.approx(defaults.w_gate_progress)
+    assert params.tracking_scale == pytest.approx(defaults.tracking_scale)
+    for weight in ("q_rates_rp", "mu", "r_v_theta"):
+        assert getattr(params.weights, weight) == pytest.approx(getattr(defaults.weights, weight))
+    assert params.collision.w_crash == pytest.approx(defaults.collision.w_crash)
+    assert params.horizon == defaults.horizon
+    assert params.sampling.target_ess == pytest.approx(defaults.sampling.target_ess)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["gp_pp_linear", "gp_pp_rational", "gp_pp_gauss_rescaled"])
+def test_gp_pp_defaults_round_trip_to_the_controllers_parameters(name: str):
+    overrides, params, defaults = gp_params_round_trip(name)
+    # The tracking weights are tuned directly, the sparse gate pass reward stays off
+    assert {"q_lag", "q_contour_h", "q_contour_v"} <= overrides.keys()
+    assert "w_gate_pass" not in overrides and "tracking_scale" not in overrides
+    assert params.w_gate_progress == pytest.approx(defaults.w_gate_progress)
+    for weight in ("q_lag", "q_contour_h", "q_contour_v", "q_rates_rp", "mu", "r_v_theta"):
+        assert getattr(params.weights, weight) == pytest.approx(getattr(defaults.weights, weight))
+    assert params.weights.r_v_theta_unrevealed == pytest.approx(
+        defaults.weights.r_v_theta_unrevealed, abs=1e-9
+    )
+    assert params.collision.w_gate_pass == 0.0
+    assert params.horizon == defaults.horizon
+    assert params.sampling.sigma_dv_theta == pytest.approx(defaults.sampling.sigma_dv_theta)

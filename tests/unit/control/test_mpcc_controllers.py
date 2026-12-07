@@ -9,6 +9,13 @@ from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline import AttitudeMPPIMP
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     AttitudeMPPIMPCCPPSplineTuned,
 )
+from lsy_drone_racing.control.gate_progress.attitude_gp_linear import AttitudeGPLinear
+from lsy_drone_racing.control.gate_progress.attitude_gp_pp_gauss_rescaled import (
+    AttitudeGPPPGaussRescaled,
+)
+from lsy_drone_racing.control.gate_progress.attitude_gp_pp_linear import AttitudeGPPPLinear
+from lsy_drone_racing.control.gate_progress.attitude_gp_pp_rational import AttitudeGPPPRational
+from lsy_drone_racing.control.gate_progress.attitude_gp_rational import AttitudeGPRational
 from lsy_drone_racing.control.planner.pmm import PMM_CLI_PATH
 from lsy_drone_racing.utils import load_config
 
@@ -46,6 +53,11 @@ def real_track_obs() -> dict:
         AttitudeMPPIMPCCPP,
         AttitudeMPPIMPCCPPSpline,
         AttitudeMPPIMPCCPPSplineTuned,
+        AttitudeGPLinear,
+        AttitudeGPRational,
+        AttitudeGPPPLinear,
+        AttitudeGPPPRational,
+        AttitudeGPPPGaussRescaled,
     ],
 )
 def test_controller_computes_a_finite_command_on_the_real_track(controller_cls: type):
@@ -56,3 +68,13 @@ def test_controller_computes_a_finite_command_on_the_real_track(controller_cls: 
     action = controller.compute_control(obs)
     assert action.shape == (4,)
     assert np.all(np.isfinite(action))
+
+
+@pytest.mark.integration
+def test_gate_progress_controller_takes_params_from_the_config():
+    # As the tuner sets them: in memory, which turns the dict into a ConfigDict
+    config = load_config(REAL_TRACK)
+    config.controller.params = {"w_gate_progress": 50.0, "r_du": [2.0] * 4}
+    obs = real_track_obs()
+    controller = AttitudeGPLinear(obs, {}, config)
+    assert np.all(np.isfinite(controller.compute_control(obs)))

@@ -1,0 +1,49 @@
+# Parameters of `lsy_drone_racing/control/gate_progress/attitude_gp_pp_gauss_rescaled.py`
+# (gate progress with the rescaled Gaussian shape on the full MPCC++ cost).
+# The schema with the meaning of every parameter is `GateProgressParams` in
+# `lsy_drone_racing/control/gate_progress/objective.py`. The values marked as tuned come from
+# `scripts/tune_mpcc.py --controller gp_pp_gauss_rescaled` on `config/real_track.toml`, the others
+# from MPCC++ (`attitude_mppi_mpcc_pp.toml`). All are kept at full precision: the closed loop
+# amplifies even rounding-level changes into different flights.
+
+shape = "gauss_rescaled"
+w_gate_progress = 79.30164476328085  # Reward per unit of gate progress and state; tuned
+tracking_scale = 1.0  # Factor on the lag and contour weights below
+horizon = 35  # tuned
+tunnel_w_nominal = 0.4
+a_lat = 20.824972323372243  # tuned
+a_brake = 8.765844465343825  # tuned
+
+[weights]
+q_lag = 1822.7889351685926  # tuned
+q_contour_h = 281.20151256027265  # tuned
+q_contour_v = 1.0338004218588983  # tuned
+q_rates_rp = 0.0175470960543379  # tuned
+q_rates_yaw = 0.01
+r_du = [1.1620331382386926, 1.1620331382386926, 1.1620331382386926, 1.1620331382386926]  # tuned
+r_v_theta = 4.681372818216558  # tuned
+r_v_theta_unrevealed = 22.81459038111144  # tuned
+slow_sigma = 0.1
+mu = 134.14607251253847  # tuned
+w_tunnel = 1000.0
+alpha = 100.0
+
+[collision]
+w_obs = 14.617050606949707  # tuned
+obstacle_sigma = 0.1
+w_crash = 786.0508194183983  # tuned
+w_gate_pass = 0.0  # off, the gate progress already rewards every pass
+
+[sampling]
+n_samples = 4096
+sigma_roll_pitch = 0.571065357189882  # tuned
+sigma_thrust = 0.16418151406400905  # tuned
+sigma_dv_theta = 4.74089033661963  # tuned
+target_ess = 0.03933919169061285  # tuned
+
+# What is drawn when rendering (`--render True`), besides the path, its planned part and the
+# progress
+[visualization]
+rollouts = true  # sampled rollouts by weight and the mean path
+perception = true  # perceived gates and obstacles, earlier perceived poses in orange
+corridor = true  # the tunnel around the path as transparent blue walls

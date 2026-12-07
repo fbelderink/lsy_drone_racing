@@ -1,7 +1,8 @@
 """Tune an MPCC controller with TuRBO-1 on seeded episodes.
 
 `--controller` selects the search space (`lsy_drone_racing/tuning/search_space.py`): "pp" for
-MPCC++ (`attitude_mppi_mpcc_pp.py`), "pmm" for the PMM MPCC (`attitude_mppi_mpcc_pmm.py`). Every
+MPCC++ (`attitude_mppi_mpcc_pp.py`), "pmm" for the PMM MPCC (`attitude_mppi_mpcc_pmm.py`) and
+"gp_<shape>" or "gp_pp_<shape>" for the gate progress controllers (`gate_progress/`). Every
 candidate runs on the same seeds in parallel worker processes; its reward combines the share of
 finished episodes and their mean lap time (see `lsy_drone_racing/tuning/reward.py`). Results are
 appended to `<out>/results.jsonl` after every round, from which `--resume` continues. A tuned
@@ -63,7 +64,7 @@ def evaluate(
 
     Args:
         pool: Worker processes.
-        controller: Controller file name in `lsy_drone_racing/control/`.
+        controller: Controller file path relative to `lsy_drone_racing/control/`.
         config: Config file name in `config/`.
         seeds: Seeds of the episodes.
         candidates: Controller overrides of every candidate.

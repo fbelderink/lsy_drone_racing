@@ -55,7 +55,7 @@ def run_episode(
 
     Args:
         config_name: Config file name in `config/`.
-        controller_name: Controller file name in `lsy_drone_racing/control/`.
+        controller_name: Controller file path relative to `lsy_drone_racing/control/`.
         seed: Seed of the environment's randomization.
         overrides: Controller parameters by name, passed as `config.controller.params`.
 

@@ -4,9 +4,9 @@ TuRBO works on the unit cube [0, 1]^d. Every dimension maps to one search variab
 for weights. A `SearchSpace` holds the variables of one controller, how they become the controller's
 parameter overrides (`config.controller.params`), and the controller's current values of them.
 
-For MPCC++, two search variables are speeds instead of weights: the preferred progress speed
-mu / (2 r_v_theta) and the preferred progress speed near an unrevealed gate, since the weights
-themselves are tightly coupled to mu.
+For MPCC++ and the gate progress controllers, two search variables are speeds instead of weights:
+the preferred progress speed mu / (2 r_v_theta) and the preferred progress speed near an
+unrevealed gate, since the weights themselves are tightly coupled to mu.
 
 A search can start from another point than the controller's parameter file, see
 `SearchSpace.with_start`. Its candidates are still complete overrides of the controller's file.
@@ -17,6 +17,7 @@ from __future__ import annotations
 import dataclasses
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -26,7 +27,8 @@ from lsy_drone_racing.control.attitude_mppi_mpcc_pp import default_params as pp_
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     PARAMS_FILE as PP_SPLINE_PARAMS_FILE,
 )
-from lsy_drone_racing.control.mpcc.config import MPCCPPParams, load_params
+from lsy_drone_racing.control.gate_progress.controller import load_gate_progress_params
+from lsy_drone_racing.control.mpcc.config import CONFIG_DIR, MPCCPPParams, load_params
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -57,7 +59,7 @@ class SearchSpace:
     """The tuned variables of one controller.
 
     Attributes:
-        controller: Controller file name in `lsy_drone_racing/control/`.
+        controller: Controller file path relative to `lsy_drone_racing/control/`.
         bounds: Range of every search variable, in the order of the unit cube's dimensions.
         to_overrides: Converts the search variables to the controller's parameter overrides,
             which must be JSON-serializable.
@@ -379,4 +381,135 @@ MPCC_PMM_SPACE = SearchSpace(
     "attitude_mppi_mpcc_pmm.py", MPCC_PMM_BOUNDS, mpcc_pmm_overrides, mpcc_pmm_default_values
 )
 
-SEARCH_SPACES = {"pp": MPCC_PP_SPACE, "pmm": MPCC_PMM_SPACE, "pp_spline": pp_spline_space()}
+# Gate progress with small lag and contour weights: those and the sparse gate pass reward are not
+# tuned, so they keep the values of the controller's parameter file
+GP_UNTUNED = ("q_lag", "q_contour_h", "q_contour_v", "w_gate_pass")
+GP_BOUNDS = tuple(bound for bound in MPCC_PP_BOUNDS if bound.name not in GP_UNTUNED) + (
+    Bound("w_gate_progress", 30.0, 3000.0, log=True),  # Reward per unit of gate progress
+    # Factor on the MPCC++ lag and contour weights, below 1 so that the gate progress leads
+    Bound("tracking_scale", 0.01, 0.3, log=True),
+)
+
+
+def gp_overrides(values: dict[str, float]) -> dict:
+    """Convert the gate progress search variables to overrides, see `mpcc/config.load_params`.
+
+    The MPCC++ variables are converted as in `mpcc_pp_overrides`; those in GP_UNTUNED are left out.
+
+    Args:
+        values: The search variables by name.
+
+    Returns:
+        The overrides by name, JSON-serializable.
+    """
+    pp_overrides = mpcc_pp_overrides(mpcc_pp_default_values() | values)
+    overrides = {name: v for name, v in pp_overrides.items() if name not in GP_UNTUNED}
+    overrides |= {
+        "w_gate_progress": values["w_gate_progress"],
+        "tracking_scale": values["tracking_scale"],
+    }
+    return overrides
+
+
+def gp_default_values(controller: str) -> dict[str, float]:
+    """The search variables of a gate progress controller with small lag and contour weights.
+
+    Args:
+        controller: Name of the controller's file and parameter file, without extension.
+
+    Returns:
+        The search variables by name.
+    """
+    params = load_gate_progress_params(CONFIG_DIR / f"{controller}.toml")
+    pp_values = mpcc_pp_default_values(params)
+    values = {name: v for name, v in pp_values.items() if name not in GP_UNTUNED}
+    values |= {"w_gate_progress": params.w_gate_progress, "tracking_scale": params.tracking_scale}
+    return values
+
+
+def gp_space(controller: str) -> SearchSpace:
+    """The search space of a gate progress controller with small lag and contour weights.
+
+    Args:
+        controller: Name of the controller's file in `control/gate_progress/` and of its
+            parameter file in `config/controllers/`, without extension.
+
+    Returns:
+        The search space.
+    """
+    return SearchSpace(
+        f"gate_progress/{controller}.py",
+        GP_BOUNDS,
+        gp_overrides,
+        partial(gp_default_values, controller),
+    )
+
+
+# Gate progress on the full MPCC++ cost: the tracking weights are tuned directly, and the sparse
+# gate pass reward stays off
+GP_PP_BOUNDS = tuple(bound for bound in MPCC_PP_BOUNDS if bound.name != "w_gate_pass") + (
+    # Down to small values, where the gate progress only adds to the MPCC++ cost
+    Bound("w_gate_progress", 3.0, 3000.0, log=True),
+)
+
+
+def gp_pp_overrides(values: dict[str, float]) -> dict:
+    """Convert the search variables of gate progress on the full MPCC++ cost to overrides.
+
+    The MPCC++ variables are converted as in `mpcc_pp_overrides`, without w_gate_pass.
+
+    Args:
+        values: The search variables by name.
+
+    Returns:
+        The overrides by name, JSON-serializable.
+    """
+    overrides = mpcc_pp_overrides(mpcc_pp_default_values() | values)
+    del overrides["w_gate_pass"]
+    return overrides | {"w_gate_progress": values["w_gate_progress"]}
+
+
+def gp_pp_default_values(controller: str) -> dict[str, float]:
+    """The search variables of a gate progress controller on the full MPCC++ cost.
+
+    Args:
+        controller: Name of the controller's file and parameter file, without extension.
+
+    Returns:
+        The search variables by name.
+    """
+    params = load_gate_progress_params(CONFIG_DIR / f"{controller}.toml")
+    values = mpcc_pp_default_values(params)
+    del values["w_gate_pass"]
+    return values | {"w_gate_progress": params.w_gate_progress}
+
+
+def gp_pp_space(controller: str) -> SearchSpace:
+    """The search space of a gate progress controller on the full MPCC++ cost.
+
+    Args:
+        controller: Name of the controller's file in `control/gate_progress/` and of its
+            parameter file in `config/controllers/`, without extension.
+
+    Returns:
+        The search space.
+    """
+    return SearchSpace(
+        f"gate_progress/{controller}.py",
+        GP_PP_BOUNDS,
+        gp_pp_overrides,
+        partial(gp_pp_default_values, controller),
+    )
+
+
+# Search spaces by the name the tuning script takes
+SEARCH_SPACES = {
+    "pp": MPCC_PP_SPACE,
+    "pmm": MPCC_PMM_SPACE,
+    "pp_spline": pp_spline_space(),
+    "gp_linear": gp_space("attitude_gp_linear"),
+    "gp_rational": gp_space("attitude_gp_rational"),
+    "gp_pp_linear": gp_pp_space("attitude_gp_pp_linear"),
+    "gp_pp_rational": gp_pp_space("attitude_gp_pp_rational"),
+    "gp_pp_gauss_rescaled": gp_pp_space("attitude_gp_pp_gauss_rescaled"),
+}
