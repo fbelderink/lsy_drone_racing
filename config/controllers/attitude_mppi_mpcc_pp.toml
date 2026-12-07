@@ -52,3 +52,4 @@ target_ess = 0.017907519794987396
 [visualization]
 rollouts = true  # sampled rollouts by weight and the mean path
 perception = true  # perceived gates and obstacles, earlier perceived poses in orange
+corridor = true  # the tunnel around the path as transparent blue walls

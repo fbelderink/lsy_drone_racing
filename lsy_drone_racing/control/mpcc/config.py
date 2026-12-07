@@ -141,6 +141,17 @@ class VisualizationParams:
 
 
 @dataclass
+class CorridorVisualizationParams(VisualizationParams):
+    """What MPCC++ draws: `VisualizationParams` and its tunnel.
+
+    Attributes:
+        corridor: Whether to draw the tunnel around the path as transparent walls.
+    """
+
+    corridor: bool
+
+
+@dataclass
 class ContouringParams:
     """Parameters of an MPPI controller on the MPCC cost (`mppi_mpcc.ContouringObjective`).
 
@@ -224,7 +235,7 @@ class MPCCPPParams:
     weights: MPCCPPWeights
     collision: CollisionWeights
     sampling: SamplingParams
-    visualization: VisualizationParams
+    visualization: CorridorVisualizationParams
 
 
 def weights_dict(weights: Any) -> dict:

@@ -554,8 +554,13 @@ class MPCCObjective(Protocol):
         """Upper bound in meters on the progress measured from the drone's position."""
         ...
 
-    def render(self, sim: Sim):
-        """Draw the objective's geometry, e.g. a tunnel around the path."""
+    def render(self, sim: Sim, progress: float):
+        """Draw the objective's geometry, e.g. a tunnel around the path.
+
+        Args:
+            sim: The simulation whose viewer is drawn into.
+            progress: The drone's measured progress along the path in meters.
+        """
         ...
 
 
@@ -610,7 +615,7 @@ class ContouringObjective:
         """No bound on the measured progress."""
         return float("inf")
 
-    def render(self, sim: Sim):
+    def render(self, sim: Sim, progress: float):
         """Nothing to draw beyond the path."""
 
 
@@ -950,4 +955,4 @@ class MPPIMPCC:
         Items that no longer fit into the viewer's scene are skipped, the rollouts first.
         """
         self._visualizer.draw(sim)
-        self._objective.render(sim)
+        self._objective.render(sim, self._planned_path.progress)
