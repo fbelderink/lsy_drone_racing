@@ -1,0 +1,44 @@
+# Parameters of the PMM MPCC controller in `lsy_drone_racing/control/attitude_mppi_mpcc_pmm.py`.
+# The schema with the meaning of every parameter is `ContouringParams` in
+# `lsy_drone_racing/control/mpcc/config.py`. The tuned values come from `scripts/tune_mpcc.py` on
+# `config/real_track.toml` and are kept at full precision: the closed loop amplifies even
+# rounding-level changes of the weights into different flights.
+
+# Planning steps, 0.6 s at 50 Hz. With 0.4 s, the drone brakes too late for the gates behind tight
+# turns and crashes or leaves the safety limits; 0.7 s is no better than 0.6 s.
+horizon = 30
+# Progress speed profile: sideways acceleration in m/s^2 in turns, v <= sqrt(a_lat / k) for the
+# path's curvature k, and deceleration in m/s^2 before them (tuned)
+a_lat = 15.78262007536624
+a_brake = 7.148090149492958
+
+[weights]
+q_nom = 443.5394824672114  # tuned
+q_wp = 192.98518307862363  # tuned
+gate_sigma = 0.3
+q_lag = 440.96823863390296  # tuned
+q_rates = 0.01
+r_du = [2.767785149310808, 2.767785149310808, 2.767785149310808, 2.767785149310808]  # tuned
+r_dv_theta = 0.01
+mu = 14.097345576072115  # tuned
+
+[limits]
+v_max = 15.0
+dv_max = 12.0
+# Progress speed cap where the path comes within 1 m (horizontally) of a gate whose true pose is
+# not revealed yet: arriving slowly leaves time to correct towards it (tuned)
+v_slow = 3.3215502023279693
+slack = 1.0
+
+[collision]
+w_obs = 10.299114836324451  # tuned
+obstacle_sigma = 0.1
+w_crash = 3658.0111210682126  # tuned
+w_gate_pass = 500.0
+
+[sampling]
+n_samples = 2048
+sigma_roll_pitch = 0.3
+sigma_thrust = 0.1
+sigma_dv_theta = 2.0
+target_ess = 0.05
