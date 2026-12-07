@@ -32,3 +32,11 @@ class PathPlanner(Protocol):
             The current path and whether it differs from the path of the previous call.
         """
         ...
+
+
+class GatePathPlanner(PathPlanner, Protocol):
+    """A `PathPlanner` whose paths pass through the gate centers, e.g. for MPCC++'s tunnel."""
+
+    # Progress in meters of every gate crossing on the path of the last `plan` call, in the order
+    # of the gate sequence, shape (n_gates,)
+    gate_progress: NDArray[np.floating]
