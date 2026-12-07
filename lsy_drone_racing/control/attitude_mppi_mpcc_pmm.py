@@ -62,6 +62,7 @@ class AttitudeMPPIMPCCPMM(Controller):
             horizon=params.horizon,
             collision=params.collision,
             sampling=params.sampling,
+            visualization=params.visualization,
             gate_margin=GATE_MARGIN,
             gate_crossings=True,
         )

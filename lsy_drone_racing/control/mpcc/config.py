@@ -124,6 +124,23 @@ class ContouringWeights:
 
 
 @dataclass
+class VisualizationParams:
+    """What the controller draws in the simulator's viewer when rendering is on.
+
+    The reference path, the planned part of it and the progress are always drawn, see
+    `mppi/visualization.Visualizer`.
+
+    Attributes:
+        rollouts: Whether to draw the sampled rollouts by weight and the mean path.
+        perception: Whether to draw the perceived gates and obstacles, with their earlier
+            perceived poses.
+    """
+
+    rollouts: bool
+    perception: bool
+
+
+@dataclass
 class ContouringParams:
     """Parameters of an MPPI controller on the MPCC cost (`mppi_mpcc.ContouringObjective`).
 
@@ -136,6 +153,7 @@ class ContouringParams:
         limits: Limits of the progress states.
         collision: Obstacle and crash cost weights.
         sampling: Number of samples and noise levels of the MPPI update.
+        visualization: What is drawn when rendering.
     """
 
     horizon: int
@@ -145,6 +163,7 @@ class ContouringParams:
     limits: ProgressLimitParams
     collision: CollisionWeights
     sampling: SamplingParams
+    visualization: VisualizationParams
 
 
 def weights_dict(weights: Any) -> dict:

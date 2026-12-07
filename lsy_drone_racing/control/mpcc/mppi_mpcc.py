@@ -28,7 +28,6 @@ import jax.numpy as jnp
 import numpy as np
 from crazyflow.dynamics import Dynamics, load_params
 from crazyflow.dynamics.utils.rotation import ang_vel2rpy_rates
-from crazyflow.sim.visualize import draw_line, draw_points
 from scipy.spatial.transform import Rotation as R
 
 from lsy_drone_racing.control.mpcc.config import weights_dict
@@ -43,7 +42,12 @@ from lsy_drone_racing.control.mpcc.path import (
 )
 from lsy_drone_racing.control.mppi.dynamics import action_limits, discretize, hover_thrust, rollout
 from lsy_drone_racing.control.mppi.update import adaptive_lambda
-from lsy_drone_racing.control.mppi.visualization import speed_to_rgba
+from lsy_drone_racing.control.mppi.visualization import (
+    N_VIS_BEST,
+    N_VIS_RANDOM,
+    RolloutPreview,
+    Visualizer,
+)
 from lsy_drone_racing.control.utils.collision import (
     GATE_INNER_HALF_WIDTH,
     gate_contact,
@@ -51,6 +55,7 @@ from lsy_drone_racing.control.utils.collision import (
 )
 from lsy_drone_racing.control.utils.utils import (
     drone_collision_radius,
+    gate_geometry,
     obstacle_position_uncertainty,
     obstacle_radius,
 )
@@ -64,6 +69,7 @@ if TYPE_CHECKING:
         CollisionWeights,
         ContouringParams,
         SamplingParams,
+        VisualizationParams,
     )
     from lsy_drone_racing.control.mpcc.path import ArcLengthPath
     from lsy_drone_racing.control.mppi.dynamics import Discretization
@@ -307,10 +313,6 @@ def progress_rollout(
     theta = jnp.concatenate((theta0[None], theta))
     v_theta = jnp.concatenate((v_theta0[None], v_theta))
     return theta, v_theta, jnp.diff(v_theta) / dt
-
-
-N_VIS_BEST = 10  # lowest-cost rollouts that are drawn
-N_VIS_RANDOM = 30  # additional evenly strided rollouts that are drawn
 
 
 def mppi_mpcc_update(
@@ -642,6 +644,51 @@ def next_gates(
     return jnp.asarray(gates, dtype=jnp.float32), jnp.asarray(active)
 
 
+class PlannedPath:
+    """The path, the progress and the plan of `MPPIMPCC` in the form `Visualizer` draws.
+
+    Implements `mppi/visualization.TrackedPath`. Its path window is the part of the path that the
+    last plan's progress states cover.
+    """
+
+    def __init__(self, reference: ProgressReference):
+        """Initialize with the first path and zero progress.
+
+        Args:
+            reference: The path to follow.
+        """
+        self.reference = reference
+        self.progress = 0.0
+        self._window = np.zeros((0, 4))
+
+    def update(
+        self,
+        reference: ProgressReference,
+        progress: float,
+        plan_pos: NDArray[np.floating],
+        plan_progress: NDArray[np.floating],
+    ):
+        """Store the current path, the measured progress and the step's plan.
+
+        Args:
+            reference: The path to follow.
+            progress: The drone's measured progress in meters.
+            plan_pos: Path points at the planned progress with shape (H + 1, 3).
+            plan_progress: Planned progress in meters with shape (H + 1,).
+        """
+        self.reference = reference
+        self.progress = progress
+        self._window = np.column_stack((plan_pos, plan_progress - progress))
+
+    def path_window(self) -> NDArray[np.floating]:
+        """The part of the path covered by the last plan.
+
+        Returns:
+            (H + 1, 4) positions and their progress relative to the measured progress in meters.
+        """
+        return self._window
+
+
 class MPPIMPCC:
     """MPPI on the contouring cost using the collective thrust and attitude interface.
 
@@ -657,6 +704,7 @@ class MPPIMPCC:
         horizon: int,
         collision: CollisionWeights,
         sampling: SamplingParams,
+        visualization: VisualizationParams,
         carry_window: tuple[float, float] | None = None,
         gate_margin: float = 0.0,
         progress_window: tuple[float, float] = PROGRESS_WINDOW,
@@ -672,6 +720,7 @@ class MPPIMPCC:
             horizon: Number of planning steps of length 1 / config.env.freq.
             collision: Obstacle and crash cost weights.
             sampling: Number of samples and noise levels of the MPPI update.
+            visualization: What `render` draws, see `mppi/visualization.Visualizer`.
             carry_window: (behind, ahead) window in meters around the old progress in which the
                 progress is searched on a re-planned path that does not start at the drone. None
                 searches the whole path, which can jump to another section where the track
@@ -738,7 +787,18 @@ class MPPIMPCC:
         self._theta_pred = closest_progress(self._reference, obs["pos"])
         self._v_theta_pred = 0.0
         self._finished = False
-        self._vis = None  # (plan path, plan speed, rollout positions, weights, mean path)
+
+        # Drawn with the visualization of `attitude_mppi.py`, only when rendering is on
+        self._render = bool(config.sim.render)
+        self._planned_path = PlannedPath(self._reference)
+        self._visualizer = Visualizer(
+            config.sim,
+            gate_geometry(),
+            float(self._drone_radius + self._obstacle_radius),
+            self._planned_path,
+            show_rollouts=visualization.rollouts,
+            show_perception=visualization.perception,
+        )
 
         # Warm-up call so the jit compilation happens here and not in the first control step
         self._run_update(self._key, obs, self._theta_pred)
@@ -855,9 +915,11 @@ class MPPIMPCC:
             vis_weights,
             mean_path,
         ) = self._run_update(subkey, obs, theta0)
-        self._vis = tuple(
-            np.asarray(a) for a in (plan_path, v_theta_plan, vis_pos, vis_weights, mean_path)
-        )
+        if self._render:
+            self._planned_path.update(
+                self._reference, theta0, np.asarray(plan_path), np.asarray(theta_plan)
+            )
+            self._visualizer.update(obs, RolloutPreview(vis_pos, vis_weights, mean_path))
 
         self._u_prev = U_new[0]
         self._theta_pred = float(theta_plan[1])
@@ -883,39 +945,9 @@ class MPPIMPCC:
         return self._finished or int(obs["n_gates_passed"]) == len(obs["gate_sequence"])
 
     def render(self, sim: Sim):
-        """Draw the whole path, the planned part by speed, the rollouts and the mean path."""
-        if self._vis is None:
-            return
-        plan_path, v_theta_plan, vis_pos, vis_weights, mean_path = self._vis
+        """Draw the path, its planned part, the progress, and what `visualization` selects.
 
-        # Whole path through the remaining gates, thin and faint, drawn first so it is underneath.
-        # Coarsely sampled: every segment uses one of the viewer's 1000 geoms, and the rollouts
-        # already use most of them.
-        whole_path = np.asarray(self._path.positions)[::40]
-        draw_line(sim, whole_path, rgba=(1.0, 1.0, 1.0, 0.4), start_size=1.5, end_size=1.5)
+        Items that no longer fit into the viewer's scene are skipped, the rollouts first.
+        """
+        self._visualizer.draw(sim)
         self._objective.render(sim)
-
-        # Part of the path covered by the plan, colored by the planned progress speed
-        colors = speed_to_rgba(v_theta_plan[:-1])
-        for i in range(len(plan_path) - 1):
-            draw_line(sim, plan_path[i : i + 2], rgba=colors[i], start_size=3.0, end_size=3.0)
-        # Path point at the current progress
-        draw_points(sim, plan_path[:1], rgba=(1.0, 0.9, 0.0, 1.0), size=0.03)
-
-        # Rollout tree: opaque, thick and bright for high weight, faint and thin for low weight
-        # (sqrt compresses the weights, which span orders of magnitude)
-        w = np.sqrt(vis_weights / vis_weights.max())
-        # Every 2nd step up to a horizon of 25, sparser beyond, so the rollouts stay within about
-        # 520 of the viewer's 1000 geoms
-        stride = max(2, self._horizon // 12)
-        for pos, wi in zip(vis_pos, w):
-            draw_line(
-                sim,
-                pos[::stride],
-                rgba=(0.1, 1.0, 0.1, 0.1 + 0.9 * wi),
-                start_size=1.0 + 3.0 * wi,
-                end_size=1.0 + 3.0 * wi,
-            )
-        # Chosen mean command sequence, drawn last so it is on top
-        draw_line(sim, mean_path, rgba=(1.0, 0.0, 1.0, 1.0), start_size=4.5, end_size=4.5)
-        draw_points(sim, mean_path, rgba=(1.0, 0.0, 1.0, 1.0), size=0.01)

@@ -15,6 +15,7 @@ from lsy_drone_racing.control.mpcc.config import CollisionWeights
 from lsy_drone_racing.control.mpcc.mppi_mpcc import (
     MPPIMPCC,
     ContouringObjective,
+    PlannedPath,
     collision_cost,
     crash_mask,
     freeze_after_crash,
@@ -328,3 +329,17 @@ def test_gate_pass_reward_is_higher_for_earlier_passes_and_zero_when_missed():
     # Both gates passed: two rewards
     both = line([-0.5, 0.0, 1.0], [2.5, 0.0, 1.0], 31)
     assert float(gate_pass_reward(both, TWO_GATES, BOTH_ACTIVE, weight)) > weight
+
+
+@pytest.mark.unit
+def test_planned_path_window_is_the_planned_part_relative_to_the_progress():
+    reference = reference_from_path(np.array([[0.0, 0.0, 1.0], [2.0, 0.0, 1.0]]))
+    planned = PlannedPath(reference)
+    assert planned.path_window().shape == (0, 4)
+    plan_progress = np.array([0.5, 0.7, 0.9])
+    planned.update(reference, 0.4, reference(plan_progress), plan_progress)
+    assert planned.reference is reference
+    assert planned.progress == 0.4
+    window = planned.path_window()
+    np.testing.assert_allclose(window[:, :3], reference(plan_progress))
+    np.testing.assert_allclose(window[:, 3], [0.1, 0.3, 0.5])

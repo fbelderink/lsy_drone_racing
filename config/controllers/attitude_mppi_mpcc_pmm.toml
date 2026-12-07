@@ -42,3 +42,9 @@ sigma_roll_pitch = 0.3
 sigma_thrust = 0.1
 sigma_dv_theta = 2.0
 target_ess = 0.05
+
+# What is drawn when rendering (`--render True`), besides the path, its planned part and the
+# progress
+[visualization]
+rollouts = true  # sampled rollouts by weight and the mean path
+perception = true  # perceived gates and obstacles, earlier perceived poses in orange
