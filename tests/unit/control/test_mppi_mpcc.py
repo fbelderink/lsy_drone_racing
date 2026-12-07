@@ -11,7 +11,9 @@ import pytest
 from crazyflow.dynamics import Dynamics, load_params
 
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp import default_params as pp_default_params
 from lsy_drone_racing.control.mpcc.config import CollisionWeights
+from lsy_drone_racing.control.mpcc.cost_pp import CorridorObjective
 from lsy_drone_racing.control.mpcc.mppi_mpcc import (
     MPPIMPCC,
     ContouringObjective,
@@ -200,8 +202,19 @@ def contouring_objective(path: ArcLengthPath) -> ContouringObjective:
     return objective
 
 
+def corridor_objective(path: ArcLengthPath) -> CorridorObjective:
+    """MPCC++ objective on the given path, with a gate crossing 2 m along it."""
+    planner = SimpleNamespace(gate_progress=np.array([2.0]))
+    config = SimpleNamespace(
+        sim=SimpleNamespace(drone="cf21B_500"), env=SimpleNamespace(sensor_range=0.7)
+    )
+    objective = CorridorObjective(config, planner, pp_default_params())
+    objective.on_new_path(path)
+    return objective
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("make_objective", [contouring_objective])
+@pytest.mark.parametrize("make_objective", [contouring_objective, corridor_objective])
 def test_mppi_mpcc_update_runs_with_rollout_model(make_objective: Callable):
     horizon, n_samples, dt = 5, 32, 0.02
     params = load_params(Dynamics.so_rpy_rotor_drag, "cf21B_500")
