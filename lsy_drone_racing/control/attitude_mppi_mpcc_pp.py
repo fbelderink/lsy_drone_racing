@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     from crazyflow import Sim
     from numpy.typing import NDArray
 
+    from lsy_drone_racing.control.planner.interface import GatePathPlanner
+
 
 def default_params(overrides: Mapping[str, Any] | None = None) -> MPCCPPParams:
     """The controller's parameters: `PARAMS_FILE` and then the given overrides.
@@ -67,7 +69,7 @@ class AttitudeMPPIMPCCPP(Controller):
         """
         super().__init__(obs, info, config)
         params = default_params(config.controller.get("params", {}))
-        planner = CenterlinePlanner(obs, config)
+        planner = self.make_planner(obs, config)
         self._mpcc = MPPIMPCC(
             obs,
             config,
@@ -82,6 +84,19 @@ class AttitudeMPPIMPCCPP(Controller):
             progress_window=PROGRESS_WINDOW,
             gate_crossings=True,
         )
+
+    @staticmethod
+    def make_planner(obs: dict[str, NDArray[np.floating]], config: dict) -> GatePathPlanner:
+        """Create the planner of the path that the tunnel surrounds: `CenterlinePlanner`.
+
+        Args:
+            obs: The initial observation of the environment's state.
+            config: The race configuration.
+
+        Returns:
+            The planner.
+        """
+        return CenterlinePlanner(obs, config)
 
     def compute_control(
         self, obs: dict[str, NDArray[np.floating]], info: dict | None = None

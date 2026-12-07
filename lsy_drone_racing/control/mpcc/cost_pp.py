@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
     from lsy_drone_racing.control.mpcc.config import MPCCPPParams
     from lsy_drone_racing.control.mpcc.path import ArcLengthPath
-    from lsy_drone_racing.control.planner.centerline import CenterlinePlanner
+    from lsy_drone_racing.control.planner.interface import GatePathPlanner
 
 # Tunnel shape, see `corridor.tunnel_half_width_profile`
 # Clearance in meters to the gate opening's edge, beyond the drone's collision sphere. The corners
@@ -165,7 +165,7 @@ def mpcc_pp_cost(
 class CorridorObjective:
     """MPCC++ objective for `MPPIMPCC`: the cost above with a tunnel around a centerline.
 
-    The tunnel narrows at the gate crossings of `CenterlinePlanner`'s current centerline.
+    The tunnel narrows at the gate crossings of the planner's current path.
     """
 
     # The progress never reverses, and may start a step at most 1 m/s faster than the drone moves
@@ -174,12 +174,12 @@ class CorridorObjective:
     # speed has no fixed upper limit, only the speed profile.
     limits = ProgressLimits(v_max=jnp.inf, dv_max=jnp.inf, v_slow=jnp.inf, slack=1.0)
 
-    def __init__(self, config: dict, planner: CenterlinePlanner, params: MPCCPPParams):
+    def __init__(self, config: dict, planner: GatePathPlanner, params: MPCCPPParams):
         """Initialize the objective.
 
         Args:
             config: The race configuration.
-            planner: Planner of the centerline, which provides the gate crossings.
+            planner: Planner of the path, which provides the gate crossings.
             params: The controller's parameters: cost weights, tunnel width and speed profile.
         """
         self._params = params
