@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
+import mujoco
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation as R
@@ -9,9 +10,11 @@ from scipy.spatial.transform import Rotation as R
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import default_params
 from lsy_drone_racing.control.mpcc.config import weights_dict
 from lsy_drone_racing.control.mpcc.corridor import (
+    drawn_tunnel_end,
     tunnel_barrier,
     tunnel_frame,
     tunnel_half_width_profile,
+    tunnel_panels,
 )
 from lsy_drone_racing.control.mpcc.cost_pp import (
     GATE_PASS_MARGIN,
@@ -20,6 +23,7 @@ from lsy_drone_racing.control.mpcc.cost_pp import (
     progress_speed_weight,
 )
 from lsy_drone_racing.control.mpcc.path import ArcLengthPath
+from lsy_drone_racing.control.mppi.visualization import draw_boxes
 from lsy_drone_racing.control.planner.centerline import CenterlinePlanner
 from lsy_drone_racing.control.planner.reference import ProgressReference
 from lsy_drone_racing.control.utils.utils import drone_collision_radius, obstacle_radius
@@ -305,3 +309,83 @@ def test_centerline_keeps_detour_side_when_rebuilt():
     # A new planner chooses the other side for the moved pole, so the side above was kept
     fresh = CenterlinePlanner(moved, CONFIG)
     assert detour_side(fresh.plan(moved)[0], -0.05) == -first_side
+
+
+@pytest.mark.unit
+def test_tunnel_panels_cover_the_four_walls():
+    path = straight_path(length=10.0, n_points=101)
+    half_width = np.linspace(0.2, 0.4, 101)
+    pos, mats, sizes = tunnel_panels(
+        np.asarray(path.positions), np.asarray(path.tangents), half_width, 5
+    )
+    assert pos.shape == (80, 3) and mats.shape == (80, 3, 3) and sizes.shape == (80, 3)
+    # First segment: x in [0, 0.5], half-width (0.2 + 0.21) / 2 there; walls at +-n = +-y
+    # and +-b = +-z around the path at 1 m height
+    w = 0.205
+    np.testing.assert_allclose(
+        pos[[0, 20, 40, 60]],
+        [[0.25, w, 1.0], [0.25, -w, 1.0], [0.25, 0.0, 1.0 + w], [0.25, 0.0, 1.0 - w]],
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(sizes[0], [0.25, 0.002, w], atol=1e-6)
+    np.testing.assert_allclose(sizes[40], [0.25, w, 0.002], atol=1e-6)
+    np.testing.assert_allclose(mats[0], np.eye(3), atol=1e-6)
+
+
+class _MarkerViewer:
+    """The part of gymnasium's MuJoCo viewer that `draw_boxes` uses, with MuJoCo's own checks."""
+
+    def __init__(self, maxgeom: int):
+        self.scn = SimpleNamespace(maxgeom=maxgeom)
+        self._markers = []
+
+    def add_marker(self, **marker: object):
+        mujoco.mjv_initGeom(
+            mujoco.MjvGeom(),
+            marker["type"],
+            size=marker["size"],
+            pos=marker["pos"],
+            mat=marker["mat"],
+            rgba=marker["rgba"],
+        )
+        self._markers.append(marker)
+
+
+@pytest.mark.unit
+def test_draw_boxes_draws_tunnel_panels_as_long_as_they_fit():
+    path = straight_path(length=10.0, n_points=101)
+    panels = tunnel_panels(
+        np.asarray(path.positions), np.asarray(path.tangents), np.full(101, 0.3), 5
+    )
+    viewer = _MarkerViewer(maxgeom=60)
+    sim = SimpleNamespace(viewer=SimpleNamespace(viewer=viewer), mj_model=SimpleNamespace(ngeom=10))
+    assert draw_boxes(sim, *panels, rgba=(0.3, 0.4, 0.9, 0.1)) == 50
+    assert len(viewer._markers) == 50
+
+
+@pytest.mark.unit
+def test_drawn_tunnel_end_is_the_gate_after_the_next_gate():
+    gate_progress = np.array([2.0, 5.0, 9.0])
+    assert drawn_tunnel_end(gate_progress, 1.0, 12.0, 2) == 5.0
+    assert drawn_tunnel_end(gate_progress, 3.0, 12.0, 2) == 9.0
+    assert drawn_tunnel_end(gate_progress, 3.0, 12.0, 1) == 5.0
+    # Fewer gates left than asked for: up to the path's end
+    assert drawn_tunnel_end(gate_progress, 6.0, 12.0, 2) == 12.0
+    assert drawn_tunnel_end(gate_progress, 10.0, 12.0, 2) == 12.0
+
+
+@pytest.mark.unit
+def test_corridor_objective_draws_the_tunnel_from_the_drone_to_the_gate_after_next():
+    config = SimpleNamespace(
+        sim=SimpleNamespace(drone="cf21B_500"), env=SimpleNamespace(sensor_range=0.7)
+    )
+    planner = SimpleNamespace(gate_progress=np.array([2.0, 5.0, 8.0]))
+    objective = CorridorObjective(config, planner, default_params())
+    objective.on_new_path(straight_path(length=10.0, n_points=1001))
+    viewer = _MarkerViewer(maxgeom=4000)
+    sim = SimpleNamespace(viewer=SimpleNamespace(viewer=viewer), mj_model=SimpleNamespace(ngeom=0))
+    objective.render(sim, progress=3.0)
+    # Gates ahead at 5 m and 8 m: 0.25 m segments from 3 m to 8 m, four walls each
+    assert len(viewer._markers) == 4 * 20
+    x = np.array([m["pos"][0] for m in viewer._markers])
+    assert x.min() == pytest.approx(3.125) and x.max() == pytest.approx(7.875)

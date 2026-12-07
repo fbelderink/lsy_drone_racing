@@ -14,6 +14,7 @@ from typing import Any, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
+import mujoco
 import numpy as np
 from crazyflow import Sim
 from crazyflow.sim import visualize
@@ -366,3 +367,33 @@ def speed_to_rgba(speed: NDArray, alpha: float = 1.0) -> NDArray:
     span = np.ptp(speed)
     s = (speed - speed.min()) / span if span > 0 else np.zeros_like(speed)
     return np.stack((s, 1 - np.abs(2 * s - 1), 1 - s, np.full_like(s, alpha)), axis=-1)
+
+
+def draw_boxes(
+    sim: Sim, pos: NDArray, mats: NDArray, sizes: NDArray, rgba: tuple[float, ...]
+) -> int:
+    """Draw boxes, as many as fit into the viewer's scene.
+
+    Args:
+        sim: The simulation whose viewer is drawn into.
+        pos: Box centers with shape (n, 3).
+        mats: Box orientations with shape (n, 3, 3).
+        sizes: Box half sizes along their axes with shape (n, 3).
+        rgba: Color of all boxes; alpha below 1 makes them transparent.
+
+    Returns:
+        The number of boxes drawn.
+    """
+    if sim.viewer is None:
+        return 0
+    n = max(0, min(len(pos), _free_geoms(sim)))
+    flat_mats = mats.reshape(-1, 9)  # MuJoCo takes rotation matrices as 9 row-major values
+    for i in range(n):
+        sim.viewer.viewer.add_marker(
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            pos=pos[i],
+            mat=flat_mats[i],
+            size=sizes[i],
+            rgba=np.asarray(rgba),
+        )
+    return n

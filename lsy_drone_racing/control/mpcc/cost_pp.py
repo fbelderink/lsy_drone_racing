@@ -20,21 +20,24 @@ from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from lsy_drone_racing.control.mpcc.config import weights_dict
 from lsy_drone_racing.control.mpcc.corridor import (
+    drawn_tunnel_end,
     tunnel_barrier,
     tunnel_frame,
     tunnel_half_width_profile,
+    tunnel_panels,
 )
 from lsy_drone_racing.control.mpcc.cost import ProgressLimits, contouring_errors
 from lsy_drone_racing.control.mpcc.mppi_mpcc import path_speed_profile
 from lsy_drone_racing.control.mpcc.path import path_lookup, profile_lookup
+from lsy_drone_racing.control.mppi.visualization import draw_boxes
 from lsy_drone_racing.control.utils.collision import GATE_INNER_HALF_WIDTH
 from lsy_drone_racing.control.utils.utils import drone_collision_radius
 
 if TYPE_CHECKING:
-    import numpy as np
     from crazyflow import Sim
     from jax import Array
     from numpy.typing import NDArray
@@ -61,6 +64,9 @@ V_STRAIGHT_MAX = 100.0
 GATE_PASS_MARGIN = 0.1
 
 # How far in meters beyond the sensor range around an unrevealed gate the drone already slows down
+PANEL_LENGTH = 0.25  # Length in meters of the boxes that draw the tunnel's walls along the path
+TUNNEL_RGBA = (0.35, 0.4, 0.95, 0.12)  # Transparent blue of the drawn tunnel
+N_DRAWN_GATES = 2  # The tunnel is drawn from the drone up to the gate after the next gate
 SLOW_MARGIN = 0.3
 
 
@@ -186,6 +192,10 @@ class CorridorObjective:
         self._path = None
         self._half_width = None
         self.speed_limit = None
+        self._show_corridor = params.visualization.corridor
+        self._panels = None  # Boxes that draw the tunnel, see `tunnel_panels`
+        self._panel_start = None  # Progress in meters where each segment's boxes start, (M,)
+        self._panel_length = 0.0  # Length in meters of the segments along the path
 
     cost_fn = staticmethod(mpcc_pp_cost)
 
@@ -203,6 +213,17 @@ class CorridorObjective:
         self.speed_limit = path_speed_profile(
             path, self._params.a_lat, self._params.a_brake, V_STRAIGHT_MAX
         )
+        if self._show_corridor:
+            grid_step = float(path.length) / (len(path.positions) - 1)
+            stride = max(1, round(PANEL_LENGTH / grid_step))
+            self._panels = tunnel_panels(
+                np.asarray(path.positions),
+                np.asarray(path.tangents),
+                np.asarray(self._half_width),
+                stride,
+            )
+            self._panel_length = stride * grid_step
+            self._panel_start = np.arange(len(self._panels[0]) // 4) * self._panel_length
 
     def cost_inputs(self, obs: dict[str, NDArray[np.floating]]) -> dict:
         """The weights, the tunnel's half-width and the gates for the slowdown."""
@@ -226,5 +247,24 @@ class CorridorObjective:
             return float("inf")
         return float(self._planner.gate_progress[n_passed]) + GATE_PASS_MARGIN
 
-    def render(self, sim: Sim):
-        """Nothing to draw beyond the path."""
+    def render(self, sim: Sim, progress: float):
+        """Draw the tunnel ahead of the drone as transparent walls, if `visualization.corridor`.
+
+        Only the part from the drone's progress up to the gate after the next gate is drawn.
+
+        Args:
+            sim: The simulation whose viewer is drawn into.
+            progress: The drone's measured progress along the path in meters.
+        """
+        if self._panels is None:
+            return
+        end = drawn_tunnel_end(
+            np.asarray(self._planner.gate_progress),
+            progress,
+            float(self._path.length),
+            N_DRAWN_GATES,
+        )
+        start = self._panel_start
+        shown = (start + self._panel_length > progress) & (start < end)
+        shown = np.tile(shown, 4)  # The boxes are ordered by wall, then by segment
+        draw_boxes(sim, *(a[shown] for a in self._panels), rgba=TUNNEL_RGBA)

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from lsy_drone_racing.control.mpcc.path import ArcLengthPath
 
 WORLD_UP = jnp.array([0.0, 0.0, 1.0])
+PANEL_THICKNESS = 0.002  # Half thickness in meters of the boxes that draw the tunnel's walls
 
 
 def tunnel_frame(tangent: Array) -> tuple[Array, Array]:
@@ -96,3 +97,63 @@ def tunnel_barrier(e_n: Array, e_b: Array, half_width: Array, alpha: float) -> A
     """
     walls = jnp.stack((half_width - e_n, half_width + e_n, half_width - e_b, half_width + e_b))
     return jnp.sum(jax.nn.softplus(-alpha * walls), axis=0)
+
+
+def tunnel_panels(
+    positions: NDArray[np.floating],
+    tangents: NDArray[np.floating],
+    half_width: NDArray[np.floating],
+    stride: int,
+) -> tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]]:
+    """Thin boxes that cover the four walls of the square tunnel, for drawing it.
+
+    The path is cut into segments of `stride` grid steps. Every segment gets one box per wall,
+    centered on the wall at the segment's midpoint and oriented along the tunnel's frame there.
+
+    Args:
+        positions: Path positions on its grid with shape (N, 3).
+        tangents: Unit path tangents with shape (N, 3).
+        half_width: Tunnel half-width in meters on the grid with shape (N,).
+        stride: Grid steps per segment.
+
+    Returns:
+        - Box centers with shape (4 M, 3), M = (N - 1) // stride segments.
+        - Box orientations, columns (t, n, b), with shape (4 M, 3, 3).
+        - Box half sizes along (t, n, b) with shape (4 M, 3).
+    """
+    start = np.arange(0, len(positions) - stride, stride)
+    end = start + stride
+    center = 0.5 * (positions[start] + positions[end])
+    seg_length = np.linalg.norm(positions[end] - positions[start], axis=-1)
+    tangent = tangents[start] + tangents[end]
+    tangent /= np.linalg.norm(tangent, axis=-1, keepdims=True)
+    n, b = (np.asarray(axis) for axis in tunnel_frame(jnp.asarray(tangent)))
+    w = 0.5 * (half_width[start] + half_width[end])
+    mats = np.stack((tangent, n, b), axis=-1)  # (M, 3, 3)
+
+    pos, sizes = [], []
+    thin = np.full_like(w, PANEL_THICKNESS)
+    for axis, wall_size in ((n, (thin, w)), (b, (w, thin))):
+        for sign in (1.0, -1.0):
+            pos.append(center + sign * w[:, None] * axis)
+            sizes.append(np.stack((0.5 * seg_length, *wall_size), axis=-1))
+    return np.concatenate(pos), np.tile(mats, (4, 1, 1)), np.concatenate(sizes)
+
+
+def drawn_tunnel_end(
+    gate_progress: NDArray[np.floating], progress: float, path_length: float, n_gates: int
+) -> float:
+    """Progress up to which the tunnel is drawn: the n-th gate ahead of the drone.
+
+    Args:
+        gate_progress: Progress in meters of the gate crossings, increasing, with shape (G,).
+        progress: The drone's progress in meters.
+        path_length: Length of the path in meters.
+        n_gates: Number of gates ahead to draw the tunnel through, 1 = only up to the next gate.
+
+    Returns:
+        The progress in meters of the n-th gate ahead, or the path's end if there are fewer gates
+        left.
+    """
+    last = int(np.searchsorted(gate_progress, progress)) + n_gates - 1
+    return float(gate_progress[last]) if last < len(gate_progress) else path_length
