@@ -7,24 +7,32 @@ parameter overrides (`config.controller.params`), and the controller's current v
 For MPCC++, two search variables are speeds instead of weights: the preferred progress speed
 mu / (2 r_v_theta) and the preferred progress speed near an unrevealed gate, since the weights
 themselves are tightly coupled to mu.
+
+A search can start from another point than the controller's parameter file, see
+`SearchSpace.with_start`. Its candidates are still complete overrides of the controller's file.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import default_params as pp_default_params
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline import (
+    PARAMS_FILE as PP_SPLINE_PARAMS_FILE,
+)
+from lsy_drone_racing.control.mpcc.config import MPCCPPParams, load_params
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+    from pathlib import Path
 
     from numpy.typing import NDArray
-
-    from lsy_drone_racing.control.mpcc.config import MPCCPPParams
 
 
 @dataclass(frozen=True)
@@ -54,12 +62,15 @@ class SearchSpace:
         to_overrides: Converts the search variables to the controller's parameter overrides,
             which must be JSON-serializable.
         default_values: Returns the search variables of the controller's current defaults.
+        with_start: Builds the space for a search that starts from the parameters in a given file
+            instead of the controller's defaults; None if the space does not support it.
     """
 
     controller: str
     bounds: tuple[Bound, ...]
     to_overrides: Callable[[dict[str, float]], dict]
     default_values: Callable[[], dict[str, float]]
+    with_start: Callable[[Path], SearchSpace] | None = None
 
     @property
     def dim(self) -> int:
@@ -142,7 +153,11 @@ MPCC_PP_DIRECT = (
 )
 
 
-def mpcc_pp_overrides(values: dict[str, float]) -> dict:
+def mpcc_pp_overrides(
+    values: dict[str, float],
+    direct: Sequence[str] = MPCC_PP_DIRECT,
+    r_du_base: Sequence[float] = (1.0, 1.0, 1.0, 1.0),
+) -> dict:
     """Convert the MPCC++ search variables to overrides, see `mpcc/config.load_params`.
 
     The progress speed weights follow from the preferred speeds, which are where the progress
@@ -151,6 +166,8 @@ def mpcc_pp_overrides(values: dict[str, float]) -> dict:
 
     Args:
         values: The search variables by name.
+        direct: The search variables that are passed on unchanged.
+        r_du_base: Command change weights per channel that r_du_scale multiplies.
 
     Returns:
         The overrides by name, JSON-serializable.
@@ -159,9 +176,9 @@ def mpcc_pp_overrides(values: dict[str, float]) -> dict:
     r_v_theta = mu / (2 * values["v_pref"])
     # No extra weight if the slow speed is above the preferred speed
     r_v_theta_unrevealed = max(0.0, mu / (2 * values["v_slow"]) - r_v_theta)
-    overrides = {name: values[name] for name in MPCC_PP_DIRECT}
+    overrides = {name: values[name] for name in direct}
     overrides |= {
-        "r_du": [values["r_du_scale"]] * 4,
+        "r_du": [values["r_du_scale"] * float(base) for base in r_du_base],
         "mu": mu,
         "r_v_theta": r_v_theta,
         "r_v_theta_unrevealed": r_v_theta_unrevealed,
@@ -209,6 +226,87 @@ def mpcc_pp_default_values(params: MPCCPPParams | None = None) -> dict[str, floa
 MPCC_PP_SPACE = SearchSpace(
     "attitude_mppi_mpcc_pp.py", MPCC_PP_BOUNDS, mpcc_pp_overrides, mpcc_pp_default_values
 )
+
+# Ranges that differ from MPCC++'s for the spline MPCC++, which starts from wider command noise
+PP_SPLINE_RANGES = {
+    "sigma_roll_pitch": (0.15, 1.0),  # The roll and pitch commands are limited to +-1 rad
+    "sigma_thrust": (0.05, 0.4),
+    "target_ess": (0.01, 0.15),
+}
+# The MPCC++ variables without the horizon, which is fixed. r_du_scale is a factor on the start's
+# command change weights, whose channels differ.
+PP_SPLINE_BOUNDS = tuple(
+    Bound(bound.name, *PP_SPLINE_RANGES[bound.name], bound.log)
+    if bound.name in PP_SPLINE_RANGES
+    else bound
+    for bound in MPCC_PP_BOUNDS
+    if bound.name != "horizon"
+)
+PP_SPLINE_DIRECT = tuple(name for name in MPCC_PP_DIRECT if name != "horizon")
+
+
+def pp_spline_space(start_file: Path = PP_SPLINE_PARAMS_FILE) -> SearchSpace:
+    """Search space of the spline MPCC++, starting from the parameters in a file.
+
+    The start's values of the search variables are the search's defaults, and its command change
+    weights are the base that r_du_scale multiplies. All other parameters of the start file must
+    equal those of the controller's file, since the candidates override only the search variables.
+
+    Args:
+        start_file: Parameter file to start from, the controller's own by default.
+
+    Returns:
+        The search space.
+
+    Raises:
+        ValueError: If the start file differs from the controller's file in a parameter that is not
+            searched.
+    """
+    start = load_params(MPCCPPParams, start_file)
+    r_du_base = tuple(start.weights.r_du)
+
+    def to_overrides(values: dict[str, float]) -> dict:
+        return mpcc_pp_overrides(values, PP_SPLINE_DIRECT, r_du_base)
+
+    def default_values() -> dict[str, float]:
+        values = mpcc_pp_default_values(start)
+        del values["horizon"]
+        return values | {"r_du_scale": 1.0}
+
+    space = SearchSpace(
+        "attitude_mppi_mpcc_pp_spline.py",
+        PP_SPLINE_BOUNDS,
+        to_overrides,
+        default_values,
+        with_start=pp_spline_space,
+    )
+    reproduced = load_params(MPCCPPParams, PP_SPLINE_PARAMS_FILE, to_overrides(default_values()))
+    if not same_values(dataclasses.asdict(reproduced), dataclasses.asdict(start)):
+        raise ValueError(
+            f"{start_file} differs from {PP_SPLINE_PARAMS_FILE} in parameters that are not searched"
+        )
+    return space
+
+
+def same_values(a: Any, b: Any, rel_tol: float = 1e-9) -> bool:
+    """Whether two nested structures of dicts, lists and values are equal, floats up to rel_tol.
+
+    Args:
+        a: The first structure.
+        b: The second structure.
+        rel_tol: Relative tolerance of floats, for values that went through a conversion.
+
+    Returns:
+        True if both have the same structure and values.
+    """
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same_values(a[k], b[k], rel_tol) for k in a)
+    if isinstance(a, list | tuple) and isinstance(b, list | tuple):
+        return len(a) == len(b) and all(same_values(x, y, rel_tol) for x, y in zip(a, b))
+    if isinstance(a, float) or isinstance(b, float):
+        return math.isclose(a, b, rel_tol=rel_tol)
+    return a == b
+
 
 MPCC_PMM_BOUNDS = (
     Bound("q_nom", 30.0, 1000.0, log=True),  # Contour weight away from gates
@@ -281,4 +379,4 @@ MPCC_PMM_SPACE = SearchSpace(
     "attitude_mppi_mpcc_pmm.py", MPCC_PMM_BOUNDS, mpcc_pmm_overrides, mpcc_pmm_default_values
 )
 
-SEARCH_SPACES = {"pp": MPCC_PP_SPACE, "pmm": MPCC_PMM_SPACE}
+SEARCH_SPACES = {"pp": MPCC_PP_SPACE, "pmm": MPCC_PMM_SPACE, "pp_spline": pp_spline_space()}

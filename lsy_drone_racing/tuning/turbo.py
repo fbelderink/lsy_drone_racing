@@ -217,10 +217,12 @@ def next_batch(
     x_default: torch.Tensor,
     length: float = TurboState.length,
     length_min: float = TurboState.length_min,
+    design_seed: int = 0,
 ) -> tuple[torch.Tensor, int, TurboState | None]:
     """Choose the next candidates from the evaluations so far, which allows resuming a search.
 
-    Every run starts with an initial design of n_init Sobol points, seeded with the run's index; the
+    Every run starts with an initial design of n_init Sobol points, seeded with the run's index plus
+    design_seed; the
     first run's design starts with x_default. After the design, TuRBO proposes the candidates. A
     restart starts a new run, whose model ignores the earlier runs.
 
@@ -232,6 +234,8 @@ def next_batch(
         x_default: Point in the unit cube of the controller's defaults with shape (dim,).
         length: Side length of every run's first trust region, see `TurboState`.
         length_min: Side length below which a run restarts, see `TurboState`.
+        design_seed: Offset of the initial designs' seeds, so that parallel searches with the same
+            settings start from different points.
 
     Returns:
         - The candidates with shape (<= batch_size, dim). Fewer at the end of the initial design.
@@ -246,7 +250,7 @@ def next_batch(
     run_history = [evaluation for evaluation in history if evaluation.run == run]
 
     if len(run_history) < n_init:
-        design = initial_design(dim, n_init, seed=run)
+        design = initial_design(dim, n_init, seed=design_seed + run)
         if run == 0:
             design[0] = x_default
         return design[len(run_history) : len(run_history) + batch_size], run, None

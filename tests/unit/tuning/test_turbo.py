@@ -148,3 +148,14 @@ def test_next_batch_starts_trust_region_with_given_lengths():
     )
     assert state.length == 1.6
     assert state.length_min == 0.05
+
+
+@pytest.mark.unit
+def test_next_batch_design_seed_shifts_the_initial_designs():
+    x_default = torch.tensor([0.25, 0.25], dtype=torch.float64)
+    x_0, _, _ = next_batch([], DIM, n_init=5, batch_size=3, x_default=x_default)
+    x_7, _, _ = next_batch([], DIM, n_init=5, batch_size=3, x_default=x_default, design_seed=7)
+    # Both start with the defaults, then follow different designs
+    torch.testing.assert_close(x_7[0], x_default)
+    torch.testing.assert_close(x_7[1:], initial_design(DIM, 5, seed=7)[1:3])
+    assert not torch.allclose(x_0[1:], x_7[1:])

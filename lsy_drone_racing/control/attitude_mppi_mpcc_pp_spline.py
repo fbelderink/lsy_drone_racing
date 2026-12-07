@@ -1,9 +1,8 @@
 """MPCC++ on the team's spline path: `AttitudeMPPIMPCCPP` with `SplinePlanner` as its planner.
 
 The tunnel surrounds the path of `planner/high_level_planner.SplinePlanner` (the planner of
-`attitude_mppi.py`) instead of the centerline of `planner/centerline.py`. All other parts and the
-parameters are those of MPCC++ (`config/controllers/attitude_mppi_mpcc_pp.toml`), which were tuned
-with the centerline.
+`attitude_mppi.py`) instead of the centerline of `planner/centerline.py`. All other parts are those
+of MPCC++; the parameters are in `config/controllers/attitude_mppi_mpcc_pp_spline.toml`.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import AttitudeMPPIMPCCPP
+from lsy_drone_racing.control.mpcc.config import CONFIG_DIR
 from lsy_drone_racing.control.planner.high_level_planner import SplinePlanner
 
 if TYPE_CHECKING:
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from lsy_drone_racing.control.planner.reference import ProgressReference
+
+PARAMS_FILE = CONFIG_DIR / "attitude_mppi_mpcc_pp_spline.toml"  # The controller's parameters
 
 
 class SplineGatePlanner:
@@ -52,6 +54,8 @@ class SplineGatePlanner:
 
 class AttitudeMPPIMPCCPPSpline(AttitudeMPPIMPCCPP):
     """MPPI on the MPCC++ cost, following the path of `SplinePlanner`."""
+
+    PARAMS_FILE = PARAMS_FILE
 
     @staticmethod
     def make_planner(obs: dict[str, NDArray[np.floating]], config: dict) -> SplineGatePlanner:

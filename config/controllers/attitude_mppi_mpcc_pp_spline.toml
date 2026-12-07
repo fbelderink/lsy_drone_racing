@@ -1,9 +1,9 @@
-# Parameters of `lsy_drone_racing/control/attitude_mppi_mpcc_pp_spline_shared.py`: MPCC++ on the
-# path of `SplinePlanner` with the sampling of `attitude_mppi.py`. The schema with the meaning of
-# every parameter is `MPCCPPParams` in `lsy_drone_racing/control/mpcc/config.py`.
+# Parameters of `lsy_drone_racing/control/attitude_mppi_mpcc_pp_spline.py`: MPCC++ on the path of
+# `SplinePlanner`. The schema with the meaning of every parameter is `MPCCPPParams` in
+# `lsy_drone_racing/control/mpcc/config.py`. Search space for `scripts/tune_mpcc.py`: "pp_spline".
 #
-# Horizon, sample count, command noise and target_ess are copied from
-# `config/controllers/attitude_mppi.toml`. Of the MPCC++-only parameters, those that depend on the
+# Horizon, command noise and target_ess are copied from `config/controllers/attitude_mppi.toml`,
+# with 4096 instead of its 1024 samples. Of the MPCC++-only parameters, those that depend on the
 # command noise are rescaled from `attitude_mppi_mpcc_pp.toml` by the noise ratio
 # k = (MPCC++ noise) / (attitude_mppi noise) per channel:
 # - r_du and q_rates_rp by k^2: they penalize command changes and roll and pitch rates, which grow
@@ -47,7 +47,7 @@ w_crash = 10408.93495794109  # tuned
 w_gate_pass = 12.94685531112383  # tuned
 
 [sampling]
-n_samples = 1024  # attitude_mppi
+n_samples = 4096
 sigma_roll_pitch = 0.9  # attitude_mppi
 sigma_thrust = 0.3  # attitude_mppi
 sigma_dv_theta = 5.446848314499215  # rescaled by 1 / k of roll and pitch

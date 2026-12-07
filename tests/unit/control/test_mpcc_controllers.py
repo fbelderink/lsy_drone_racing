@@ -6,9 +6,6 @@ import pytest
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import AttitudeMPPIMPCCPMM
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import AttitudeMPPIMPCCPP
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline import AttitudeMPPIMPCCPPSpline
-from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_shared import (
-    AttitudeMPPIMPCCPPSplineShared,
-)
 from lsy_drone_racing.control.planner.pmm import PMM_CLI_PATH
 from lsy_drone_racing.utils import load_config
 
@@ -40,13 +37,7 @@ def real_track_obs() -> dict:
 @pytest.mark.integration
 @pytest.mark.skipif(not PMM_CLI_PATH.is_file(), reason="pmm_cli is not built")
 @pytest.mark.parametrize(
-    "controller_cls",
-    [
-        AttitudeMPPIMPCCPMM,
-        AttitudeMPPIMPCCPP,
-        AttitudeMPPIMPCCPPSpline,
-        AttitudeMPPIMPCCPPSplineShared,
-    ],
+    "controller_cls", [AttitudeMPPIMPCCPMM, AttitudeMPPIMPCCPP, AttitudeMPPIMPCCPPSpline]
 )
 def test_controller_computes_a_finite_command_on_the_real_track(controller_cls: type):
     # Builds the controller, which compiles and runs the MPPI update once, and steps it once
