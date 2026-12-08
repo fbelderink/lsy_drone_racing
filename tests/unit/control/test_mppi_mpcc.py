@@ -157,6 +157,25 @@ def test_collision_cost_peaks_at_contact_and_counts_crashed_steps():
     assert set(weights) == {f.name for f in dataclasses.fields(CollisionWeights)}
 
 
+@pytest.mark.unit
+def test_rollout_pos_limits_ignore_the_floor_until_takeoff():
+    mpcc = MPPIMPCC.__new__(MPPIMPCC)
+    mpcc._pos_limits = LIMITS
+    mpcc._ground_pos_limits = LIMITS.at[0, 2].set(-jnp.inf)
+    mpcc._takeoff_height = 0.06
+    mpcc._airborne = False
+    for z, floor in (
+        (0.01, -jnp.inf),
+        (0.05, -jnp.inf),
+        (0.07, LIMITS[0, 2]),
+        (0.01, LIMITS[0, 2]),
+    ):
+        mpcc._update_airborne({"pos": np.array([0.0, 0.0, z])})
+        limits = mpcc._rollout_pos_limits()
+        assert limits[0, 2] == floor
+        np.testing.assert_array_equal(limits[1], LIMITS[1])
+
+
 def controller_after_replan(starts_at_drone: bool, vel: list[float]) -> MPPIMPCC:
     """MPPIMPCC state right after switching to a path along the x-axis that starts at x = 1."""
     old = reference_from_path(np.array([[0.0, 0.0, 1.0], [2.0, 0.0, 1.0]]))

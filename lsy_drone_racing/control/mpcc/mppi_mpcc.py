@@ -90,6 +90,11 @@ OBSTACLE_CRASH_MARGIN = 0.02
 # prediction error otherwise carries the drone past them in tight turns next to the limits. The
 # floor keeps no margin, since the drone starts on it.
 POS_LIMIT_MARGIN = 0.05
+# Height in meters above its start at which the drone counts as airborne. Until then the floor
+# carries the drone, which the model does not know: with the thrust still building up, every rollout
+# sinks below the floor, counts as crashed and earns no progress, so the drone waits on the ground.
+# The rollouts' crash check therefore ignores the floor until takeoff.
+TAKEOFF_CLIMB = 0.05
 # Number of upcoming gates of the sequence whose missed crossings count as crashes, see
 # `missed_gate_mask`. The horizon can reach the gate after the next one, e.g. between stacked gates.
 N_CHECKED_GATES = 2
@@ -755,6 +760,9 @@ class MPPIMPCC:
                 np.asarray(limits.pos_limit_high) - POS_LIMIT_MARGIN,
             ]
         )
+        self._ground_pos_limits = self._pos_limits.at[0, 2].set(-jnp.inf)
+        self._takeoff_height = float(obs["pos"][2]) + TAKEOFF_CLIMB
+        self._airborne = False
         self._drone_radius = jnp.float32(drone_collision_radius(config.sim.drone))
         self._gate_margin = jnp.float32(gate_margin)
         self._carry_window = carry_window
@@ -834,7 +842,7 @@ class MPPIMPCC:
                 np.where(obs["obstacles_visited"], 0.0, self._obstacle_uncertainty),
                 dtype=jnp.float32,
             ),
-            self._pos_limits,
+            self._rollout_pos_limits(),
             self._drone_radius,
             self._gate_margin,
             self._obstacle_radius,
@@ -851,6 +859,14 @@ class MPPIMPCC:
             next_gates=gates,
             next_gates_active=gates_active,
         )
+
+    def _update_airborne(self, obs: dict[str, NDArray[np.floating]]):
+        """Mark the drone airborne once it is TAKEOFF_CLIMB above its start; it stays airborne."""
+        self._airborne = self._airborne or float(obs["pos"][2]) > self._takeoff_height
+
+    def _rollout_pos_limits(self) -> Array:
+        """Position limits of the rollouts' crash check, without the floor before takeoff."""
+        return self._pos_limits if self._airborne else self._ground_pos_limits
 
     def _replace_path(self, obs: dict[str, NDArray[np.floating]], reference: ProgressReference):
         """Switch to the planner's new path and move the progress states onto it.
@@ -888,6 +904,7 @@ class MPPIMPCC:
         reference, changed = self._planner.plan(obs)
         if changed:
             self._replace_path(obs, reference)
+        self._update_airborne(obs)
 
         # Measure the progress near the one predicted by the last plan
         theta0 = closest_progress(
