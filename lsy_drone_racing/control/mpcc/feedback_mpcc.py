@@ -552,7 +552,8 @@ def feedback_mpcc_update(
         n_samples: Number of samples.
         sigma: Offset noise per channel with shape (4,) on steps of one control period.
         sigma_dt_exponent: See `FeedbackMPCCPPParams.sigma_dt_exponent`.
-        sigma_dv_theta: Standard deviation of the progress acceleration noise in m/s^2.
+        sigma_dv_theta: Progress acceleration noise in m/s^2 on steps of one control period,
+            scaled like sigma on longer steps.
         delta_decay: Factor on the warm-started offsets.
         target_ess: Desired effective sample size as a fraction of n_samples.
         discount_tau: Time constant of the cost's discount in seconds.
@@ -574,7 +575,12 @@ def feedback_mpcc_update(
     D_nom = delta_decay * resample_actions(D_nom, dts_prev, grid.dts, dt, hold_last=False)
     dv_column = resample_actions(dv_theta_nom[:, None], dts_prev, grid.dts, dt, hold_last=False)
     dv_theta_nom = dv_column[:, 0]
-    sigma_steps = sigma * (dt / grid.dts[:, None]) ** sigma_dt_exponent
+    # Longer steps get less noise, on the offsets and the progress accelerations alike: a
+    # progress acceleration acts over the whole step, so on long steps the same noise would swing
+    # the progress speed far beyond what the drone can follow
+    step_scale = (dt / grid.dts) ** sigma_dt_exponent
+    sigma_steps = sigma * step_scale[:, None]
+    sigma_dv_steps = sigma_dv_theta * step_scale
 
     def sample_fn(key: Array, U_nom: Array) -> tuple[Array, Array, Array]:
         key_u, key_dv = jax.random.split(key)
@@ -588,7 +594,7 @@ def feedback_mpcc_update(
             near_fraction=0.0,
         )
         noise = jax.random.normal(key_dv, (n_samples, dv_theta_nom.shape[0]))
-        dv = jnp.clip(dv_theta_nom + sigma_dv_theta * noise, -limits.dv_max, limits.dv_max)
+        dv = jnp.clip(dv_theta_nom + sigma_dv_steps * noise, -limits.dv_max, limits.dv_max)
         return D, m, dv.at[0].set(dv_theta_nom)
 
     progress = {

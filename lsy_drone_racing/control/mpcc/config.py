@@ -296,8 +296,9 @@ class FeedbackMPCCPPParams(MPCCPPParams):
 
     Attributes:
         discount_tau: Time constant in seconds of the cost's discount exp(-t / discount_tau).
-        sigma_dt_exponent: The offset noise of a grid step of length dt is the sampling sigma
-            times (control period / dt) ** sigma_dt_exponent: longer steps get less noise.
+        sigma_dt_exponent: The offset and progress acceleration noise of a grid step of length dt
+            is the sampling sigma times (control period / dt) ** sigma_dt_exponent: longer steps
+            get less noise.
         delta_decay: Factor on the warm-started offsets.
         grid: The time grids.
         tracking: The tracking controller in the rollouts.
