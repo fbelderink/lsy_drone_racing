@@ -5,10 +5,11 @@ import pytest
 
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import default_params as pp_default_params
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp_feedback import PARAMS_FILE as PP_FEEDBACK_FILE
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     PARAMS_FILE as PP_SPLINE_FILE,
 )
-from lsy_drone_racing.control.mpcc.config import MPCCPPParams, load_params
+from lsy_drone_racing.control.mpcc.config import FeedbackMPCCPPParams, MPCCPPParams, load_params
 from lsy_drone_racing.tuning.search_space import (
     MPCC_PMM_SPACE,
     MPCC_PP_SPACE,
@@ -154,3 +155,29 @@ def test_pp_spline_start_must_not_change_unsearched_parameters(tmp_path: Path):
     start_file.write_text(text)
     with pytest.raises(ValueError, match="not searched"):
         pp_spline_space(start_file)
+
+
+@pytest.mark.unit
+def test_pp_feedback_defaults_reproduce_the_controllers_file():
+    space = SEARCH_SPACES["pp_feedback"]
+    names = [bound.name for bound in space.bounds]
+    assert "a_lat" not in names and "a_brake" not in names and "horizon" not in names
+    params = load_params(FeedbackMPCCPPParams, PP_FEEDBACK_FILE)
+    overrides = space.to_overrides(space.default_values())
+    reproduced = load_params(FeedbackMPCCPPParams, PP_FEEDBACK_FILE, overrides)
+    assert reproduced.tracking == params.tracking
+    assert reproduced.discount_tau == params.discount_tau
+    np.testing.assert_allclose(reproduced.weights.r_du, params.weights.r_du)
+    assert reproduced.weights.r_v_theta == pytest.approx(params.weights.r_v_theta)
+    assert reproduced.weights.r_v_theta_unrevealed == pytest.approx(
+        params.weights.r_v_theta_unrevealed
+    )
+
+
+@pytest.mark.unit
+def test_pp_feedback_gain_scales_multiply_the_files_gains():
+    space = SEARCH_SPACES["pp_feedback"]
+    params = load_params(FeedbackMPCCPPParams, PP_FEEDBACK_FILE)
+    overrides = space.to_overrides(space.default_values() | {"kp_scale": 2.0, "kd_scale": 0.5})
+    np.testing.assert_allclose(overrides["kp"], 2.0 * np.asarray(params.tracking.kp))
+    np.testing.assert_allclose(overrides["kd"], 0.5 * np.asarray(params.tracking.kd))

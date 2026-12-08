@@ -23,10 +23,13 @@ import numpy as np
 
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import default_params as pp_default_params
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp_feedback import (
+    PARAMS_FILE as PP_FEEDBACK_PARAMS_FILE,
+)
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     PARAMS_FILE as PP_SPLINE_PARAMS_FILE,
 )
-from lsy_drone_racing.control.mpcc.config import MPCCPPParams, load_params
+from lsy_drone_racing.control.mpcc.config import FeedbackMPCCPPParams, MPCCPPParams, load_params
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -288,6 +291,67 @@ def pp_spline_space(start_file: Path = PP_SPLINE_PARAMS_FILE) -> SearchSpace:
     return space
 
 
+# Ranges that differ from the spline MPCC++'s for MPCC++ with feedback sampling, whose noise is on
+# offsets from a tracking controller and shrinks on long grid steps
+PP_FEEDBACK_RANGES = {
+    "sigma_roll_pitch": (0.3, 1.0),
+    "sigma_thrust": (0.05, 0.5),
+    "sigma_dv_theta": (1.0, 15.0),
+    "target_ess": (0.005, 0.15),
+}
+# The spline MPCC++ variables without the curvature speed cap, which stays off, plus the discount
+# and the tracking controller. kp_scale and kd_scale multiply the start's gains.
+PP_FEEDBACK_BOUNDS = tuple(
+    Bound(bound.name, *PP_FEEDBACK_RANGES[bound.name], bound.log)
+    if bound.name in PP_FEEDBACK_RANGES
+    else bound
+    for bound in PP_SPLINE_BOUNDS
+    if bound.name not in ("a_lat", "a_brake")
+) + (
+    Bound("discount_tau", 0.2, 3.0, log=True),  # Time constant of the cost's discount in s
+    Bound("lookahead", 0.2, 1.0, log=False),  # Pursued point ahead of the progress in m
+    Bound("k_lag", 0.5, 6.0, log=True),  # Gain on the lag behind the progress in 1/s
+    Bound("kp_scale", 0.5, 2.0, log=True),  # Factor on the position gains
+    Bound("kd_scale", 0.5, 2.0, log=True),  # Factor on the velocity gains
+)
+PP_FEEDBACK_DIRECT = tuple(
+    name for name in PP_SPLINE_DIRECT if name not in ("a_lat", "a_brake")
+) + ("discount_tau", "lookahead", "k_lag")
+
+
+def pp_feedback_space() -> SearchSpace:
+    """Search space of MPCC++ with feedback sampling, starting from the controller's file.
+
+    Returns:
+        The search space.
+    """
+    start = load_params(FeedbackMPCCPPParams, PP_FEEDBACK_PARAMS_FILE)
+    r_du_base = tuple(start.weights.r_du)
+
+    def to_overrides(values: dict[str, float]) -> dict:
+        overrides = mpcc_pp_overrides(values, PP_FEEDBACK_DIRECT, r_du_base)
+        overrides["kp"] = [values["kp_scale"] * float(k) for k in start.tracking.kp]
+        overrides["kd"] = [values["kd_scale"] * float(k) for k in start.tracking.kd]
+        return overrides
+
+    def default_values() -> dict[str, float]:
+        values = mpcc_pp_default_values(start)
+        for name in ("horizon", "a_lat", "a_brake"):
+            del values[name]
+        return values | {
+            "r_du_scale": 1.0,
+            "discount_tau": start.discount_tau,
+            "lookahead": start.tracking.lookahead,
+            "k_lag": start.tracking.k_lag,
+            "kp_scale": 1.0,
+            "kd_scale": 1.0,
+        }
+
+    return SearchSpace(
+        "attitude_mppi_mpcc_pp_feedback.py", PP_FEEDBACK_BOUNDS, to_overrides, default_values
+    )
+
+
 def same_values(a: Any, b: Any, rel_tol: float = 1e-9) -> bool:
     """Whether two nested structures of dicts, lists and values are equal, floats up to rel_tol.
 
@@ -379,4 +443,9 @@ MPCC_PMM_SPACE = SearchSpace(
     "attitude_mppi_mpcc_pmm.py", MPCC_PMM_BOUNDS, mpcc_pmm_overrides, mpcc_pmm_default_values
 )
 
-SEARCH_SPACES = {"pp": MPCC_PP_SPACE, "pmm": MPCC_PMM_SPACE, "pp_spline": pp_spline_space()}
+SEARCH_SPACES = {
+    "pp": MPCC_PP_SPACE,
+    "pmm": MPCC_PMM_SPACE,
+    "pp_spline": pp_spline_space(),
+    "pp_feedback": pp_feedback_space(),
+}
