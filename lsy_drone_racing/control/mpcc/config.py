@@ -141,6 +141,17 @@ class VisualizationParams:
 
 
 @dataclass
+class CorridorVisualizationParams(VisualizationParams):
+    """What MPCC++ draws: `VisualizationParams` and its tunnel.
+
+    Attributes:
+        corridor: Whether to draw the tunnel around the path as transparent walls.
+    """
+
+    corridor: bool
+
+
+@dataclass
 class ContouringParams:
     """Parameters of an MPPI controller on the MPCC cost (`mppi_mpcc.ContouringObjective`).
 
@@ -164,6 +175,67 @@ class ContouringParams:
     collision: CollisionWeights
     sampling: SamplingParams
     visualization: VisualizationParams
+
+
+@dataclass
+class MPCCPPWeights:
+    """Weights of the MPCC++ cost of `mpcc/cost_pp.py`.
+
+    Attributes:
+        q_lag: Lag weight.
+        q_contour_h: Contour weight along the tunnel's horizontal axis.
+        q_contour_v: Contour weight along the tunnel's upward axis.
+        q_rates_rp: Weight for the roll and pitch rates.
+        q_rates_yaw: Weight for the yaw rate.
+        r_du: Weights for the command changes per channel (roll, pitch, yaw, thrust).
+        r_v_theta: Weight for the squared progress speed. The preferred progress speed is
+            mu / (2 * r_v_theta).
+        r_v_theta_unrevealed: Additional weight for the squared progress speed near a gate whose
+            pose is not revealed yet, see `cost_pp.progress_speed_weight`.
+        slow_sigma: Distance in meters over which the additional weight fades in.
+        mu: Reward for progress speed.
+        w_tunnel: Weight of the tunnel barrier.
+        alpha: Slope of the tunnel barrier in 1/m.
+    """
+
+    q_lag: float
+    q_contour_h: float
+    q_contour_v: float
+    q_rates_rp: float
+    q_rates_yaw: float
+    r_du: list[float]
+    r_v_theta: float
+    r_v_theta_unrevealed: float
+    slow_sigma: float
+    mu: float
+    w_tunnel: float
+    alpha: float
+
+
+@dataclass
+class MPCCPPParams:
+    """Parameters of the MPCC++ controller (`cost_pp.CorridorObjective`).
+
+    Attributes:
+        horizon: Number of planning steps of length 1 / env.freq.
+        tunnel_w_nominal: Tunnel half-width in meters away from gates.
+        a_lat: Sideways acceleration in m/s^2 of the progress speed profile in turns, see
+            `mpcc/path.speed_profile`.
+        a_brake: Deceleration in m/s^2 of the progress speed profile before turns.
+        weights: Weights of the MPCC++ cost.
+        collision: Obstacle and crash cost weights.
+        sampling: Number of samples and noise levels of the MPPI update.
+        visualization: What is drawn when rendering.
+    """
+
+    horizon: int
+    tunnel_w_nominal: float
+    a_lat: float
+    a_brake: float
+    weights: MPCCPPWeights
+    collision: CollisionWeights
+    sampling: SamplingParams
+    visualization: CorridorVisualizationParams
 
 
 def weights_dict(weights: Any) -> dict:
