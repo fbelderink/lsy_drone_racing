@@ -46,7 +46,7 @@ class SplineGatePlanner:
             The current path and whether it differs from the path of the previous call.
         """
         reference, changed = self._planner.plan(obs)
-        self.gate_progress = reference.gate_s
+        self.gate_progress = reference.s_gates
         return reference, changed
 
 

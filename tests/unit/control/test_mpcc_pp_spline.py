@@ -33,9 +33,9 @@ def test_gate_s_is_the_progress_at_the_gate_centers():
     reference = ProgressReference.initial_reference(
         np.array([-1.5, 1.0, 0.1]), GATES_POS, GATES_NORMALS
     )
-    np.testing.assert_allclose(reference(reference.gate_s), GATES_POS, atol=1e-6)
+    np.testing.assert_allclose(reference(reference.s_gates), GATES_POS, atol=1e-6)
     # Extra knots between the gates do not count as gates
-    s_extra = 0.5 * (reference.gate_s[0] + reference.gate_s[1])
+    s_extra = 0.5 * (reference.s_gates[0] + reference.s_gates[1])
     with_extra = reference.update_extras(
         np.array([s_extra]),
         reference(np.array([s_extra])) + [0.0, 0.0, 0.1],
@@ -43,7 +43,7 @@ def test_gate_s_is_the_progress_at_the_gate_centers():
         np.zeros((1, 3)),
     )
     assert len(with_extra.s_knots) == len(reference.s_knots) + 1
-    np.testing.assert_allclose(with_extra(with_extra.gate_s), GATES_POS, atol=1e-6)
+    np.testing.assert_allclose(with_extra(with_extra.s_gates), GATES_POS, atol=1e-6)
 
 
 @pytest.mark.unit
