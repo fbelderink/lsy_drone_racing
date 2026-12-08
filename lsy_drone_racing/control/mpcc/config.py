@@ -238,6 +238,78 @@ class MPCCPPParams:
     visualization: CorridorVisualizationParams
 
 
+@dataclass
+class GridParams:
+    """Non-uniform time grids of the feedback MPCC++ controller, see `mpcc/feedback_mpcc.py`.
+
+    As `[grid]` of `attitude_mppi.toml`: one grid per horizon length, and every step the shortest
+    horizon that reaches the gate `n_gates` ahead at `gate_speed`, plus `margin`.
+
+    Attributes:
+        n_fine: Number of leading steps with the control period, see `geometric_steps`.
+        min_length: Shortest horizon in seconds.
+        max_length: Longest horizon in seconds.
+        n_lengths: Number of prepared horizon lengths between the two.
+        n_gates: The horizon reaches the n_gates-th gate ahead.
+        gate_speed: Speed in m/s assumed for reaching it.
+        margin: Time in seconds added to the time to reach it.
+        substep: Longest sub-step in seconds of the rollouts, at which the cost is evaluated.
+    """
+
+    n_fine: int
+    min_length: float
+    max_length: float
+    n_lengths: int
+    n_gates: int
+    gate_speed: float
+    margin: float
+    substep: float
+
+
+@dataclass
+class TrackingParams:
+    """Tracking controller inside the rollouts, see `mppi/feedback.tracking_action`.
+
+    Attributes:
+        kp: Position gains in 1/s^2 (x, y, z), across the path only.
+        kd: Velocity gains in 1/s (x, y, z).
+        lookahead: Distance in meters of the pursued path point ahead of the rollout's progress.
+        k_lag: Gain in 1/s on the drone's lag behind the progress, added to the speed reference.
+            Without it, drag leaves the drone ever further behind the progress.
+        max_tilt: Largest tilt of the thrust direction in rad.
+        min_thrust_acc: Smallest vertical acceleration of the thrust in m/s^2.
+    """
+
+    kp: list[float]
+    kd: list[float]
+    lookahead: float
+    k_lag: float
+    max_tilt: float
+    min_thrust_acc: float
+
+
+@dataclass
+class FeedbackMPCCPPParams(MPCCPPParams):
+    """Parameters of MPCC++ with feedback sampling (`mpcc/feedback_mpcc.py`).
+
+    `horizon` is the number of grid steps, which span 1 / env.freq to the grid's length.
+
+    Attributes:
+        discount_tau: Time constant in seconds of the cost's discount exp(-t / discount_tau).
+        sigma_dt_exponent: The offset noise of a grid step of length dt is the sampling sigma
+            times (control period / dt) ** sigma_dt_exponent: longer steps get less noise.
+        delta_decay: Factor on the warm-started offsets.
+        grid: The time grids.
+        tracking: The tracking controller in the rollouts.
+    """
+
+    discount_tau: float
+    sigma_dt_exponent: float
+    delta_decay: float
+    grid: GridParams
+    tracking: TrackingParams
+
+
 def weights_dict(weights: Any) -> dict:
     """Cost weights as the dict that the jitted costs take.
 

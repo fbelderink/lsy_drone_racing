@@ -59,6 +59,7 @@ class AttitudeMPPIMPCCPP(Controller):
     """MPPI on the MPCC++ cost, following the centerline of `CenterlinePlanner`."""
 
     PARAMS_FILE: Path = PARAMS_FILE  # The parameter file, which subclasses may replace
+    PARAMS_SCHEMA: type[MPCCPPParams] = MPCCPPParams  # Its schema, which subclasses may extend
 
     def __init__(self, obs: dict[str, NDArray[np.floating]], info: dict, config: dict):
         """Initialize the controller.
@@ -71,9 +72,30 @@ class AttitudeMPPIMPCCPP(Controller):
                 memory.
         """
         super().__init__(obs, info, config)
-        params = load_params(MPCCPPParams, self.PARAMS_FILE, config.controller.get("params", {}))
+        overrides = config.controller.get("params", {})
+        params = load_params(self.PARAMS_SCHEMA, self.PARAMS_FILE, overrides)
         planner = self.make_planner(obs, config)
-        self._mpcc = MPPIMPCC(
+        self._mpcc = self.make_mpcc(obs, config, planner, params)
+
+    @staticmethod
+    def make_mpcc(
+        obs: dict[str, NDArray[np.floating]],
+        config: dict,
+        planner: GatePathPlanner,
+        params: MPCCPPParams,
+    ) -> MPPIMPCC:
+        """Create the MPPI optimizer on the MPCC++ objective: `MPPIMPCC`.
+
+        Args:
+            obs: The initial observation of the environment's state.
+            config: The race configuration.
+            planner: Planner of the path that the tunnel surrounds.
+            params: The controller's parameters.
+
+        Returns:
+            The optimizer.
+        """
+        return MPPIMPCC(
             obs,
             config,
             planner,

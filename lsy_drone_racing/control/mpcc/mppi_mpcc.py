@@ -272,6 +272,34 @@ def collision_cost(clearance: Array, crashed: Array, weights: dict) -> Array:
     return weights["w_obs"] * obstacle_cost + weights["w_crash"] * jnp.sum(crashed)
 
 
+def progress_speed_cap(
+    theta: Array,
+    path: ArcLengthPath,
+    speed_limit: Array,
+    gates: Array,
+    gates_revealed: Array,
+    limits: ProgressLimits,
+) -> Array:
+    """Largest progress speed in m/s at a progress, see `progress_rollout`.
+
+    Args:
+        theta: Progress in meters.
+        path: The path to follow.
+        speed_limit: Speed profile of the path in m/s on its grid, see `speed_profile`.
+        gates: Position and normal vector of every gate with shape (n_gates, 6).
+        gates_revealed: Whether each gate's true pose is known, with shape (n_gates,).
+        limits: Limits of the progress states.
+
+    Returns:
+        The speed limit, a scalar.
+    """
+    path_xy = path_lookup(path, theta)[0][:2]
+    gate_xy_distance = jnp.linalg.norm(gates[:, :2] - path_xy, axis=-1)
+    near_unrevealed = jnp.any((gate_xy_distance < SLOW_RADIUS) & ~gates_revealed)
+    v_theta_max = jnp.where(near_unrevealed, limits.v_slow, limits.v_max)
+    return jnp.minimum(v_theta_max, profile_lookup(speed_limit, path.length, theta))
+
+
 def progress_rollout(
     theta0: Array,
     v_theta0: Array,
@@ -306,11 +334,7 @@ def progress_rollout(
     """
 
     def step_fn(carry: tuple[Array, Array], dv: Array) -> tuple[tuple, tuple]:
-        path_xy = path_lookup(path, carry[0])[0][:2]
-        gate_xy_distance = jnp.linalg.norm(gates[:, :2] - path_xy, axis=-1)
-        near_unrevealed = jnp.any((gate_xy_distance < SLOW_RADIUS) & ~gates_revealed)
-        v_theta_max = jnp.where(near_unrevealed, limits.v_slow, limits.v_max)
-        v_theta_max = jnp.minimum(v_theta_max, profile_lookup(speed_limit, path.length, carry[0]))
+        v_theta_max = progress_speed_cap(carry[0], path, speed_limit, gates, gates_revealed, limits)
         theta_next, v_theta_next = progress_step(*carry, dv, dt, path.length, v_theta_max)
         return (theta_next, v_theta_next), (theta_next, v_theta_next)
 
@@ -925,6 +949,24 @@ class MPPIMPCC:
         )
 
         self._key, subkey = jax.random.split(self._key)
+        action = self._update_and_act(subkey, obs, theta0)
+        # Propagate the thrust estimate with the model's first-order lag over one step
+        self._thrust += float(self._disc.thrust_gain[0]) * (float(action[3]) - self._thrust)
+        return action
+
+    def _update_and_act(
+        self, key: Array, obs: dict[str, NDArray[np.floating]], theta0: float
+    ) -> NDArray[np.floating]:
+        """Run the MPPI update, keep its plan as the next warm start and return the action.
+
+        Args:
+            key: JAX PRNG key of this step.
+            obs: The current observation of the environment.
+            theta0: The drone's measured progress in meters.
+
+        Returns:
+            The command [roll, pitch, yaw, thrust] to apply now.
+        """
         (
             U_new,
             dv_theta_new,
@@ -936,7 +978,7 @@ class MPPIMPCC:
             vis_pos,
             vis_weights,
             mean_path,
-        ) = self._run_update(subkey, obs, theta0)
+        ) = self._run_update(key, obs, theta0)
         if self._render:
             self._planned_path.update(
                 self._reference, theta0, np.asarray(plan_path), np.asarray(theta_plan)
@@ -950,10 +992,7 @@ class MPPIMPCC:
         self._U_nom = jnp.concatenate((U_new[1:], U_new[-1:]))
         self._dv_theta_nom = jnp.concatenate((dv_theta_new[1:], dv_theta_new[-1:]))
         # Only the first input is applied, the rest is re-planned at the next step
-        action = np.asarray(U_new[0], dtype=np.float32)
-        # Propagate the thrust estimate with the model's first-order lag over one step
-        self._thrust += float(self._disc.thrust_gain[0]) * (float(action[3]) - self._thrust)
-        return action
+        return np.asarray(U_new[0], dtype=np.float32)
 
     def is_finished(self, obs: dict[str, NDArray[np.floating]]) -> bool:
         """Check whether the path's end is reached or all gates are passed.
