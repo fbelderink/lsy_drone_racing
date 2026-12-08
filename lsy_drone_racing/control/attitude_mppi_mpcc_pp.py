@@ -33,6 +33,7 @@ PARAMS_FILE = CONFIG_DIR / "attitude_mppi_mpcc_pp.toml"  # The controller's tune
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
 
     import numpy as np
     from crazyflow import Sim
@@ -57,6 +58,8 @@ def default_params(overrides: Mapping[str, Any] | None = None) -> MPCCPPParams:
 class AttitudeMPPIMPCCPP(Controller):
     """MPPI on the MPCC++ cost, following the centerline of `CenterlinePlanner`."""
 
+    PARAMS_FILE: Path = PARAMS_FILE  # The parameter file, which subclasses may replace
+
     def __init__(self, obs: dict[str, NDArray[np.floating]], info: dict, config: dict):
         """Initialize the controller.
 
@@ -68,7 +71,7 @@ class AttitudeMPPIMPCCPP(Controller):
                 memory.
         """
         super().__init__(obs, info, config)
-        params = default_params(config.controller.get("params", {}))
+        params = load_params(MPCCPPParams, self.PARAMS_FILE, config.controller.get("params", {}))
         planner = self.make_planner(obs, config)
         self._mpcc = MPPIMPCC(
             obs,
