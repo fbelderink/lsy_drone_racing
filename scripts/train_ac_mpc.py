@@ -4,8 +4,10 @@ Usage:
     XLA_PYTHON_CLIENT_PREALLOCATE=false pixi run -e gpu python scripts/train_ac_mpc.py \
         --mode mpc --out ~/ac_mpc_runs/mpc --hours 5
 
-Writes `metrics.jsonl` (one line per PPO update) and a checkpoint (`policy.msgpack`, `meta.json`)
-to `--out`. The learning rate decays linearly from the first to the last update of the budget.
+Writes `metrics.jsonl` (one line per PPO update) and the latest checkpoint (`policy.msgpack`,
+`meta.json`) to `--out`, and the policy with the best mean episode return over `BEST_WINDOW`
+updates to `--out/best`. The learning rate decays linearly from the first to the last update of
+the budget.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import json
 import logging
 import math
 import time
+from collections import deque
 from pathlib import Path
 
 import fire
@@ -30,6 +33,7 @@ from lsy_drone_racing.utils import load_config
 logger = logging.getLogger(__name__)
 REPO = Path(__file__).parents[1]
 INIT_LOG_STD = {"mpc": -1.2, "mlp": -0.5}  # Paper, Table II
+BEST_WINDOW = 20  # Updates over which the mean episode return of the best checkpoint is taken
 
 
 def episode_summary(metrics: dict[str, float], freq: int) -> dict[str, float]:
@@ -52,6 +56,7 @@ def episode_summary(metrics: dict[str, float], freq: int) -> dict[str, float]:
         "mean_return": metrics["returns"] / n if n else math.nan,
         "crash_rate": metrics["crashed"] / n if n else math.nan,
         "miss_rate": metrics["missed"] / n if n else math.nan,
+        "idle_rate": metrics["idle"] / n if n else math.nan,
         "mean_gates": metrics["start_gates"] / n_start if n_start else math.nan,
         "finish_rate": finished / n_start if n_start else math.nan,
         "lap_time": metrics["start_finish_steps"] / finished / freq if finished else math.nan,
@@ -108,6 +113,8 @@ def main(
     state = ppo.init(jax.random.key(seed))
     last_checkpoint = start
     iteration = 0
+    recent_returns = deque(maxlen=BEST_WINDOW)  # Sums of returns and episode counts
+    best_return = -math.inf
     with (out_dir / "metrics.jsonl").open("a") as log:
         while (elapsed := time.monotonic() - start) < budget:
             frac = elapsed / budget
@@ -126,14 +133,15 @@ def main(
             log.write(json.dumps(row) + "\n")
             log.flush()
             logger.info(
-                "it %d  steps %.2e  %.0f s  return %.2f  crash %.2f  miss %.2f  gates %.2f  "
-                "finish %.3f  lap %.2f s  log_std %.2f  grad steps %.0f",
+                "it %d  steps %.2e  %.0f s  return %.2f  crash %.2f  miss %.2f  idle %.2f  "
+                "gates %.2f  finish %.3f  lap %.2f s  log_std %.2f  grad steps %.0f",
                 iteration,
                 env_steps,
                 row["elapsed"],
                 row["mean_return"],
                 row["crash_rate"],
                 row["miss_rate"],
+                row["idle_rate"],
                 row["mean_gates"],
                 row["finish_rate"],
                 row["lap_time"],
@@ -142,6 +150,18 @@ def main(
             )
             if not math.isfinite(metrics["value_loss"]):
                 raise FloatingPointError(f"Non-finite loss in iteration {iteration}")
+            recent_returns.append((metrics["returns"], metrics["count"]))
+            window_return = sum(r for r, _ in recent_returns) / max(
+                1.0, sum(c for _, c in recent_returns)
+            )
+            if len(recent_returns) == BEST_WINDOW and window_return > best_return:
+                best_return = window_return
+                best_meta = meta | {
+                    "iteration": iteration,
+                    "env_steps": env_steps,
+                    "window_return": window_return,
+                }
+                checkpoint.save(out_dir / "best", state.params, state.obs_stats, best_meta)
             if time.monotonic() - last_checkpoint > 60 * checkpoint_minutes:
                 meta |= {"iteration": iteration, "env_steps": env_steps}
                 checkpoint.save(out_dir, state.params, state.obs_stats, meta)

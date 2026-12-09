@@ -47,11 +47,19 @@ from lsy_drone_racing.control.ac_mpc.observation import (
     rpy_rates,
     target_gates,
 )
-from lsy_drone_racing.control.ac_mpc.ppo import RunningStats, Transition, bounded_log_std, gae
+from lsy_drone_racing.control.ac_mpc.ppo import (
+    RunningStats,
+    Transition,
+    approx_kl,
+    bounded_log_std,
+    gae,
+    gaussian_log_prob,
+)
 from lsy_drone_racing.control.ac_mpc.reward import (
     CRASH_REWARD,
     GATE_REWARD,
     MISS_REWARD,
+    PROGRESS_COEF,
     Events,
     plane_crossing,
     step_reward,
@@ -351,13 +359,14 @@ def test_step_reward_cases() -> None:
     ang_vel = jnp.array([0.0, 0.0, 1.0])
     no = jnp.asarray(False)
     yes = jnp.asarray(True)
-    dense = step_reward(prev, pos, target, ang_vel, Events(no, no, no, no))
-    np.testing.assert_allclose(dense, 0.1 - 0.01, atol=1e-6)
-    assert step_reward(prev, pos, target, ang_vel, Events(no, no, yes, no)) == CRASH_REWARD
-    assert step_reward(prev, pos, target, ang_vel, Events(no, no, no, yes)) == MISS_REWARD
-    assert step_reward(prev, pos, target, ang_vel, Events(yes, no, no, no)) == GATE_REWARD
+    dense = step_reward(prev, pos, target, ang_vel, Events(no, no, no, no, no))
+    np.testing.assert_allclose(dense, PROGRESS_COEF * 0.1 - 0.01, atol=1e-6)
+    assert step_reward(prev, pos, target, ang_vel, Events(no, no, yes, no, no)) == CRASH_REWARD
+    assert step_reward(prev, pos, target, ang_vel, Events(no, no, no, yes, no)) == MISS_REWARD
+    assert step_reward(prev, pos, target, ang_vel, Events(no, no, no, no, yes)) == CRASH_REWARD
+    assert step_reward(prev, pos, target, ang_vel, Events(yes, no, no, no, no)) == GATE_REWARD
     # A crash dominates everything else
-    assert step_reward(prev, pos, target, ang_vel, Events(yes, yes, yes, no)) == CRASH_REWARD
+    assert step_reward(prev, pos, target, ang_vel, Events(yes, yes, yes, no, no)) == CRASH_REWARD
 
 
 # region PPO
@@ -439,3 +448,16 @@ def test_hover_rotor_speed_carries_the_weight() -> None:
     np.testing.assert_allclose(
         thrust, float(p["mass"]) * -float(np.asarray(p["gravity_vec"])[-1]), rtol=1e-6
     )
+
+
+@pytest.mark.unit
+def test_approx_kl_matches_gaussian_kl() -> None:
+    """For many samples, the estimate approaches the exact KL of two Gaussians."""
+    old_mean, new_mean, std = 0.0, 0.3, 1.0
+    actions = jax.random.normal(jax.random.key(0), (200_000, 1)) * std + old_mean
+    log_std = jnp.zeros(1)
+    old = gaussian_log_prob(actions, jnp.full((1,), old_mean), log_std)
+    new = gaussian_log_prob(actions, jnp.full((1,), new_mean), log_std)
+    exact = (new_mean - old_mean) ** 2 / (2 * std**2)
+    np.testing.assert_allclose(approx_kl(new, old), exact, rtol=0.05)
+    np.testing.assert_allclose(approx_kl(old, old), 0.0, atol=1e-7)

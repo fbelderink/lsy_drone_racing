@@ -2,8 +2,9 @@
 
 `RaceCoreEnv` keeps its state in `EnvData`, and its `_step` and `_reset` are pure jit-compiled
 functions of it. `TrainEnv` wraps them into pure functions as well, so a whole rollout can run in
-one `jax.lax.scan` on the GPU. Episodes end on a crash, a gate miss, the finish or the step limit,
-and the ended worlds are reset in the same step.
+one `jax.lax.scan` on the GPU. Episodes end on a crash, a gate miss, the finish, the step limit or,
+for episodes from the track's start, when the drone has not taken off within `TAKEOFF_STEPS`. The
+ended worlds are reset in the same step.
 
 To explore beyond the first gate, a share of the episodes starts mid-track (Song et al., IROS
 2021): in the air before a random gate of the sequence, with the gates before it counted as passed.
@@ -42,6 +43,10 @@ START_SPEED = (0.0, 2.0)  # Speed of a mid-track start towards its gate (m/s)
 # Mid-track starts stay this far inside the env's hard-coded xy position limits (+-3 m), where the
 # drone would be disabled; starts that would lie beyond are moved closer to their gate (m).
 START_XY_LIMIT = 2.8
+# An episode from the track's start ends as idle (penalized like a crash) if the drone is still
+# below this height after this many steps: otherwise staying on the ground is a safe local optimum.
+TAKEOFF_STEPS = 50
+TAKEOFF_HEIGHT = 0.2  # m
 
 
 class EnvState(NamedTuple):
@@ -58,6 +63,7 @@ class StepInfo(NamedTuple):
     finished: Array
     crashed: Array
     missed: Array
+    idle: Array
     truncated: Array
     gates_passed: Array  # Gates passed in the episode so far (before a reset)
     steps: Array  # Steps of the episode so far (before a reset)
@@ -270,16 +276,23 @@ class TrainEnv:
         crashed = terminated[:, 0] & ~finished
         crossed, radius = jax.vmap(plane_crossing)(prev_pos, after["pos"], target_pos, target_rot)
         missed = crossed & (radius < MISS_RADIUS) & ~passed & ~crashed
-        events = Events(passed=passed, finished=finished, crashed=crashed, missed=missed)
+        idle = (
+            state.from_start
+            & (data.steps == TAKEOFF_STEPS)
+            & (after["pos"][:, 2] < TAKEOFF_HEIGHT)
+            & ~crashed
+        )
+        events = Events(passed=passed, finished=finished, crashed=crashed, missed=missed, idle=idle)
         reward = jax.vmap(step_reward)(prev_pos, after["pos"], target_pos, after["ang_vel"], events)
         truncated = data.steps >= MAX_EPISODE_STEPS
-        done = crashed | finished | missed | truncated
+        done = crashed | finished | missed | idle | truncated
         info = StepInfo(
             done=done,
             finished=finished,
             crashed=crashed,
             missed=missed,
-            truncated=truncated & ~(crashed | finished | missed),
+            idle=idle,
+            truncated=truncated & ~(crashed | finished | missed | idle),
             gates_passed=n_after,
             steps=data.steps,
             from_start=state.from_start,

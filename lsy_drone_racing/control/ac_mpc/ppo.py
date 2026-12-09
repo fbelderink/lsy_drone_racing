@@ -8,7 +8,7 @@ at every env step. Episodes that hit the step limit are treated as terminal (no 
 Two additions to the paper's settings keep the training from stalling: the log standard deviation
 has a lower bound, so that exploration does not die out before the first gates are found, and an
 update stops early once the policy moves too far from the one that collected the data (target KL,
-as in Stable-Baselines3).
+as in Stable-Baselines3, but a gradient step that overshoots is also undone).
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ class PPOConfig:
     max_grad_norm: float = 0.5
     init_log_std: float = -1.2
     min_log_std: float = -2.0  # Lower bound of the log standard deviation (not in the paper)
-    target_kl: float = 0.02  # Stop an update once the approximate KL exceeds 1.5x this
+    target_kl: float = 0.02  # Stop an update once the approximate KL would exceed 1.5x this
 
 
 class RunningStats(NamedTuple):
@@ -91,6 +91,7 @@ class Episodes(NamedTuple):
     returns: Array
     crashed: Array
     missed: Array
+    idle: Array
     truncated: Array
     start_count: Array  # Episodes that started at the track's start
     start_finished: Array
@@ -133,6 +134,22 @@ def gaussian_log_prob(action: Array, mean: Array, log_std: Array) -> Array:
 def bounded_log_std(params: dict, min_log_std: float) -> Array:
     """The policy's log standard deviation, bounded from below."""
     return jnp.maximum(params["log_std"], min_log_std)
+
+
+def approx_kl(log_prob: Array, old_log_prob: Array) -> Array:
+    """Approximate KL divergence of a new policy from the one that sampled the actions.
+
+    Uses the low-variance estimator (r - 1) - log r with r = new / old probability.
+
+    Args:
+        log_prob: Log probabilities of the actions under the new policy with shape (n,).
+        old_log_prob: Log probabilities of the actions under the sampling policy with shape (n,).
+
+    Returns:
+        The mean estimate, a scalar.
+    """
+    log_ratio = log_prob - old_log_prob
+    return (jnp.exp(log_ratio) - 1 - log_ratio).mean()
 
 
 def gaussian_entropy(log_std: Array) -> Array:
@@ -267,6 +284,7 @@ class PPO:
             returns=(episode_return * ended).sum(),
             crashed=info.crashed.sum(),
             missed=info.missed.sum(),
+            idle=info.idle.sum(),
             truncated=info.truncated.sum(),
             start_count=start_ended.sum(),
             start_finished=start_finished.sum(),
@@ -296,20 +314,31 @@ class PPO:
         value_loss = 0.5 * ((value - target) ** 2).mean()
         entropy = gaussian_entropy(log_std)
         loss = actor_loss + self.config.vf_coef * value_loss - self.config.ent_coef * entropy
-        approx_kl = ((ratio - 1) - jnp.log(ratio)).mean()
-        return loss, {"actor_loss": actor_loss, "value_loss": value_loss, "approx_kl": approx_kl}
+        return loss, {
+            "actor_loss": actor_loss,
+            "value_loss": value_loss,
+            "approx_kl": approx_kl(log_prob, t.log_prob),
+        }
+
+    def _policy_kl(self, params: dict, t: Transition) -> Array:
+        """Approximate KL between the policy that collected a minibatch and the given one."""
+        mean, _ = self.policy(params, t.obs, t.mpc_state)
+        log_std = bounded_log_std(params, self.config.min_log_std)
+        return approx_kl(gaussian_log_prob(t.action, mean, log_std), t.log_prob)
 
     def _minibatch_step(self, carry: tuple, batch: tuple) -> tuple[tuple, dict]:
-        """One gradient step, skipped once the policy has moved too far (target KL).
+        """One gradient step, rejected if the policy would move too far (target KL).
 
-        As in Stable-Baselines3, the KL is measured on the minibatch before its step, and all
-        further steps of the update are skipped once it exceeds 1.5 times the target.
+        The KL is measured on the minibatch before and after its step. Once either exceeds 1.5
+        times the target, the step is undone and all further steps of the update are skipped.
         """
         params, opt_state, lr, stopped = carry
+        max_kl = 1.5 * self.config.target_kl
         grads, metrics = jax.grad(self._loss, has_aux=True)(params, batch)
-        stopped = stopped | (metrics["approx_kl"] > 1.5 * self.config.target_kl)
         updates, new_opt_state = self._tx.update(grads, opt_state, params)
         new_params = optax.apply_updates(params, jax.tree.map(lambda u: -lr * u, updates))
+        kl_after = self._policy_kl(new_params, batch[0])
+        stopped = stopped | (metrics["approx_kl"] > max_kl) | (kl_after > max_kl)
 
         def keep(old: Array, new: Array) -> Array:
             return jnp.where(stopped, old, new)
