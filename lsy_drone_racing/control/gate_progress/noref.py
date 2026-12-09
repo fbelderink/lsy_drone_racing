@@ -38,7 +38,6 @@ from lsy_drone_racing.control.gate_progress.shape import SHAPES
 from lsy_drone_racing.control.mpcc.config import VisualizationParams, weights_dict
 from lsy_drone_racing.control.mpcc.mppi_mpcc import (
     OBSTACLE_CRASH_MARGIN,
-    TAKEOFF_CLIMB,
     collision_cost,
     crash_mask,
     freeze_after_crash,
@@ -340,12 +339,10 @@ class NoRefMPPI:
         # The drone starts on the ground with the motors off.
         self._thrust = 0.0
 
+        # Unlike `MPPIMPCC`, the floor counts from the start (see `mppi_mpcc.TAKEOFF_CLIMB`):
+        # ignoring it on the ground lets the drone tilt towards the gate before it lifts off,
+        # since nothing but the gate progress steers it, and it tips over on the floor
         self._pos_limits = rollout_pos_limits(config)
-        # Until takeoff the floor carries the drone, which the model does not know, see
-        # `mppi_mpcc.TAKEOFF_CLIMB`
-        self._ground_pos_limits = self._pos_limits.at[0, 2].set(-jnp.inf)
-        self._takeoff_height = float(obs["pos"][2]) + TAKEOFF_CLIMB
-        self._airborne = False
         self._drone_radius = float(drone_collision_radius(config.sim.drone))
         self._obstacle_radius = float(obstacle_radius())
         self._obstacle_uncertainty = obstacle_position_uncertainty(config)
@@ -390,7 +387,6 @@ class NoRefMPPI:
         gates_normal = R.from_quat(obs["gates_quat"]).apply([1, 0, 0])
         gates, gates_active = next_gates(obs, gates_normal)
         starts = segment_starts(obs, self._start_pos, np.asarray(gates[:, :3]))
-        pos_limits = self._pos_limits if self._airborne else self._ground_pos_limits
         return self._update(
             key,
             planning_state(obs, self._thrust),
@@ -403,7 +399,7 @@ class NoRefMPPI:
                     np.where(obs["obstacles_visited"], 0.0, self._obstacle_uncertainty),
                     dtype=jnp.float32,
                 ),
-                pos_limits=pos_limits,
+                pos_limits=self._pos_limits,
                 next_gates=gates,
                 next_gates_active=gates_active,
                 starts=jnp.asarray(starts, dtype=jnp.float32),
@@ -425,7 +421,6 @@ class NoRefMPPI:
         Returns:
             The command [roll, pitch, yaw, thrust] as a numpy array.
         """
-        self._airborne = self._airborne or float(obs["pos"][2]) > self._takeoff_height
         self._key, subkey = jax.random.split(self._key)
         U_new, _, _, vis_pos, vis_weights, mean_path = self._run_update(subkey, obs)
         if self._render:
