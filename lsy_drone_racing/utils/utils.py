@@ -69,3 +69,34 @@ def load_config(path: Path) -> ConfigDict:
 
     with open(path, "r") as f:
         return ConfigDict(toml.load(f))
+
+
+def load_scenario(path: Path) -> ConfigDict:
+    """Load a scenario: a race config given as overlay on a base race config.
+
+    Scenarios (`config/scenarios/`) only hold what differs from their base, e.g. the randomization
+    ranges, and name the base with `base`, relative to the base's own directory `config/`. The
+    overlay replaces the base's values key by key, merging nested tables.
+
+    Args:
+        path: Path to the scenario file.
+
+    Returns:
+        The race config of the scenario.
+    """
+    assert path.exists(), f"Scenario file not found: {path}"
+    overlay = toml.load(path)
+    base = path.parents[2] / overlay.pop("base")
+    with open(base, "r") as f:
+        config = toml.load(f)
+    return ConfigDict(_merge(config, overlay))
+
+
+def _merge(base: dict, overlay: dict) -> dict:
+    """Recursively update the tables of base with those of overlay."""
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _merge(base[key], value)
+        else:
+            base[key] = value
+    return base
