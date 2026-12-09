@@ -126,5 +126,17 @@ class PathTracker:
         s = np.maximum(self._progress + self._offsets, 0.0)
         return np.column_stack([ref(s), s - self._progress])
 
+    def gate_distances(self) -> NDArray:
+        """Distance in meters along the path from every path window point to the nearest gate.
+
+        Covers every gate of the path, passed or not, as of the last `update`.
+
+        Returns:
+            The distances with shape (P,), aligned with `path_window`.
+        """
+        s = np.maximum(self._progress + self._offsets, 0.0)
+        s_gates = np.asarray(self._reference.s_gates)
+        return np.min(np.abs(s[:, None] - s_gates[None, :]), axis=1)
+
     def _on_new_reference(self, ref: ProgressReference, obs: ObservationDict):
         """Called by `update` whenever the planner provides a new path; nothing to do here."""

@@ -6,7 +6,8 @@
 - distance to the reference path (contouring),
 - smoothness of the actions,
 - states inside a gate's frame, and missing the next gate,
-- states close to an obstacle.
+- states close to an obstacle,
+- optionally, states outside a corridor around the path (`corridor_cost`).
 
 The progress and the distance to the path are measured by following the rollout state by state
 along a window of the reference path around the drone's progress. The cost depends on tunable
@@ -24,6 +25,8 @@ from jax import Array
 
 from lsy_drone_racing.control.mppi.config import CostConfig
 from lsy_drone_racing.control.utils.utils import GateGeometry
+
+WORLD_UP = jnp.array([0.0, 0.0, 1.0])
 
 
 class CostGeometry(NamedTuple):
@@ -110,6 +113,7 @@ def trajectory_cost(
     max_speed: float,
     progress_behind: float,
     path_reach: tuple[int, int],
+    corridor: "Corridor | None" = None,
 ) -> Array:
     """Cost of a single rollout: the weighted sum of the terms in this module.
 
@@ -136,6 +140,7 @@ def trajectory_cost(
         max_speed: Largest progress in m/s of a rollout.
         progress_behind: Largest step back in meters of the progress from one state to the next.
         path_reach: Number of window points a check can reach behind and ahead of the previous one.
+        corridor: The tunnel around the path window, None without the corridor cost.
 
     Returns:
         The scalar cost.
@@ -160,6 +165,7 @@ def trajectory_cost(
         cg=cg,
         ct=ct,
         dt_control=dt_control,
+        corridor=corridor,
     )
 
 
@@ -178,6 +184,7 @@ def tracked_cost(
     cg: CostGeometry,
     ct: CheckTimes,
     dt_control: float,
+    corridor: "Corridor | None" = None,
 ) -> Array:
     """Cost of a rollout whose positions at the check times and progress are already known.
 
@@ -200,6 +207,7 @@ def tracked_cost(
         cg: Sizes of the drone, the gates and the obstacles.
         ct: Times at which the rollout is checked.
         dt_control: Control period in seconds.
+        corridor: The tunnel around the path window, None without the corridor cost.
 
     Returns:
         The scalar cost.
@@ -223,7 +231,7 @@ def tracked_cost(
     miss_cost = gate_miss_cost(pos, target_gates, discount_weights(ct.t, cc.miss_tau), cc, cg)
     obstacles_cost = obstacle_cost(pos, obstacles_pos, obstacles_inflation, cc, cg, w)
 
-    return (
+    total = (
         cc.progress_weight * progress
         + cc.contouring_weight * contouring
         + cc.smoothness_weight * smoothness_cost
@@ -231,6 +239,9 @@ def tracked_cost(
         + cc.gate_miss_weight * miss_cost
         + cc.obstacle_weight * obstacles_cost
     )
+    if corridor is None:
+        return total
+    return total + cc.tunnel_weight * corridor_cost(pos[1:], path_s, corridor, cc, w[1:])
 
 
 def progress_cost(path_s: Array, w: Array) -> Array:
@@ -380,6 +391,101 @@ def obstacle_cost(
     # 0 outside the tube radius, rising to 1 at the disk's edge (and beyond, inside it)
     tube_penetration = jnp.maximum(1 - clearance / (cg.obstacle_contact + cc.obstacle_margin), 0)
     return jnp.sum(w[:, None] * tube_penetration**2)
+
+
+class Corridor(NamedTuple):
+    """Square tunnel around the path window, see `corridor_cost`."""
+
+    geom: "PathGeometry"  # the path window
+    half_width: Array  # (P,) half-width in meters at every point of the window
+
+
+def corridor(geom: "PathGeometry", gate_distance: Array, w_gate: float, cc: CostConfig) -> Corridor:
+    """The tunnel around the path window, narrowing to `w_gate` at the gates.
+
+    The half-width goes from w_gate at a gate to `cc.tunnel_width` away from gates along a sigmoid
+    of the distance d along the path to the nearest gate:
+
+        W = w_gate + (tunnel_width - w_gate) * sigmoid((d - tunnel_d_mid) / tunnel_steepness)
+
+    Args:
+        geom: The prepared path window.
+        gate_distance: Distance in meters along the path from every window point to the nearest
+            gate with shape (P,).
+        w_gate: Half-width in meters at a gate.
+        cc: Weights and tunable constants of the cost.
+
+    Returns:
+        The tunnel.
+    """
+    sigmoid = jax.nn.sigmoid((gate_distance - cc.tunnel_d_mid) / cc.tunnel_steepness)
+    return Corridor(geom, w_gate + (cc.tunnel_width - w_gate) * sigmoid)
+
+
+def tunnel_frame(tangent: Array) -> tuple[Array, Array]:
+    """Gravity-aligned axes of the tunnel's cross-section.
+
+    Unlike the Frenet-Serret frame, this is defined on straight parts of the path, where the path
+    passes the gates, and its axes coincide with those of an upright gate's opening. It is not
+    defined for a vertical tangent.
+
+    Args:
+        tangent: Unit tangents of the path with shape (..., 3).
+
+    Returns:
+        - The horizontal axis n = normalize(z x t) with shape (..., 3).
+        - The upward axis b = t x n with shape (..., 3).
+    """
+    n = jnp.cross(WORLD_UP, tangent)
+    n = n / jnp.maximum(jnp.linalg.norm(n, axis=-1, keepdims=True), 1e-9)
+    return n, jnp.cross(tangent, n)
+
+
+def tunnel_barrier(e_n: Array, e_b: Array, half_width: Array, alpha: float) -> Array:
+    """Soft barrier on the four walls of the tunnel (MPCC++, Eq. 7 and 14).
+
+    Each wall is a halfspace constraint h >= 0, penalised by log(1 + exp(-alpha * h)): about 0 well
+    inside, log(2) on the wall and growing linearly with slope alpha outside.
+
+    Args:
+        e_n: Offset from the path along the horizontal axis n in meters with shape (...,).
+        e_b: Offset from the path along the upward axis b in meters with shape (...,).
+        half_width: Half-width of the tunnel in meters with shape (...,).
+        alpha: Slope of the barrier in 1/m.
+
+    Returns:
+        The barrier values summed over the four walls with shape (...,).
+    """
+    walls = jnp.stack((half_width - e_n, half_width + e_n, half_width - e_b, half_width + e_b))
+    return jnp.sum(jax.nn.softplus(-alpha * walls), axis=0)
+
+
+def corridor_cost(pos: Array, path_s: Array, tunnel: Corridor, cc: CostConfig, w: Array) -> Array:
+    """Cost of leaving the tunnel around the path.
+
+    Every position is compared with the window point at its progress (the first point at or ahead
+    of it): its offset from that point, without the component along the path, is split into the
+    tunnel's horizontal and upward axes and penalised by `tunnel_barrier`.
+
+    Args:
+        pos: Positions at the check times with shape (S, 3).
+        path_s: Progress in meters at the check times with shape (S,), relative to the drone's.
+        tunnel: The tunnel around the path window.
+        cc: Weights and tunable constants of the cost.
+        w: Weight of every check with shape (S,).
+
+    Returns:
+        The scalar cost.
+    """
+    geom = tunnel.geom
+    i = jnp.clip(jnp.searchsorted(geom.offsets, path_s), 0, len(geom.offsets) - 1)
+    tangent = geom.tangents[i]
+    d = pos - geom.points[i]
+    lateral = d - jnp.sum(d * tangent, axis=-1, keepdims=True) * tangent
+    n, b = tunnel_frame(tangent)
+    e_n = jnp.sum(lateral * n, axis=-1)
+    e_b = jnp.sum(lateral * b, axis=-1)
+    return jnp.sum(w * tunnel_barrier(e_n, e_b, tunnel.half_width[i], cc.tunnel_alpha))
 
 
 def discount_weights(t: Array, tau: float) -> Array:

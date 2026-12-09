@@ -76,6 +76,19 @@ class CostConfig:
     # the gate's true pose is not revealed yet, 0 for none
     gate_margin: float = 0.0
 
+    # Corridor around the path, after MPCC++ (Krinner, Romero et al., RSS 2024): a square tunnel
+    # that is `tunnel_width` wide to each side and up and down away from gates and narrows to the
+    # gate opening at every gate, see `cost.corridor_cost`. 0 disables it
+    tunnel_weight: float = 0.0
+    tunnel_alpha: float = 100.0  # Slope in 1/m of the soft barrier on the tunnel's walls
+    tunnel_width: float = 0.4  # Half-width in meters away from gates
+    # Clearance in meters between the drone's collision sphere and the gate opening's edge at a gate
+    tunnel_gate_clearance: float = 0.001
+    # Distance in meters along the path from a gate at which the half-width is halfway between its
+    # value at the gate and `tunnel_width`, and the length in meters over which it changes
+    tunnel_d_mid: float = 0.35
+    tunnel_steepness: float = 0.05
+
 
 @dataclass
 class DisturbanceConfig:

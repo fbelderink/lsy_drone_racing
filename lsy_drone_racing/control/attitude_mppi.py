@@ -29,8 +29,11 @@ from lsy_drone_racing.control import Controller
 from lsy_drone_racing.control.mid_level.path_tracker import PathTracker
 from lsy_drone_racing.control.mppi.config import MPPIConfig, load_mppi_config
 from lsy_drone_racing.control.mppi.cost import (
+    Corridor,
     CostGeometry,
+    PathGeometry,
     check_times,
+    corridor,
     path_geometry,
     tracked_cost,
     trajectory_cost,
@@ -91,6 +94,20 @@ class StepInfo(NamedTuple):
     preview: RolloutPreview | None  # rollouts to draw, None when not rendering
 
 
+def path_corridor(
+    geom: PathGeometry, gate_distance: Array | None, cfg: MPPIConfig, cg: CostGeometry
+) -> Corridor | None:
+    """The corridor around the path window, None when `costs.tunnel_weight` is 0.
+
+    At a gate, the tunnel is as wide as the gate's opening minus the drone's collision sphere and
+    `costs.tunnel_gate_clearance`.
+    """
+    if cfg.costs.tunnel_weight == 0:
+        return None
+    w_gate = cg.gate.inner - cg.drone_radius - cfg.costs.tunnel_gate_clearance
+    return corridor(geom, gate_distance, w_gate, cfg.costs)
+
+
 def mppi_step(
     key: Array,
     x0: Array,
@@ -104,6 +121,7 @@ def mppi_step(
     dist_acc: Array,
     grid_index: Array,
     grid_index_prev: Array,
+    gate_distance: Array | None = None,
     *,
     sample_fn: SampleFunction,
     params: dict,
@@ -140,6 +158,8 @@ def mppi_step(
             when the estimate is disabled.
         grid_index: Index of the time grid to plan on.
         grid_index_prev: Index of the time grid `U_nom` is on.
+        gate_distance: Distance in meters along the path from every path window point to the
+            nearest gate with shape (P,), needed with the corridor (`costs.tunnel_weight` > 0).
         sample_fn: Sampler of the action sequences, see `SampleFunction`.
         params: Drone parameters of the prediction model.
         grids: The prepared time grids, see `build_grids`.
@@ -163,6 +183,7 @@ def mppi_step(
 
     cost_fn = partial(
         trajectory_cost,
+        corridor=path_corridor(path_geometry(path_window), gate_distance, cfg, cg),
         u_prev=u_prev,
         gates=gates,
         target_gates=target_gates,
@@ -207,6 +228,7 @@ def mppi_step_feedback(
     dist_acc: Array,
     grid_index: Array,
     grid_index_prev: Array,
+    gate_distance: Array | None = None,
     *,
     sample_fn: SampleFunction,
     params: dict,
@@ -246,6 +268,8 @@ def mppi_step_feedback(
         dist_acc: Estimated disturbance acceleration with shape (3,).
         grid_index: Index of the time grid to plan on.
         grid_index_prev: Index of the time grid `U_nom` is on.
+        gate_distance: Distance in meters along the path from every path window point to the
+            nearest gate with shape (P,), needed with the corridor (`costs.tunnel_weight` > 0).
         sample_fn: Sampler of the offsets and feedback flags, see `feedback_samples`.
         params: Drone parameters of the prediction model.
         grids: The prepared time grids, see `build_grids`.
@@ -318,6 +342,8 @@ def mppi_step_feedback(
         def checked(r: FeedbackRollout) -> tuple[Array, Array, Array]:
             return at_checks(r, sub.dts, cm, s0, dist_sq0)
 
+    tunnel = path_corridor(geom, gate_distance, cfg, cg)
+
     def cost_fn(r: FeedbackRollout, _sample: tuple[Array, Array]) -> Array:
         pos, s, dist_sq = checked(r)
         return tracked_cost(
@@ -325,6 +351,7 @@ def mppi_step_feedback(
             r.U,
             s,
             dist_sq,
+            corridor=tunnel,
             u_prev=u_prev,
             gates=gates,
             target_gates=target_gates,
@@ -673,7 +700,15 @@ class AttitudeMPPI(Controller):
             dist_acc=jnp.asarray(self._dist),
             grid_index=self._grid_index,
             grid_index_prev=self._grid_index_prev,
+            **self._corridor_inputs(),
         )
+
+    def _corridor_inputs(self) -> dict:
+        """Per-step inputs of the corridor cost, none without it (the step is then unchanged)."""
+        if self._cfg.costs.tunnel_weight == 0:
+            return {}
+        distance = self._tracker.gate_distances()
+        return {"gate_distance": jnp.asarray(distance, dtype=jnp.float32)}
 
     def _select_horizon(self, obs: ObservationDict):
         """Choose the shortest prepared horizon in which the required gates are reached."""
