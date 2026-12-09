@@ -1,0 +1,13 @@
+# CI evaluation scenario (half of the race track, faster): a heavier randomized drone
+# Overlay on config/real_track_shorter.toml: only the sections below differ from it, see
+# `load_scenario`.
+# The track randomization stays the base's: in the lab, gates and obstacles are measured precisely,
+# the sim-to-real gap is mostly in the drone.
+base = "real_track_shorter.toml"
+
+# Mass of the race drone: 43.4 g nominal, randomized by +-15 % (base: +-5 g, ~12 %). Inertia stays
+# the base's: its randomization perturbs all entries of the matrix, larger values would make it
+# asymmetric.
+[env.randomizations.drone_mass.kwargs]
+maxval = 0.0065
+minval = -0.0065

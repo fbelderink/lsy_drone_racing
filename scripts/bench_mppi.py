@@ -4,7 +4,7 @@ Run as:
 
     $ python scripts/bench_mppi.py --variants=default,no_discount --n_seeds=100 --rngs=0,1,2
     $ python scripts/bench_mppi.py --variants=config/controllers/attitude_mppi_lab.toml
-    $ python scripts/bench_mppi.py --config=scenarios/ci/rand_2x.toml  # a scenario
+    $ python scripts/bench_mppi.py --config=scenarios/ci/drone.toml  # a scenario
 
 A variant is a TOML file of MPPI parameters, applied as overrides on top of the controller's config
 (`config/controllers/attitude_mppi.toml`), like the `[controller.mppi]` section of a race config. A

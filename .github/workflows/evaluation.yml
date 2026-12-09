@@ -1,10 +1,10 @@
 # Evaluates the MPPI controller on fixed seeds of the CI scenarios (config/scenarios/ci/: half of
-# the race track, real_track_shorter.toml, with the race's randomization and with it doubled, see
-# scripts/bench_mppi.py) and publishes the results: as a comment on the pull request, in the job
-# summary, as artifact, and in W&B. Every scenario is a job of its own, run in parallel, with its
-# own baseline, comment and regression check. It reports the success count, the lap times and the
-# causes of failures. The controller's compute time is not evaluated: the simulation does not
-# depend on it, and the runners' CPUs are not comparable with the lab machine.
+# the race track, real_track_shorter.toml, with the race's randomization and with a heavier
+# randomized drone, see scripts/bench_mppi.py) and publishes the results: as a comment on the pull
+# request, in the job summary, as artifact, and in W&B. Every scenario is a job of its own, run in
+# parallel, with its own baseline, comment and regression check. It reports the success count, the
+# lap times and the causes of failures. The controller's compute time is not evaluated: the
+# simulation does not depend on it, and the runners' CPUs are not comparable with the lab machine.
 #
 # - Pull requests to dev or main: evaluate the PR's head and compare it with the last evaluation of
 #   the branch it is merged into.
@@ -52,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false # a failure in one scenario does not cancel the others
       matrix:
-        scenario: [nominal, rand_2x] # files in config/scenarios/ci/
+        scenario: [nominal, drone] # files in config/scenarios/ci/
     env:
       CONFIG: scenarios/ci/${{ matrix.scenario }}.toml
       ARTIFACT: evaluation-${{ matrix.scenario }}

@@ -27,7 +27,7 @@ discount_tau = 0.0
 
 Results are written to `benchmarks/mppi/results/<config>/<variant>.json`, with the commit they
 were run on. `--config` also takes the scenarios in `config/scenarios/` (the race track with other
-randomization), e.g. `--config=scenarios/ci/rand_2x.toml`; CI evaluates every scenario in
+randomization), e.g. `--config=scenarios/ci/drone.toml`; CI evaluates every scenario in
 `config/scenarios/ci/`.
 
 ## Central evaluations in W&B
