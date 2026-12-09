@@ -1,0 +1,339 @@
+"""PPO for AC-MPC and AC-MLP, in the style of PureJaxRL: rollout and update in one jitted function.
+
+Settings follow the paper's Table II. The policy is a diagonal Gaussian in normalized action space
+([-1, 1] by the env's action limits) with a state-independent log standard deviation; its mean
+comes from `networks.build_actor`. Observations are normalized with running statistics, updated
+at every env step. Episodes that hit the step limit are treated as terminal (no bootstrapping).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, NamedTuple
+
+import jax
+import jax.numpy as jnp
+import optax
+from flax import struct
+
+from lsy_drone_racing.control.ac_mpc.model import denormalize_action
+from lsy_drone_racing.control.ac_mpc.networks import Critic
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from jax import Array
+
+    from lsy_drone_racing.control.ac_mpc.env import TrainEnv
+    from lsy_drone_racing.control.ac_mpc.model import ModelParams
+    from lsy_drone_racing.envs.race_core import EnvData
+
+OBS_CLIP = 10.0  # Normalized observations are clipped to this magnitude
+
+
+@dataclass(frozen=True)
+class PPOConfig:
+    """PPO settings (paper, Table II)."""
+
+    gamma: float = 0.98
+    gae_lambda: float = 0.95
+    n_steps: int = 250  # Env steps per world and update
+    minibatch_size: int = 25_000
+    n_epochs: int = 10
+    clip: float = 0.2
+    lr_start: float = 3e-4
+    lr_end: float = 1e-5
+    ent_coef: float = 0.001
+    vf_coef: float = 0.5
+    max_grad_norm: float = 0.5
+    init_log_std: float = -1.2
+
+
+class RunningStats(NamedTuple):
+    """Running mean and variance of the observations (parallel Welford update)."""
+
+    mean: Array
+    var: Array
+    count: Array
+
+    @staticmethod
+    def create(size: int) -> RunningStats:
+        """Statistics of no data: mean 0, variance 1."""
+        return RunningStats(jnp.zeros(size), jnp.ones(size), jnp.array(1e-4))
+
+    def update(self, batch: Array) -> RunningStats:
+        """Add a batch of observations with shape (n, size)."""
+        batch_mean, batch_var, n = batch.mean(0), batch.var(0), batch.shape[0]
+        total = self.count + n
+        delta = batch_mean - self.mean
+        mean = self.mean + delta * n / total
+        m2 = self.var * self.count + batch_var * n + delta**2 * self.count * n / total
+        return RunningStats(mean, m2 / total, total)
+
+    def normalize(self, x: Array) -> Array:
+        """Normalize observations with shape (..., size)."""
+        return jnp.clip((x - self.mean) / jnp.sqrt(self.var + 1e-8), -OBS_CLIP, OBS_CLIP)
+
+
+class Episodes(NamedTuple):
+    """Sums over the episodes that ended in one update, for logging."""
+
+    count: Array
+    returns: Array
+    finished: Array
+    crashed: Array
+    missed: Array
+    truncated: Array
+    gates: Array
+    finish_steps: Array  # Sum of the episode lengths of finished episodes
+
+
+class Transition(NamedTuple):
+    """One env step of all worlds."""
+
+    obs: Array  # Normalized observation (n_envs, n_obs)
+    mpc_state: Array  # (n_envs, 12)
+    action: Array  # Sampled normalized action (n_envs, 4)
+    log_prob: Array
+    value: Array
+    reward: Array
+    done: Array
+
+
+@struct.dataclass
+class TrainState:
+    """Everything that changes during training."""
+
+    params: dict  # {"actor": ..., "critic": ..., "log_std": (4,)}
+    opt_state: optax.OptState
+    obs_stats: RunningStats
+    env_data: EnvData
+    obs: Array  # Raw observations of the current env states (n_envs, n_obs)
+    mpc_state: Array  # (n_envs, 12)
+    episode_return: Array  # Return of the running episodes (n_envs,)
+    key: Array
+
+
+def gaussian_log_prob(action: Array, mean: Array, log_std: Array) -> Array:
+    """Log density of a diagonal Gaussian, summed over the last axis."""
+    z = (action - mean) / jnp.exp(log_std)
+    return jnp.sum(-0.5 * z**2 - log_std - 0.5 * jnp.log(2 * jnp.pi), axis=-1)
+
+
+def gaussian_entropy(log_std: Array) -> Array:
+    """Entropy of a diagonal Gaussian."""
+    return jnp.sum(log_std + 0.5 * jnp.log(2 * jnp.pi * jnp.e))
+
+
+def gae(transitions: Transition, last_value: Array, gamma: float, lam: float) -> Array:
+    """Generalized advantage estimates of a rollout.
+
+    Args:
+        transitions: Rollout with leading time axis (n_steps, n_envs, ...).
+        last_value: Value of the states after the last step with shape (n_envs,).
+        gamma: Discount factor.
+        lam: GAE lambda.
+
+    Returns:
+        The advantages with shape (n_steps, n_envs).
+    """
+
+    def backward(carry: tuple[Array, Array], t: Transition) -> tuple[tuple, Array]:
+        next_adv, next_value = carry
+        not_done = 1.0 - t.done
+        delta = t.reward + gamma * next_value * not_done - t.value
+        adv = delta + gamma * lam * not_done * next_adv
+        return (adv, t.value), adv
+
+    init = (jnp.zeros_like(last_value), last_value)
+    _, adv = jax.lax.scan(backward, init, transitions, reverse=True)
+    return adv
+
+
+class PPO:
+    """PPO with a given actor mean function on a `TrainEnv`."""
+
+    def __init__(
+        self,
+        env: TrainEnv,
+        actor: Callable,
+        actor_mean: Callable[[dict, Array, Array], Array],
+        model: ModelParams,
+        config: PPOConfig,
+    ):
+        """Set up the networks, the optimizer and the jitted update.
+
+        Args:
+            env: Training environment.
+            actor: The actor's flax module (for initialization).
+            actor_mean: `mean(params, obs, mpc_state)` of the policy, see `networks.build_actor`.
+            model: Model parameters (action limits).
+            config: PPO settings.
+        """
+        batch = config.n_steps * env.n_envs
+        if batch % config.minibatch_size:
+            raise ValueError(f"n_steps * n_envs = {batch} is no multiple of the minibatch size")
+        self.env = env
+        self.config = config
+        self.model = model
+        self._actor = actor
+        self._actor_mean = actor_mean
+        self._critic = Critic()
+        # The learning rate is applied by hand, so that it can follow the wall-clock budget
+        self._tx = optax.chain(
+            optax.clip_by_global_norm(config.max_grad_norm), optax.scale_by_adam()
+        )
+        self.update = jax.jit(self._update)
+
+    def init(self, key: Array) -> TrainState:
+        """Initialize the networks and reset the env.
+
+        Args:
+            key: Random key.
+
+        Returns:
+            The initial training state.
+        """
+        data = self.env.reset()
+        obs, mpc_state = self.env.observe(data)
+        key, actor_key, critic_key = jax.random.split(key, 3)
+        params = {
+            "actor": self._actor.init(actor_key, obs[0]),
+            "critic": self._critic.init(critic_key, obs[0]),
+            "log_std": jnp.full(4, self.config.init_log_std),
+        }
+        return TrainState(
+            params=params,
+            opt_state=self._tx.init(params),
+            obs_stats=RunningStats.create(obs.shape[-1]),
+            env_data=data,
+            obs=obs,
+            mpc_state=mpc_state,
+            episode_return=jnp.zeros(self.env.n_envs),
+            key=key,
+        )
+
+    def policy(self, params: dict, obs: Array, mpc_state: Array) -> tuple[Array, Array]:
+        """Policy means and values of a batch of normalized observations.
+
+        Args:
+            params: Network parameters.
+            obs: Normalized observations with shape (n, n_obs).
+            mpc_state: MPC states with shape (n, 12).
+
+        Returns:
+            Means with shape (n, 4) and values with shape (n,).
+        """
+        mean = jax.vmap(self._actor_mean, in_axes=(None, 0, 0))(params["actor"], obs, mpc_state)
+        value = jax.vmap(self._critic.apply, in_axes=(None, 0))(params["critic"], obs)
+        return mean, value
+
+    def _env_step(self, state: TrainState, _: None) -> tuple[TrainState, tuple]:
+        """Sample actions, step the env and record the transition."""
+        stats = state.obs_stats.update(state.obs)
+        obs = stats.normalize(state.obs)
+        mean, value = self.policy(state.params, obs, state.mpc_state)
+        key, noise_key = jax.random.split(state.key)
+        log_std = state.params["log_std"]
+        action = mean + jnp.exp(log_std) * jax.random.normal(noise_key, mean.shape)
+        log_prob = gaussian_log_prob(action, mean, log_std)
+        env_action = denormalize_action(action, self.model)
+        data, reward, info = self.env.step(state.env_data, env_action)
+        next_obs, next_mpc_state = self.env.observe(data)
+        episode_return = state.episode_return + reward
+        transition = Transition(
+            obs, state.mpc_state, action, log_prob, value, reward, info.done.astype(jnp.float32)
+        )
+        ended = info.done.astype(jnp.float32)
+        episodes = Episodes(
+            count=ended.sum(),
+            returns=(episode_return * ended).sum(),
+            finished=info.finished.sum(),
+            crashed=info.crashed.sum(),
+            missed=info.missed.sum(),
+            truncated=info.truncated.sum(),
+            gates=(info.gates_passed * ended).sum(),
+            finish_steps=(info.steps * info.finished).sum(),
+        )
+        state = state.replace(
+            obs_stats=stats,
+            env_data=data,
+            obs=next_obs,
+            mpc_state=next_mpc_state,
+            episode_return=episode_return * (1.0 - ended),
+            key=key,
+        )
+        return state, (transition, episodes)
+
+    def _loss(self, params: dict, batch: tuple) -> tuple[Array, dict]:
+        """PPO loss of a minibatch."""
+        t, advantage, target = batch
+        mean, value = self.policy(params, t.obs, t.mpc_state)
+        log_prob = gaussian_log_prob(t.action, mean, params["log_std"])
+        ratio = jnp.exp(log_prob - t.log_prob)
+        advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
+        clipped = jnp.clip(ratio, 1 - self.config.clip, 1 + self.config.clip)
+        actor_loss = -jnp.minimum(ratio * advantage, clipped * advantage).mean()
+        value_loss = 0.5 * ((value - target) ** 2).mean()
+        entropy = gaussian_entropy(params["log_std"])
+        loss = actor_loss + self.config.vf_coef * value_loss - self.config.ent_coef * entropy
+        approx_kl = ((ratio - 1) - jnp.log(ratio)).mean()
+        return loss, {"actor_loss": actor_loss, "value_loss": value_loss, "approx_kl": approx_kl}
+
+    def _minibatch_step(self, carry: tuple, batch: tuple) -> tuple[tuple, dict]:
+        """One gradient step."""
+        params, opt_state, lr = carry
+        grads, metrics = jax.grad(self._loss, has_aux=True)(params, batch)
+        updates, opt_state = self._tx.update(grads, opt_state, params)
+        params = optax.apply_updates(params, jax.tree.map(lambda u: -lr * u, updates))
+        return (params, opt_state, lr), metrics
+
+    def _epoch(self, carry: tuple, _: None) -> tuple[tuple, dict]:
+        """One pass over the shuffled rollout in minibatches."""
+        params, opt_state, lr, key, batch = carry
+        key, perm_key = jax.random.split(key)
+        n = batch[1].shape[0]
+        n_minibatches = n // self.config.minibatch_size
+        perm = jax.random.permutation(perm_key, n)
+        minibatches = jax.tree.map(
+            lambda x: x[perm].reshape(n_minibatches, -1, *x.shape[1:]), batch
+        )
+        (params, opt_state, _), metrics = jax.lax.scan(
+            self._minibatch_step, (params, opt_state, lr), minibatches
+        )
+        return (params, opt_state, lr, key, batch), metrics
+
+    def _update(self, state: TrainState, lr: Array) -> tuple[TrainState, dict]:
+        """Collect a rollout and train on it.
+
+        Args:
+            state: Training state.
+            lr: Learning rate of this update.
+
+        Returns:
+            The new state and metrics (losses and sums over the episodes that ended).
+        """
+        cfg = self.config
+        state, (transitions, episodes) = jax.lax.scan(
+            self._env_step, state, None, length=cfg.n_steps
+        )
+        _, last_value = self.policy(
+            state.params, state.obs_stats.normalize(state.obs), state.mpc_state
+        )
+        advantage = gae(transitions, last_value, cfg.gamma, cfg.gae_lambda)
+        target = advantage + transitions.value
+
+        def flatten(x: Array) -> Array:
+            return x.reshape(-1, *x.shape[2:])
+
+        batch = jax.tree.map(flatten, (transitions, advantage, target))
+        key, epoch_key = jax.random.split(state.key)
+        carry = (state.params, state.opt_state, lr, epoch_key, batch)
+        (params, opt_state, *_), metrics = jax.lax.scan(
+            self._epoch, carry, None, length=cfg.n_epochs
+        )
+        metrics = jax.tree.map(jnp.mean, metrics)
+        metrics |= jax.tree.map(jnp.sum, episodes._asdict())
+        metrics["mean_reward"] = transitions.reward.mean()
+        metrics["log_std"] = params["log_std"].mean()
+        return state.replace(params=params, opt_state=opt_state, key=key), metrics

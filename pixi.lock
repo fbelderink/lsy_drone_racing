@@ -20810,6 +20810,8 @@ packages:
   - jax>=0.7
   - warp-lang
   - toppra>=0.6.3,<0.7
+  - flax>=0.10
+  - optax>=0.2
   - jax[cuda12] ; extra == 'gpu'
   - cflib2 @ git+https://github.com/bitcraze/crazyflie-lib-python-v2.git@d87b796 ; extra == 'deploy'
   - drone-estimators>=0.1.0 ; extra == 'deploy'

@@ -35,6 +35,8 @@ dependencies = [
     "jax >= 0.7",
     "warp-lang",
     "toppra>=0.6.3,<0.7",
+    "flax >= 0.10",  # AC-MPC networks (control/ac_mpc)
+    "optax >= 0.2",  # AC-MPC training
 ]
 
 [project.optional-dependencies]

@@ -1,0 +1,135 @@
+"""Differentiable MPC: one iteration of iLQR on a diagonal quadratic cost.
+
+The problem follows the convention of `mpc.pytorch` (Amos et al., 2018), which the paper uses:
+with tau_t = [x_t, u_t] and T stages,
+
+    min_u  sum_{t=0}^{T-1}  1/2 tau_t' diag(q_t) tau_t + p_t' tau_t
+    s.t.   x_0 given,  x_{t+1} = f(x_t, u_t).
+
+The last input only enters its own cost term. The iteration linearizes the dynamics around a
+hover rollout and solves the resulting LQR problem exactly (Riccati recursion), without a line
+search. Only the first input is applied, and since x_0 is fixed it is u_0 = u_nom_0 + k_0. The
+action is a closed-form function of the cost, so `jax.grad` through `solve` gives the exact
+gradient of the applied action with respect to the cost.
+"""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+from jax import Array
+
+from lsy_drone_racing.control.ac_mpc.model import N_STATE, ModelParams, hover_thrust, step
+
+
+def nominal_inputs(x0: Array, horizon: int, params: ModelParams) -> Array:
+    """The linearization inputs: level attitude at the current yaw and hover thrust.
+
+    Args:
+        x0: Initial state with shape (12,).
+        horizon: Number of stages T.
+        params: Model parameters.
+
+    Returns:
+        The inputs with shape (T, 4).
+    """
+    u = jnp.array([0.0, 0.0, 0.0, hover_thrust(params)]).at[2].set(x0[5])
+    return jnp.tile(u, (horizon, 1))
+
+
+def linearize(xs: Array, us: Array, params: ModelParams, dt: float) -> Array:
+    """Jacobians F_t = [df/dx, df/du] of the discrete dynamics along a trajectory.
+
+    Args:
+        xs: States with shape (T, 12).
+        us: Inputs with shape (T, 4).
+        params: Model parameters.
+        dt: Step length in s.
+
+    Returns:
+        F with shape (T, 12, 16).
+    """
+
+    def jac(x: Array, u: Array) -> Array:
+        dfdx, dfdu = jax.jacfwd(step, argnums=(0, 1))(x, u, params, dt)
+        return jnp.concatenate((dfdx, dfdu), axis=-1)
+
+    return jax.vmap(jac)(xs, us)
+
+
+def rollout(x0: Array, us: Array, params: ModelParams, dt: float) -> Array:
+    """States x_0 ... x_{T-1} reached with the inputs u_0 ... u_{T-2}.
+
+    Args:
+        x0: Initial state with shape (12,).
+        us: Inputs with shape (T, 4); the last one is not simulated.
+        params: Model parameters.
+        dt: Step length in s.
+
+    Returns:
+        The states with shape (T, 12).
+    """
+
+    def step_fn(x: Array, u: Array) -> tuple[Array, Array]:
+        return step(x, u, params, dt), x
+
+    _, xs = jax.lax.scan(step_fn, x0, us)
+    return xs
+
+
+def lqr_gains(F: Array, cost_diag: Array, cost_grad: Array) -> tuple[Array, Array]:
+    """Riccati recursion of the LQR problem in the deviations from the nominal trajectory.
+
+    Args:
+        F: Dynamics Jacobians with shape (T, 12, 16); the last stage has no successor and is
+            ignored.
+        cost_diag: Diagonal of the stage cost Hessians with shape (T, 16).
+        cost_grad: Stage cost gradients at the nominal trajectory with shape (T, 16).
+
+    Returns:
+        Feedforward terms k with shape (T, 4) and feedback gains K with shape (T, 4, 12).
+    """
+    n = N_STATE
+    F = F.at[-1].set(0.0)  # x_T is not part of the problem
+
+    def backward(carry: tuple[Array, Array], stage: tuple) -> tuple[tuple, tuple]:
+        V, v = carry
+        F_t, c_diag, c_grad = stage
+        Q = jnp.diag(c_diag) + F_t.T @ V @ F_t
+        q = c_grad + F_t.T @ v
+        Q_xx, Q_xu, Q_ux, Q_uu = Q[:n, :n], Q[:n, n:], Q[n:, :n], Q[n:, n:]
+        Q_uu = 0.5 * (Q_uu + Q_uu.T)
+        q_x, q_u = q[:n], q[n:]
+        K = -jnp.linalg.solve(Q_uu, Q_ux)
+        k = -jnp.linalg.solve(Q_uu, q_u)
+        V = Q_xx + Q_xu @ K + K.T @ Q_ux + K.T @ Q_uu @ K
+        V = 0.5 * (V + V.T)
+        v = q_x + Q_xu @ k + K.T @ q_u + K.T @ Q_uu @ k
+        return (V, v), (k, K)
+
+    init = (jnp.zeros((n, n)), jnp.zeros(n))
+    _, (k, K) = jax.lax.scan(backward, init, (F, cost_diag, cost_grad), reverse=True)
+    return k, K
+
+
+def solve(x0: Array, cost_diag: Array, cost_lin: Array, params: ModelParams, dt: float) -> Array:
+    """First input of one iLQR iteration from a hover rollout.
+
+    Args:
+        x0: Initial state with shape (12,).
+        cost_diag: Diagonal q_t of the stage cost Hessians with shape (T, 16), positive.
+        cost_lin: Linear terms p_t of the stage costs with shape (T, 16).
+        params: Model parameters.
+        dt: Step length in s.
+
+    Returns:
+        The input u_0 = [roll, pitch, yaw, thrust] with shape (4,), not clipped.
+    """
+    horizon = cost_diag.shape[0]
+    us = nominal_inputs(x0, horizon, params)
+    xs = rollout(x0, us, params, dt)
+    taus = jnp.concatenate((xs, us), axis=-1)
+    F = linearize(xs, us, params, dt)
+    cost_grad = cost_diag * taus + cost_lin
+    k, _ = lqr_gains(F, cost_diag, cost_grad)
+    return us[0] + k[0]

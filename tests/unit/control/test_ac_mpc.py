@@ -1,0 +1,388 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from crazyflow.dynamics import Dynamics, load_params
+from crazyflow.dynamics.so_rpy.dynamics import dynamics_euler
+from crazyflow.dynamics.utils.rotation import ang_vel2rpy_rates
+from scipy.spatial.transform import Rotation as R
+
+from lsy_drone_racing.control.ac_mpc.ilqr import linearize, nominal_inputs, rollout, solve
+from lsy_drone_racing.control.ac_mpc.model import (
+    body_z_axis,
+    denormalize_action,
+    hover_thrust,
+    load_model_params,
+    normalize_action,
+    state_derivative,
+)
+from lsy_drone_racing.control.ac_mpc.networks import (
+    TAU_DIM,
+    THRUST_INDEX,
+    build_actor,
+    cost_from_outputs,
+)
+from lsy_drone_racing.control.ac_mpc.observation import (
+    N_OBS,
+    N_OBSTACLES,
+    gate_corners,
+    matrix_to_rpy,
+    mpc_state,
+    obstacle_features,
+    pass_frame,
+    policy_observation,
+    quat_to_matrix,
+    rpy_rates,
+    target_gates,
+)
+from lsy_drone_racing.control.ac_mpc.ppo import RunningStats, Transition, gae
+from lsy_drone_racing.control.ac_mpc.reward import (
+    CRASH_REWARD,
+    GATE_REWARD,
+    MISS_REWARD,
+    Events,
+    plane_crossing,
+    step_reward,
+)
+
+if TYPE_CHECKING:
+    from lsy_drone_racing.control.ac_mpc.model import ModelParams
+
+DRONE = "cf21B_500"
+DT = 0.02
+
+
+@pytest.fixture(scope="module")
+def model() -> ModelParams:
+    return load_model_params(DRONE)
+
+
+def random_state(rng: np.random.Generator) -> jnp.ndarray:
+    pos = rng.uniform(-1, 1, 3)
+    rpy = rng.uniform(-0.5, 0.5, 3)
+    vel = rng.uniform(-2, 2, 3)
+    drpy = rng.uniform(-2, 2, 3)
+    return jnp.asarray(np.concatenate((pos, rpy, vel, drpy)), dtype=jnp.float32)
+
+
+def drone_obs(n_obstacles: int = 4) -> dict[str, jnp.ndarray]:
+    """A drone at the origin before a forward gate at x = 1 and a reverse gate at y = 1."""
+    gates_quat = R.from_euler("z", [[0.0], [np.pi / 2]]).as_quat()
+    return {
+        "pos": jnp.zeros(3),
+        "quat": jnp.asarray(R.from_euler("xyz", [0.1, -0.2, 0.3]).as_quat()),
+        "vel": jnp.array([1.0, 0.0, 0.0]),
+        "ang_vel": jnp.array([0.1, 0.2, 0.3]),
+        "n_gates_passed": jnp.asarray(0),
+        "gate_sequence": jnp.array([0, 1]),
+        "gate_sequence_direction": jnp.array([1, -1]),
+        "gates_pos": jnp.array([[1.0, 0.0, 1.0], [1.0, 1.0, 1.0]]),
+        "gates_quat": jnp.asarray(gates_quat),
+        "obstacles_pos": jnp.asarray(
+            [[0.5, 0.1, 1.5], [3.0, 3.0, 1.5], [1.0, 0.5, 1.5], [-2.0, 0.0, 1.5]][:n_obstacles]
+        ),
+    }
+
+
+# region Model
+
+
+@pytest.mark.unit
+def test_state_derivative_matches_crazyflow(model: ModelParams) -> None:
+    params = load_params(Dynamics.so_rpy, DRONE)
+    rng = np.random.default_rng(0)
+    for _ in range(5):
+        x = random_state(rng)
+        u = jnp.asarray(rng.uniform([-0.5, -0.5, -0.5, 0.1], [0.5, 0.5, 0.5, 0.7]), jnp.float32)
+        expected = dynamics_euler(
+            x[:3],
+            x[3:6],
+            x[6:9],
+            x[9:12],
+            u,
+            mass=params["mass"],
+            gravity_vec=params["gravity_vec"],
+            acc_coef=params["acc_coef"],
+            cmd_f_coef=params["cmd_f_coef"],
+            rpy_coef=params["rpy_coef"],
+            rpy_rates_coef=params["rpy_rates_coef"],
+            cmd_rpy_coef=params["cmd_rpy_coef"],
+        )
+        np.testing.assert_allclose(
+            state_derivative(x, u, model), np.concatenate(expected), rtol=1e-5, atol=1e-5
+        )
+
+
+@pytest.mark.unit
+def test_body_z_axis_matches_scipy() -> None:
+    rpy = np.array([0.3, -0.4, 1.2])
+    expected = R.from_euler("xyz", rpy).as_matrix()[:, 2]
+    np.testing.assert_allclose(body_z_axis(jnp.asarray(rpy)), expected, atol=1e-6)
+
+
+@pytest.mark.unit
+def test_hover_thrust_holds_the_weight(model: ModelParams) -> None:
+    x = jnp.zeros(12)
+    u = jnp.array([0.0, 0.0, 0.0, hover_thrust(model)])
+    np.testing.assert_allclose(state_derivative(x, u, model), np.zeros(12), atol=1e-5)
+
+
+@pytest.mark.unit
+def test_action_normalization_round_trip(model: ModelParams) -> None:
+    u = jnp.array([0.2, -0.3, 0.1, 0.5])
+    np.testing.assert_allclose(denormalize_action(normalize_action(u, model), model), u, atol=1e-6)
+    np.testing.assert_allclose(denormalize_action(jnp.full(4, 5.0), model), model.action_high)
+
+
+# region iLQR
+
+
+def brute_force_first_input(
+    x0: jnp.ndarray, cost_diag: jnp.ndarray, cost_lin: jnp.ndarray, model: ModelParams
+) -> np.ndarray:
+    """Minimize the linearized problem over all inputs at once with a dense quadratic program."""
+    T = cost_diag.shape[0]
+    us = nominal_inputs(x0, T, model)
+    xs = rollout(x0, us, model, DT)
+    F = np.asarray(linearize(xs, us, model, DT))
+    taus = np.concatenate((xs, us), axis=-1)
+    # tau deviations as a linear function of the input deviations du (T * 4): dtau_t = M_t du
+    n_du = 4 * T
+    M = []
+    dx = np.zeros((12, n_du))
+    for t in range(T):
+        du = np.zeros((4, n_du))
+        du[:, 4 * t : 4 * t + 4] = np.eye(4)
+        M.append(np.vstack((dx, du)))
+        dx = F[t] @ M[t]
+    H = sum(M[t].T @ np.diag(cost_diag[t]) @ M[t] for t in range(T))
+    g = sum(M[t].T @ (np.asarray(cost_diag[t]) * taus[t] + cost_lin[t]) for t in range(T))
+    du = -np.linalg.solve(H, g)
+    return np.asarray(us[0]) + du[:4]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("horizon", [2, 5])
+def test_ilqr_solves_the_linearized_problem(model: ModelParams, horizon: int) -> None:
+    rng = np.random.default_rng(1)
+    x0 = random_state(rng).at[:3].set(0.0)
+    cost_diag = jnp.asarray(rng.uniform(0.1, 10.0, (horizon, TAU_DIM)), jnp.float32)
+    cost_lin = jnp.asarray(rng.uniform(-1.0, 1.0, (horizon, TAU_DIM)), jnp.float32)
+    jax.config.update("jax_enable_x64", True)
+    try:
+        args = (jnp.float64(x0), jnp.float64(cost_diag), jnp.float64(cost_lin))
+        u0 = solve(*args, model, DT)
+        expected = brute_force_first_input(*args, model)
+    finally:
+        jax.config.update("jax_enable_x64", False)
+    np.testing.assert_allclose(u0, expected, rtol=1e-6, atol=1e-8)
+
+
+@pytest.mark.unit
+def test_ilqr_gradient_matches_finite_differences(model: ModelParams) -> None:
+    rng = np.random.default_rng(2)
+    x0 = random_state(rng).at[:3].set(0.0)
+    cost_diag = jnp.asarray(rng.uniform(0.5, 5.0, (2, TAU_DIM)))
+    cost_lin = jnp.asarray(rng.uniform(-1.0, 1.0, (2, TAU_DIM)))
+    jax.config.update("jax_enable_x64", True)
+    try:
+        x0, cost_diag, cost_lin = map(jnp.float64, (x0, cost_diag, cost_lin))
+
+        def f(diag: jnp.ndarray, lin: jnp.ndarray) -> jnp.ndarray:
+            return jnp.sum(solve(x0, diag, lin, model, DT) * jnp.array([1.0, -2.0, 0.5, 3.0]))
+
+        grad_diag, grad_lin = jax.grad(f, argnums=(0, 1))(cost_diag, cost_lin)
+        eps = 1e-6
+        for t, i in [(0, 3), (0, 15), (1, 7), (1, 12)]:
+            e = jnp.zeros_like(cost_lin).at[t, i].set(eps)
+            fd_lin = (f(cost_diag, cost_lin + e) - f(cost_diag, cost_lin - e)) / (2 * eps)
+            fd_diag = (f(cost_diag + e, cost_lin) - f(cost_diag - e, cost_lin)) / (2 * eps)
+            np.testing.assert_allclose(grad_lin[t, i], fd_lin, rtol=1e-5, atol=1e-8)
+            np.testing.assert_allclose(grad_diag[t, i], fd_diag, rtol=1e-5, atol=1e-8)
+    finally:
+        jax.config.update("jax_enable_x64", False)
+
+
+@pytest.mark.unit
+def test_initial_cost_map_hovers(model: ModelParams) -> None:
+    """At the cost map's initial outputs (sigmoid 0.5) the MPC commands hover at rest."""
+    cost_diag, cost_lin = cost_from_outputs(jnp.zeros((2, 2 * TAU_DIM)), hover_thrust(model))
+    u0 = solve(jnp.zeros(12), cost_diag, cost_lin, model, DT)
+    np.testing.assert_allclose(u0, [0.0, 0.0, 0.0, hover_thrust(model)], atol=1e-4)
+
+
+@pytest.mark.unit
+def test_cost_bounds() -> None:
+    cost_diag, cost_lin = cost_from_outputs(jnp.full((2, 2 * TAU_DIM), 50.0), 0.45)
+    assert jnp.all(cost_diag <= 0.1 + 1e5)
+    assert jnp.all(cost_diag >= 0.1)
+    assert jnp.all(jnp.abs(jnp.delete(cost_lin, THRUST_INDEX, axis=1)) <= 0.5e5)
+    assert jnp.all(cost_lin[:, THRUST_INDEX] < 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["mpc", "mlp"])
+def test_actor_mean_is_finite_and_differentiable(model: ModelParams, mode: str) -> None:
+    net, mean = build_actor(mode, 2, model, DT)
+    obs = jnp.ones(N_OBS)
+    params = net.init(jax.random.key(0), obs)
+    x0 = jnp.zeros(12)
+    out = mean(params, obs, x0)
+    assert out.shape == (4,)
+    grads = jax.grad(lambda p: jnp.sum(mean(p, obs, x0)))(params)
+    leaves = jax.tree.leaves(grads)
+    assert all(jnp.all(jnp.isfinite(g)) for g in leaves)
+    assert any(jnp.any(g != 0) for g in leaves)
+
+
+@pytest.mark.unit
+def test_unknown_actor_mode_raises(model: ModelParams) -> None:
+    with pytest.raises(ValueError, match="Unknown actor mode"):
+        build_actor("transformer", 2, model, DT)
+
+
+# region Observation
+
+
+@pytest.mark.unit
+def test_rotation_conversions_match_scipy() -> None:
+    rot = R.from_euler("xyz", [0.4, -0.3, 2.5])
+    quat = jnp.asarray(rot.as_quat())
+    np.testing.assert_allclose(quat_to_matrix(quat), rot.as_matrix(), atol=1e-6)
+    np.testing.assert_allclose(matrix_to_rpy(quat_to_matrix(quat)), rot.as_euler("xyz"), atol=1e-5)
+    ang_vel = np.array([0.5, -1.0, 2.0])
+    expected = ang_vel2rpy_rates(rot.as_quat(), ang_vel)
+    np.testing.assert_allclose(rpy_rates(jnp.asarray(rot.as_euler("xyz")), ang_vel), expected, 1e-5)
+
+
+@pytest.mark.unit
+def test_mpc_state_is_relative_to_the_drone() -> None:
+    obs = drone_obs() | {"pos": jnp.array([1.0, 2.0, 3.0])}
+    x = mpc_state(obs)
+    np.testing.assert_allclose(x[:3], 0.0)
+    np.testing.assert_allclose(x[3:6], [0.1, -0.2, 0.3], atol=1e-6)
+    np.testing.assert_allclose(x[6:9], obs["vel"])
+
+
+@pytest.mark.unit
+def test_reverse_pass_frame_points_against_the_gate_axis() -> None:
+    quat = jnp.asarray(R.from_euler("z", 0.5).as_quat())
+    forward = pass_frame(quat, 1.0)
+    reverse = pass_frame(quat, -1.0)
+    np.testing.assert_allclose(reverse[:, 0], -forward[:, 0], atol=1e-6)
+    np.testing.assert_allclose(reverse[:, 2], forward[:, 2], atol=1e-6)
+    corners = gate_corners(jnp.zeros(3), forward)
+    np.testing.assert_allclose(jnp.abs(corners[:, 2]), 0.2, atol=1e-6)
+    np.testing.assert_allclose(corners @ forward[:, 0], 0.0, atol=1e-6)
+
+
+@pytest.mark.unit
+def test_target_gates_stay_at_the_last_gate() -> None:
+    obs = drone_obs()
+    assert [int(i) for i in target_gates(obs)] == [0, 1]
+    assert [int(i) for i in target_gates(obs | {"n_gates_passed": jnp.asarray(1)})] == [1, 1]
+    assert [int(i) for i in target_gates(obs | {"n_gates_passed": jnp.asarray(2)})] == [1, 1]
+
+
+@pytest.mark.unit
+def test_obstacle_features_select_the_nearest_to_the_path() -> None:
+    obs = drone_obs()
+    path = jnp.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]])
+    features = obstacle_features(obs, path).reshape(N_OBSTACLES, 3)
+    # Obstacle 2 (on the second segment) first, then obstacle 0 (0.1 m from the first)
+    np.testing.assert_allclose(features[0], [1.0, 0.5, 1.0], atol=1e-6)
+    np.testing.assert_allclose(features[1], [0.5, 0.1, 1.0], atol=1e-6)
+
+
+@pytest.mark.unit
+def test_obstacle_features_mask_far_and_missing_obstacles() -> None:
+    obs = drone_obs(n_obstacles=1) | {"obstacles_pos": jnp.array([[3.0, 3.0, 1.5]])}
+    path = jnp.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]])
+    np.testing.assert_allclose(obstacle_features(obs, path), 0.0)
+
+
+@pytest.mark.unit
+def test_policy_observation_layout() -> None:
+    obs = drone_obs()
+    vec = policy_observation(obs)
+    assert vec.shape == (N_OBS,)
+    np.testing.assert_allclose(vec[:3], obs["vel"])
+    corners1 = vec[12:24].reshape(4, 3)
+    np.testing.assert_allclose(corners1[:, 0], 1.0, atol=1e-6)  # Gate plane at x = 1
+    assert jnp.all(jnp.isfinite(vec))
+
+
+# region Reward
+
+
+@pytest.mark.unit
+def test_plane_crossing_inside_and_outside_the_opening() -> None:
+    rot = jnp.eye(3)
+    gate = jnp.zeros(3)
+    crossed, radius = plane_crossing(
+        jnp.array([-0.1, 0.0, 0.1]), jnp.array([0.1, 0.0, 0.1]), gate, rot
+    )
+    assert crossed
+    np.testing.assert_allclose(radius, 0.1, atol=1e-6)
+    crossed, radius = plane_crossing(
+        jnp.array([-0.1, 0.6, 0.0]), jnp.array([0.1, 0.6, 0.0]), gate, rot
+    )
+    assert crossed
+    np.testing.assert_allclose(radius, 0.6, atol=1e-6)
+    crossed, _ = plane_crossing(jnp.array([0.1, 0.0, 0.0]), jnp.array([-0.1, 0.0, 0.0]), gate, rot)
+    assert not crossed  # Against the passing direction
+
+
+@pytest.mark.unit
+def test_step_reward_cases() -> None:
+    prev, pos, target = jnp.zeros(3), jnp.array([0.1, 0.0, 0.0]), jnp.array([1.0, 0.0, 0.0])
+    ang_vel = jnp.array([0.0, 0.0, 1.0])
+    no = jnp.asarray(False)
+    yes = jnp.asarray(True)
+    dense = step_reward(prev, pos, target, ang_vel, Events(no, no, no, no))
+    np.testing.assert_allclose(dense, 0.1 - 0.01, atol=1e-6)
+    assert step_reward(prev, pos, target, ang_vel, Events(no, no, yes, no)) == CRASH_REWARD
+    assert step_reward(prev, pos, target, ang_vel, Events(no, no, no, yes)) == MISS_REWARD
+    assert step_reward(prev, pos, target, ang_vel, Events(yes, no, no, no)) == GATE_REWARD
+    # A crash dominates everything else
+    assert step_reward(prev, pos, target, ang_vel, Events(yes, yes, yes, no)) == CRASH_REWARD
+
+
+# region PPO
+
+
+@pytest.mark.unit
+def test_running_stats_match_numpy() -> None:
+    rng = np.random.default_rng(3)
+    data = rng.normal(2.0, 3.0, (300, 5))
+    stats = RunningStats.create(5)
+    for chunk in np.split(data, 3):
+        stats = stats.update(jnp.asarray(chunk))
+    np.testing.assert_allclose(stats.mean, data.mean(0), rtol=1e-4)
+    np.testing.assert_allclose(stats.var, data.var(0), rtol=1e-3)
+
+
+@pytest.mark.unit
+def test_gae_matches_a_loop() -> None:
+    rng = np.random.default_rng(4)
+    T, E = 6, 3
+    reward = rng.normal(size=(T, E))
+    value = rng.normal(size=(T, E))
+    done = (rng.uniform(size=(T, E)) < 0.3).astype(float)
+    last = rng.normal(size=E)
+    t = Transition(
+        None, None, None, None, jnp.asarray(value), jnp.asarray(reward), jnp.asarray(done)
+    )
+    adv = gae(t, jnp.asarray(last), 0.9, 0.8)
+    expected = np.zeros((T, E))
+    next_adv, next_value = np.zeros(E), last
+    for i in reversed(range(T)):
+        delta = reward[i] + 0.9 * next_value * (1 - done[i]) - value[i]
+        next_adv = delta + 0.9 * 0.8 * (1 - done[i]) * next_adv
+        expected[i] = next_adv
+        next_value = value[i]
+    np.testing.assert_allclose(adv, expected, rtol=1e-5)

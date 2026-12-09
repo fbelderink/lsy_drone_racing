@@ -37,3 +37,6 @@ tools/pmm_cli/build/
 
 # Tuning results (scripts/tune_mpcc.py)
 tuning_runs/
+
+# AC-MPC checkpoints (scripts/train_ac_mpc.py)
+checkpoints/

@@ -1,0 +1,3 @@
+# Checkpoint of attitude_ac_mpc.py, relative to the repository root (git-ignored).
+# The environment variable AC_MPC_CHECKPOINT overrides it.
+checkpoint = "checkpoints/ac_mpc"
