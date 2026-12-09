@@ -1,0 +1,31 @@
+# Parameters of `lsy_drone_racing/control/gate_progress/attitude_gp_noref_gauss_rescaled.py`
+# (gate progress with the gauss_rescaled shape, without a reference path or tunnel).
+# The schema with the meaning of every parameter is `NoRefParams` in
+# `lsy_drone_racing/control/gate_progress/noref.py`. The values come from
+# `attitude_gp_pp_gauss_rescaled.toml`. All are kept at full precision: the closed loop amplifies even
+# rounding-level changes into different flights.
+
+shape = "gauss_rescaled"
+w_gate_progress = 79.30164476328085  # Reward per unit of gate progress and state
+horizon = 35
+
+[weights]
+q_rates_rp = 0.0175470960543379
+q_rates_yaw = 0.01
+r_du = [1.1620331382386926, 1.1620331382386926, 1.1620331382386926, 1.1620331382386926]
+
+[collision]
+w_obs = 14.617050606949707
+obstacle_sigma = 0.1
+w_crash = 786.0508194183983
+
+[sampling]
+n_samples = 4096
+sigma_roll_pitch = 0.571065357189882
+sigma_thrust = 0.16418151406400905
+target_ess = 0.03933919169061285
+
+# What is drawn when rendering (`--render True`); there is no reference path
+[visualization]
+rollouts = true  # sampled rollouts by weight and the mean path
+perception = true  # perceived gates and obstacles, earlier perceived poses in orange

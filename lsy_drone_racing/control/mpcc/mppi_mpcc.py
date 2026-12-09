@@ -654,6 +654,43 @@ def next_gates(
     return jnp.asarray(gates, dtype=jnp.float32), jnp.asarray(active)
 
 
+def planning_state(obs: dict[str, NDArray[np.floating]], thrust: float) -> Array:
+    """Convert an observation to the planning state [pos, rpy, vel, drpy, thrust].
+
+    Args:
+        obs: The current observation of the environment.
+        thrust: Estimate of the lagged collective thrust in N, which is not observed.
+
+    Returns:
+        The state with shape (13,).
+    """
+    rpy = R.from_quat(obs["quat"]).as_euler("xyz")
+    # The model uses roll/pitch/yaw rates, the observation gives the body angular velocity
+    drpy = ang_vel2rpy_rates(obs["quat"], obs["ang_vel"])
+    return jnp.asarray(
+        np.concatenate((obs["pos"], rpy, obs["vel"], drpy, [thrust])), dtype=jnp.float32
+    )
+
+
+def rollout_pos_limits(config: dict) -> Array:
+    """Position limits of the rollouts' crash check: the safety limits less POS_LIMIT_MARGIN.
+
+    Args:
+        config: The race configuration.
+
+    Returns:
+        Lower and upper position limits with shape (2, 3).
+    """
+    limits = config.env.track.safety_limits
+    margin_low = np.array([POS_LIMIT_MARGIN, POS_LIMIT_MARGIN, 0.0])
+    return jnp.array(
+        [
+            np.asarray(limits.pos_limit_low) + margin_low,
+            np.asarray(limits.pos_limit_high) - POS_LIMIT_MARGIN,
+        ]
+    )
+
+
 class PlannedPath:
     """The path, the progress and the plan of `MPPIMPCC` in the form `Visualizer` draws.
 
@@ -757,14 +794,7 @@ class MPPIMPCC:
         # The drone starts on the ground with the motors off.
         self._thrust = 0.0
 
-        limits = config.env.track.safety_limits
-        margin_low = np.array([POS_LIMIT_MARGIN, POS_LIMIT_MARGIN, 0.0])
-        self._pos_limits = jnp.array(
-            [
-                np.asarray(limits.pos_limit_low) + margin_low,
-                np.asarray(limits.pos_limit_high) - POS_LIMIT_MARGIN,
-            ]
-        )
+        self._pos_limits = rollout_pos_limits(config)
         self._ground_pos_limits = self._pos_limits.at[0, 2].set(-jnp.inf)
         self._takeoff_height = float(obs["pos"][2]) + TAKEOFF_CLIMB
         self._airborne = False
@@ -818,12 +848,7 @@ class MPPIMPCC:
 
     def _state(self, obs: dict[str, NDArray[np.floating]]) -> Array:
         """Convert an observation to the planning state [pos, rpy, vel, drpy, thrust]."""
-        rpy = R.from_quat(obs["quat"]).as_euler("xyz")
-        # The model uses roll/pitch/yaw rates, the observation gives the body angular velocity
-        drpy = ang_vel2rpy_rates(obs["quat"], obs["ang_vel"])
-        return jnp.asarray(
-            np.concatenate((obs["pos"], rpy, obs["vel"], drpy, [self._thrust])), dtype=jnp.float32
-        )
+        return planning_state(obs, self._thrust)
 
     def _run_update(self, key: Array, obs: dict[str, NDArray[np.floating]], theta0: float) -> tuple:
         """Run one MPPI iteration from the current observation."""

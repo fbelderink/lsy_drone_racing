@@ -25,7 +25,10 @@ from lsy_drone_racing.control.mpcc.config import CONFIG_DIR
 TWO_GATES = jnp.array([[0.0, 0.0, 1.0, 1.0, 0.0, 0.0], [2.0, 0.0, 1.0, 1.0, 0.0, 0.0]])
 STARTS = jnp.array([[-2.0, 0.0, 1.0], [0.0, 0.0, 1.0]])
 BOTH_ACTIVE = jnp.array([True, True])
-GP_PARAMS_FILES = sorted(CONFIG_DIR.glob("attitude_gp_*.toml"))
+# The controllers without a reference have their own schema, see test_gate_progress_noref.py
+GP_PARAMS_FILES = sorted(
+    path for path in CONFIG_DIR.glob("attitude_gp_*.toml") if "noref" not in path.stem
+)
 
 
 def line(start: list[float], end: list[float], n: int) -> jnp.ndarray:

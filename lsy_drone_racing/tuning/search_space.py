@@ -28,6 +28,7 @@ from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     PARAMS_FILE as PP_SPLINE_PARAMS_FILE,
 )
 from lsy_drone_racing.control.gate_progress.controller import load_gate_progress_params
+from lsy_drone_racing.control.gate_progress.noref_controller import load_noref_params
 from lsy_drone_racing.control.mpcc.config import CONFIG_DIR, MPCCPPParams, load_params
 
 if TYPE_CHECKING:
@@ -502,6 +503,78 @@ def gp_pp_space(controller: str) -> SearchSpace:
     )
 
 
+# Gate progress without a reference path or tunnel: only the reward, the collision and smoothness
+# costs and the sampling are left to tune
+GP_NOREF_BOUNDS = (
+    Bound("w_gate_progress", 30.0, 3000.0, log=True),  # Reward per unit of gate progress
+    Bound("w_crash", 100.0, 30_000.0, log=True),
+    Bound("w_obs", 3.0, 3000.0, log=True),
+    Bound("q_rates_rp", 1e-3, 1.0, log=True),
+    Bound("r_du_scale", 0.1, 10.0, log=True),  # Weight of all four command changes
+    # Up to longer horizons than MPCC++: no reference looks ahead for the drone
+    Bound("horizon", 25.0, 60.0, log=False),  # Planning steps, rounded
+    Bound("sigma_roll_pitch", 0.15, 0.75, log=False),  # Roll and pitch command noise in rad
+    Bound("sigma_thrust", 0.05, 0.25, log=False),  # Thrust command noise in N
+    Bound("target_ess", 0.01, 0.2, log=True),  # Fraction of samples that effectively count
+)
+
+
+def gp_noref_overrides(values: dict[str, float]) -> dict:
+    """Convert the search variables of a gate progress controller without a reference.
+
+    Args:
+        values: The search variables by name.
+
+    Returns:
+        The overrides by name, JSON-serializable.
+    """
+    direct = (bound.name for bound in GP_NOREF_BOUNDS if bound.name != "r_du_scale")
+    overrides = {name: values[name] for name in direct}
+    return overrides | {"r_du": [values["r_du_scale"]] * 4}
+
+
+def gp_noref_default_values(controller: str) -> dict[str, float]:
+    """The search variables of a gate progress controller without a reference.
+
+    Args:
+        controller: Name of the controller's file and parameter file, without extension.
+
+    Returns:
+        The search variables by name.
+    """
+    params = load_noref_params(CONFIG_DIR / f"{controller}.toml")
+    return {
+        "w_gate_progress": params.w_gate_progress,
+        "w_crash": params.collision.w_crash,
+        "w_obs": params.collision.w_obs,
+        "q_rates_rp": params.weights.q_rates_rp,
+        # All four channels have the same weight
+        "r_du_scale": float(params.weights.r_du[0]),
+        "horizon": float(params.horizon),
+        "sigma_roll_pitch": params.sampling.sigma_roll_pitch,
+        "sigma_thrust": params.sampling.sigma_thrust,
+        "target_ess": params.sampling.target_ess,
+    }
+
+
+def gp_noref_space(controller: str) -> SearchSpace:
+    """The search space of a gate progress controller without a reference.
+
+    Args:
+        controller: Name of the controller's file in `control/gate_progress/` and of its
+            parameter file in `config/controllers/`, without extension.
+
+    Returns:
+        The search space.
+    """
+    return SearchSpace(
+        f"gate_progress/{controller}.py",
+        GP_NOREF_BOUNDS,
+        gp_noref_overrides,
+        partial(gp_noref_default_values, controller),
+    )
+
+
 # Search spaces by the name the tuning script takes
 SEARCH_SPACES = {
     "pp": MPCC_PP_SPACE,
@@ -512,4 +585,7 @@ SEARCH_SPACES = {
     "gp_pp_linear": gp_pp_space("attitude_gp_pp_linear"),
     "gp_pp_rational": gp_pp_space("attitude_gp_pp_rational"),
     "gp_pp_gauss_rescaled": gp_pp_space("attitude_gp_pp_gauss_rescaled"),
+    "gp_noref_linear": gp_noref_space("attitude_gp_noref_linear"),
+    "gp_noref_rational": gp_noref_space("attitude_gp_noref_rational"),
+    "gp_noref_gauss_rescaled": gp_noref_space("attitude_gp_noref_gauss_rescaled"),
 }

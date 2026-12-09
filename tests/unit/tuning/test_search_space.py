@@ -9,6 +9,7 @@ from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     PARAMS_FILE as PP_SPLINE_FILE,
 )
 from lsy_drone_racing.control.gate_progress.controller import load_gate_progress_params
+from lsy_drone_racing.control.gate_progress.noref_controller import load_noref_params
 from lsy_drone_racing.control.mpcc.config import CONFIG_DIR, MPCCPPParams, load_params
 from lsy_drone_racing.tuning.search_space import (
     MPCC_PMM_SPACE,
@@ -198,3 +199,25 @@ def test_gp_pp_defaults_round_trip_to_the_controllers_parameters(name: str):
     assert params.collision.w_gate_pass == 0.0
     assert params.horizon == defaults.horizon
     assert params.sampling.sigma_dv_theta == pytest.approx(defaults.sampling.sigma_dv_theta)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "name", ["gp_noref_linear", "gp_noref_rational", "gp_noref_gauss_rescaled"]
+)
+def test_gp_noref_defaults_round_trip_to_the_controllers_parameters(name: str):
+    space = SEARCH_SPACES[name]
+    overrides = space.to_overrides(
+        space.unit_to_values(space.values_to_unit(space.default_values()))
+    )
+    path = CONFIG_DIR / f"attitude_{name}.toml"
+    params, defaults = load_noref_params(path, overrides), load_noref_params(path)
+    assert params.w_gate_progress == pytest.approx(defaults.w_gate_progress)
+    assert params.collision.w_crash == pytest.approx(defaults.collision.w_crash)
+    assert params.collision.w_obs == pytest.approx(defaults.collision.w_obs)
+    assert params.weights.q_rates_rp == pytest.approx(defaults.weights.q_rates_rp)
+    np.testing.assert_allclose(params.weights.r_du, defaults.weights.r_du)
+    assert params.horizon == defaults.horizon
+    assert params.sampling.sigma_roll_pitch == pytest.approx(defaults.sampling.sigma_roll_pitch)
+    assert params.sampling.sigma_thrust == pytest.approx(defaults.sampling.sigma_thrust)
+    assert params.sampling.target_ess == pytest.approx(defaults.sampling.target_ess)

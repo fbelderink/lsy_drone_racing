@@ -93,7 +93,7 @@ class Visualizer:
         sim_config: dict,
         gate: GateGeometry,
         obstacle_radius: float,
-        tracker: TrackedPath,
+        tracker: TrackedPath | None,
         show_rollouts: bool = False,
         show_perception: bool = False,
     ):
@@ -104,6 +104,7 @@ class Visualizer:
             gate: Frame geometry of the gates.
             obstacle_radius: Radius in meters of the obstacle cost's penalty tube.
             tracker: The controller's path tracker, for the reference path and the progress.
+                None for controllers without a reference path, which then is not drawn.
             show_rollouts: Whether to draw the sampled rollouts by weight and the mean path.
             show_perception: Whether to draw the perceived gates and obstacles, with their
                 earlier perceived poses.
@@ -145,7 +146,7 @@ class Visualizer:
         self._obstacle_old = []
 
     def draw(self, sim: Sim):
-        """Draw the reference path, its window, the progress, and what the show flags select.
+        """Draw the reference path with its window and progress if any, and what the flags select.
 
         Items that no longer fit into the viewer's scene are skipped, the rollouts first, so the
         mean path is always drawn.
@@ -158,21 +159,8 @@ class Visualizer:
             sim.max_visual_geom = max(sim.max_visual_geom, VIS_MAX_GEOM)
             return
 
-        # Reference path from high level planner
-        _, ref_path = self._tracker.reference.sample_u(num_samples=200)
-        draw_line(sim, ref_path, rgba=(0.0, 1.0, 0.0, 1.0))
-
-        # Window of the path in which the rollouts' progress and distance are measured
-        window = self._tracker.path_window()[:, :3]
-        draw_line(sim, window, rgba=(1.0, 0.9, 0.0, 1.0), start_size=3.0, end_size=3.0)
-
-        # The drone's progress on the path
-        draw_points(
-            sim,
-            self._tracker.reference(self._tracker.progress)[None],
-            rgba=(1.0, 0.9, 0.0, 1.0),
-            size=0.03,
-        )
+        if self._tracker is not None:
+            self._draw_tracked_path(sim)
 
         if self.show_perception:
             self._draw_gate_perception(sim)
@@ -201,6 +189,24 @@ class Visualizer:
         # Chosen mean action sequence, drawn last so it is on top
         draw_line(sim, mean_path, rgba=(1.0, 0.0, 1.0, 1.0), start_size=4.5, end_size=4.5)
         draw_points(sim, mean_path, rgba=(1.0, 0.0, 1.0, 1.0), size=0.01)
+
+    def _draw_tracked_path(self, sim: Sim):
+        """Draw the reference path, the window the controller works on and the progress."""
+        # Reference path from high level planner
+        _, ref_path = self._tracker.reference.sample_u(num_samples=200)
+        draw_line(sim, ref_path, rgba=(0.0, 1.0, 0.0, 1.0))
+
+        # Window of the path in which the rollouts' progress and distance are measured
+        window = self._tracker.path_window()[:, :3]
+        draw_line(sim, window, rgba=(1.0, 0.9, 0.0, 1.0), start_size=3.0, end_size=3.0)
+
+        # The drone's progress on the path
+        draw_points(
+            sim,
+            self._tracker.reference(self._tracker.progress)[None],
+            rgba=(1.0, 0.9, 0.0, 1.0),
+            size=0.03,
+        )
 
     def _track_gate_perception(self, obs: ObservationDict):
         """Store the previously perceived pose of every gate whose observed pose just changed."""
