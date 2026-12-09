@@ -35,23 +35,26 @@ INIT_LOG_STD = {"mpc": -1.2, "mlp": -0.5}  # Paper, Table II
 def episode_summary(metrics: dict[str, float], freq: int) -> dict[str, float]:
     """Per-episode means from the sums over the episodes that ended in one update.
 
+    Gates, finish rate and lap time only count the episodes that started at the track's start.
+
     Args:
         metrics: Metrics of `PPO.update`, converted to floats.
         freq: Env frequency in Hz.
 
     Returns:
-        Mean return, gates passed, finish rate and lap time (NaN without episodes or finishes).
+        The means (NaN without episodes or finishes).
     """
     n = metrics["count"]
-    finished = metrics["finished"]
+    n_start = metrics["start_count"]
+    finished = metrics["start_finished"]
     return {
         "episodes": n,
         "mean_return": metrics["returns"] / n if n else math.nan,
-        "mean_gates": metrics["gates"] / n if n else math.nan,
-        "finish_rate": finished / n if n else math.nan,
         "crash_rate": metrics["crashed"] / n if n else math.nan,
         "miss_rate": metrics["missed"] / n if n else math.nan,
-        "lap_time": metrics["finish_steps"] / finished / freq if finished else math.nan,
+        "mean_gates": metrics["start_gates"] / n_start if n_start else math.nan,
+        "finish_rate": finished / n_start if n_start else math.nan,
+        "lap_time": metrics["start_finish_steps"] / finished / freq if finished else math.nan,
     }
 
 
@@ -123,14 +126,19 @@ def main(
             log.write(json.dumps(row) + "\n")
             log.flush()
             logger.info(
-                "it %d  steps %.2e  %.0f s  return %.2f  gates %.2f  finish %.3f  lap %.2f s",
+                "it %d  steps %.2e  %.0f s  return %.2f  crash %.2f  miss %.2f  gates %.2f  "
+                "finish %.3f  lap %.2f s  log_std %.2f  grad steps %.0f",
                 iteration,
                 env_steps,
                 row["elapsed"],
                 row["mean_return"],
+                row["crash_rate"],
+                row["miss_rate"],
                 row["mean_gates"],
                 row["finish_rate"],
                 row["lap_time"],
+                row["log_std"],
+                row["grad_steps"],
             )
             if not math.isfinite(metrics["value_loss"]):
                 raise FloatingPointError(f"Non-finite loss in iteration {iteration}")

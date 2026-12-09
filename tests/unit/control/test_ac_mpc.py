@@ -11,6 +11,13 @@ from crazyflow.dynamics.so_rpy.dynamics import dynamics_euler
 from crazyflow.dynamics.utils.rotation import ang_vel2rpy_rates
 from scipy.spatial.transform import Rotation as R
 
+from lsy_drone_racing.control.ac_mpc.env import (
+    START_DISTANCE,
+    START_OFFSET,
+    START_SPEED,
+    hover_rotor_speed,
+    start_before_gate,
+)
 from lsy_drone_racing.control.ac_mpc.ilqr import linearize, nominal_inputs, rollout, solve
 from lsy_drone_racing.control.ac_mpc.model import (
     body_z_axis,
@@ -39,7 +46,7 @@ from lsy_drone_racing.control.ac_mpc.observation import (
     rpy_rates,
     target_gates,
 )
-from lsy_drone_racing.control.ac_mpc.ppo import RunningStats, Transition, gae
+from lsy_drone_racing.control.ac_mpc.ppo import RunningStats, Transition, bounded_log_std, gae
 from lsy_drone_racing.control.ac_mpc.reward import (
     CRASH_REWARD,
     GATE_REWARD,
@@ -386,3 +393,37 @@ def test_gae_matches_a_loop() -> None:
         expected[i] = next_adv
         next_value = value[i]
     np.testing.assert_allclose(adv, expected, rtol=1e-5)
+
+
+@pytest.mark.unit
+def test_log_std_floor() -> None:
+    params = {"log_std": jnp.array([-5.0, -1.0, -2.0, 0.5])}
+    np.testing.assert_allclose(bounded_log_std(params, -2.0), [-2.0, -1.0, -2.0, 0.5])
+
+
+# region Mid-track starts
+
+
+@pytest.mark.unit
+def test_start_before_gate_flies_towards_the_gate() -> None:
+    gate = jnp.array([1.0, 2.0, 1.0])
+    rot = pass_frame(jnp.asarray(R.from_euler("z", 0.8).as_quat()), -1.0)
+    for key in jax.random.split(jax.random.key(0), 20):
+        pos, vel = start_before_gate(key, gate, rot)
+        local = rot.T @ (pos - gate)
+        assert START_DISTANCE[0] <= -local[0] <= START_DISTANCE[1]
+        assert jnp.all(jnp.abs(local[1:]) <= START_OFFSET + 1e-6)
+        speed = jnp.linalg.norm(vel)
+        assert START_SPEED[0] <= speed <= START_SPEED[1] + 1e-6
+        np.testing.assert_allclose(vel, speed * rot[:, 0], atol=1e-6)
+
+
+@pytest.mark.unit
+def test_hover_rotor_speed_carries_the_weight() -> None:
+    p = load_params(Dynamics.first_principles, DRONE)
+    k0, k1, k2 = np.asarray(p["rpm2thrust"], dtype=float)
+    rpm = hover_rotor_speed(DRONE)
+    thrust = 4 * (k0 + k1 * rpm + k2 * rpm**2)
+    np.testing.assert_allclose(
+        thrust, float(p["mass"]) * -float(np.asarray(p["gravity_vec"])[-1]), rtol=1e-6
+    )

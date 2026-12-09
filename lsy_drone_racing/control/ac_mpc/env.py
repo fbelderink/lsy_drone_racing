@@ -4,6 +4,10 @@
 functions of it. `TrainEnv` wraps them into pure functions as well, so a whole rollout can run in
 one `jax.lax.scan` on the GPU. Episodes end on a crash, a gate miss, the finish or the step limit,
 and the ended worlds are reset in the same step.
+
+To explore beyond the first gate, a share of the episodes starts mid-track (Song et al., IROS
+2021): in the air before a random gate of the sequence, with the gates before it counted as passed.
+Lap statistics only count the episodes that start at the track's start.
 """
 
 from __future__ import annotations
@@ -12,6 +16,8 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+from crazyflow.dynamics import Dynamics, load_params
 
 from lsy_drone_racing.control.ac_mpc.observation import (
     gate_pose,
@@ -20,7 +26,7 @@ from lsy_drone_racing.control.ac_mpc.observation import (
     target_gates,
 )
 from lsy_drone_racing.control.ac_mpc.reward import MISS_RADIUS, Events, plane_crossing, step_reward
-from lsy_drone_racing.envs.race_core import RaceCoreEnv, obs
+from lsy_drone_racing.envs.race_core import RaceCoreEnv, _update_visited_objects, obs
 
 if TYPE_CHECKING:
     from jax import Array
@@ -29,6 +35,17 @@ if TYPE_CHECKING:
     from lsy_drone_racing.envs.race_core import EnvData
 
 MAX_EPISODE_STEPS = 1500  # The env's limit (30 s at 50 Hz)
+TRACK_START_PROB = 0.5  # Share of the episodes that start at the track's start, the rest mid-track
+START_DISTANCE = (0.5, 1.5)  # Distance of a mid-track start before its gate along the pass (m)
+START_OFFSET = 0.1  # Uniform offset of a mid-track start in the gate plane, each axis (m)
+START_SPEED = (0.0, 2.0)  # Speed of a mid-track start towards its gate (m/s)
+
+
+class EnvState(NamedTuple):
+    """State of all worlds."""
+
+    data: EnvData
+    from_start: Array  # Whether the running episode started at the track's start (n_envs,)
 
 
 class StepInfo(NamedTuple):
@@ -41,6 +58,7 @@ class StepInfo(NamedTuple):
     truncated: Array
     gates_passed: Array  # Gates passed in the episode so far (before a reset)
     steps: Array  # Steps of the episode so far (before a reset)
+    from_start: Array  # Whether the episode started at the track's start (before a reset)
 
 
 def drone_obs(data: EnvData) -> dict[str, Array]:
@@ -65,6 +83,40 @@ def true_gates_obs(data: EnvData) -> dict[str, Array]:
         The observation dict with a leading world axis.
     """
     return drone_obs(data) | {"gates_pos": data.gates_pos, "gates_quat": data.gates_quat}
+
+
+def start_before_gate(key: Array, gate_pos: Array, rot: Array) -> tuple[Array, Array]:
+    """Random position and velocity of a start before a gate, flying towards it.
+
+    Args:
+        key: Random key.
+        gate_pos: Gate center with shape (3,).
+        rot: Rotation of the gate's passing frame with shape (3, 3).
+
+    Returns:
+        Position and velocity in the world frame, each with shape (3,).
+    """
+    key_distance, key_offset, key_speed = jax.random.split(key, 3)
+    distance = jax.random.uniform(key_distance, minval=START_DISTANCE[0], maxval=START_DISTANCE[1])
+    offset = jax.random.uniform(key_offset, (2,), minval=-START_OFFSET, maxval=START_OFFSET)
+    speed = jax.random.uniform(key_speed, minval=START_SPEED[0], maxval=START_SPEED[1])
+    pos = gate_pos + rot @ jnp.concatenate((-distance[None], offset))
+    return pos, speed * rot[:, 0]
+
+
+def hover_rotor_speed(drone: str) -> float:
+    """Rotor speed (RPM) of the first-principles model at which the four rotors carry the weight.
+
+    Args:
+        drone: Drone name.
+
+    Returns:
+        The rotor speed in RPM.
+    """
+    p = load_params(Dynamics.first_principles, drone)
+    k0, k1, k2 = np.asarray(p["rpm2thrust"], dtype=float)
+    force = float(p["mass"]) * float(-np.asarray(p["gravity_vec"])[-1]) / 4
+    return float((-k1 + np.sqrt(k1**2 - 4 * k2 * (k0 - force))) / (2 * k2))
 
 
 class TrainEnv:
@@ -100,39 +152,98 @@ class TrainEnv:
         self.n_envs = n_envs
         self.n_gates = int(self.core.data.gate_sequence.shape[0])
         self._seed = seed
+        # Mid-air starts get hover rotor speeds; the other dynamics models have no rotor state
+        self._start_rotor_speed = (
+            hover_rotor_speed(config.sim.drone)
+            if config.sim.dynamics == "first_principles"
+            else None
+        )
 
-    def reset(self) -> EnvData:
+    def reset(self) -> EnvState:
         """Reset all worlds.
 
         Returns:
-            The env data.
+            The state of all worlds.
         """
         data, _ = self.core._reset(self.core.data, self._seed)
-        return data
+        return self._start_mid_track(data, jnp.ones(self.n_envs, dtype=bool))
 
-    @staticmethod
-    def observe(data: EnvData) -> tuple[Array, Array]:
-        """Policy observations and MPC states of all worlds.
+    def _reset_worlds(self, data: EnvData, mask: Array) -> EnvState:
+        """Reset the masked worlds, a share of them to mid-track starts.
 
         Args:
             data: The env data.
+            mask: Worlds to reset with shape (n_envs,).
+
+        Returns:
+            The state of all worlds; `from_start` is only meaningful for the reset worlds.
+        """
+        data, _ = self.core._reset(data, None, mask)
+        return self._start_mid_track(data, mask)
+
+    def _start_mid_track(self, data: EnvData, mask: Array) -> EnvState:
+        """Move a random share of the masked, freshly reset worlds to a start before a random gate.
+
+        Args:
+            data: The env data, with the masked worlds just reset.
+            mask: Freshly reset worlds with shape (n_envs,).
+
+        Returns:
+            The state of all worlds.
+        """
+        n = self.n_envs
+        key, key_share, key_gate, key_start = jax.random.split(data.sim_data.core.rng_key, 4)
+        mid_track = mask & (jax.random.uniform(key_share, (n,)) >= TRACK_START_PROB)
+        seq_index = jax.random.randint(key_gate, (n,), 1, self.n_gates)
+        gate_pos, rot = jax.vmap(gate_pose)(true_gates_obs(data), seq_index)
+        pos, vel = jax.vmap(start_before_gate)(jax.random.split(key_start, n), gate_pos, rot)
+
+        def put(old: Array, new: Array) -> Array:
+            return jnp.where(mid_track[:, None, None], new[:, None, :], old)
+
+        states = data.sim_data.states
+        rotor_vel = states.rotor_vel
+        if self._start_rotor_speed is not None:
+            rotor_vel = put(rotor_vel, jnp.full((n, 4), self._start_rotor_speed))
+        states = states.replace(
+            pos=put(states.pos, pos),
+            vel=put(states.vel, vel),
+            quat=put(states.quat, jnp.tile(jnp.array([0.0, 0.0, 0.0, 1.0]), (n, 1))),
+            ang_vel=put(states.ang_vel, jnp.zeros((n, 3))),
+            rotor_vel=rotor_vel,
+        )
+        core = data.sim_data.core.replace(rng_key=key)
+        data = data.replace(
+            sim_data=data.sim_data.replace(states=states, core=core),
+            n_gates_passed=jnp.where(mid_track[:, None], seq_index[:, None], data.n_gates_passed),
+            last_drone_pos=put(data.last_drone_pos, pos),
+        )
+        return EnvState(data=_update_visited_objects(data), from_start=~mid_track)
+
+    @staticmethod
+    def observe(state: EnvState) -> tuple[Array, Array]:
+        """Policy observations and MPC states of all worlds.
+
+        Args:
+            state: The state of all worlds.
 
         Returns:
             Observations with shape (n_envs, N_OBS) and MPC states with shape (n_envs, 12).
         """
-        drone = drone_obs(data)
+        drone = drone_obs(state.data)
         return jax.vmap(policy_observation)(drone), jax.vmap(mpc_state)(drone)
 
-    def step(self, data: EnvData, action: Array) -> tuple[EnvData, Array, StepInfo]:
+    def step(self, state: EnvState, action: Array) -> tuple[EnvState, Array, StepInfo]:
         """Step all worlds, compute the rewards and reset the worlds whose episode ended.
 
         Args:
-            data: The env data.
+            state: The state of all worlds.
             action: Actions [roll, pitch, yaw, thrust] with shape (n_envs, 4).
 
         Returns:
-            The new env data, the rewards with shape (n_envs,), and the step outcome.
+            The new state, the rewards with shape (n_envs,), and the step outcome.
         """
+        data = state.data
         before = true_gates_obs(data)
         target_index, _ = jax.vmap(target_gates)(before)
         target_pos, target_rot = jax.vmap(gate_pose)(before, target_index)
@@ -160,8 +271,13 @@ class TrainEnv:
             truncated=truncated & ~(crashed | finished | missed),
             gates_passed=n_after,
             steps=data.steps,
+            from_start=state.from_start,
         )
-        data = jax.lax.cond(
-            done.any(), lambda d: self.core._reset(d, None, done)[0], lambda d: d, data
+        reset = jax.lax.cond(
+            done.any(),
+            lambda d: self._reset_worlds(d, done),
+            lambda d: EnvState(d, state.from_start),
+            data,
         )
-        return data, reward.astype(jnp.float32), info
+        from_start = jnp.where(done, reset.from_start, state.from_start)
+        return EnvState(reset.data, from_start), reward.astype(jnp.float32), info

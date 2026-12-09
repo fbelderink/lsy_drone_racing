@@ -4,6 +4,11 @@ Settings follow the paper's Table II. The policy is a diagonal Gaussian in norma
 ([-1, 1] by the env's action limits) with a state-independent log standard deviation; its mean
 comes from `networks.build_actor`. Observations are normalized with running statistics, updated
 at every env step. Episodes that hit the step limit are treated as terminal (no bootstrapping).
+
+Two additions to the paper's settings keep the training from stalling: the log standard deviation
+has a lower bound, so that exploration does not die out before the first gates are found, and an
+update stops early once the policy moves too far from the one that collected the data (target KL,
+as in Stable-Baselines3).
 """
 
 from __future__ import annotations
@@ -24,9 +29,8 @@ if TYPE_CHECKING:
 
     from jax import Array
 
-    from lsy_drone_racing.control.ac_mpc.env import TrainEnv
+    from lsy_drone_racing.control.ac_mpc.env import EnvState, TrainEnv
     from lsy_drone_racing.control.ac_mpc.model import ModelParams
-    from lsy_drone_racing.envs.race_core import EnvData
 
 OBS_CLIP = 10.0  # Normalized observations are clipped to this magnitude
 
@@ -47,6 +51,8 @@ class PPOConfig:
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     init_log_std: float = -1.2
+    min_log_std: float = -2.0  # Lower bound of the log standard deviation (not in the paper)
+    target_kl: float = 0.02  # Stop an update once the approximate KL exceeds 1.5x this
 
 
 class RunningStats(NamedTuple):
@@ -76,16 +82,20 @@ class RunningStats(NamedTuple):
 
 
 class Episodes(NamedTuple):
-    """Sums over the episodes that ended in one update, for logging."""
+    """Sums over the episodes that ended in one update, for logging.
+
+    Gates, finishes and lap times only count the episodes that started at the track's start.
+    """
 
     count: Array
     returns: Array
-    finished: Array
     crashed: Array
     missed: Array
     truncated: Array
-    gates: Array
-    finish_steps: Array  # Sum of the episode lengths of finished episodes
+    start_count: Array  # Episodes that started at the track's start
+    start_finished: Array
+    start_gates: Array
+    start_finish_steps: Array  # Sum of the episode lengths of finished episodes
 
 
 class Transition(NamedTuple):
@@ -107,7 +117,7 @@ class TrainState:
     params: dict  # {"actor": ..., "critic": ..., "log_std": (4,)}
     opt_state: optax.OptState
     obs_stats: RunningStats
-    env_data: EnvData
+    env_state: EnvState
     obs: Array  # Raw observations of the current env states (n_envs, n_obs)
     mpc_state: Array  # (n_envs, 12)
     episode_return: Array  # Return of the running episodes (n_envs,)
@@ -118,6 +128,11 @@ def gaussian_log_prob(action: Array, mean: Array, log_std: Array) -> Array:
     """Log density of a diagonal Gaussian, summed over the last axis."""
     z = (action - mean) / jnp.exp(log_std)
     return jnp.sum(-0.5 * z**2 - log_std - 0.5 * jnp.log(2 * jnp.pi), axis=-1)
+
+
+def bounded_log_std(params: dict, min_log_std: float) -> Array:
+    """The policy's log standard deviation, bounded from below."""
+    return jnp.maximum(params["log_std"], min_log_std)
 
 
 def gaussian_entropy(log_std: Array) -> Array:
@@ -194,8 +209,8 @@ class PPO:
         Returns:
             The initial training state.
         """
-        data = self.env.reset()
-        obs, mpc_state = self.env.observe(data)
+        env_state = self.env.reset()
+        obs, mpc_state = self.env.observe(env_state)
         key, actor_key, critic_key = jax.random.split(key, 3)
         params = {
             "actor": self._actor.init(actor_key, obs[0]),
@@ -206,7 +221,7 @@ class PPO:
             params=params,
             opt_state=self._tx.init(params),
             obs_stats=RunningStats.create(obs.shape[-1]),
-            env_data=data,
+            env_state=env_state,
             obs=obs,
             mpc_state=mpc_state,
             episode_return=jnp.zeros(self.env.n_envs),
@@ -234,30 +249,33 @@ class PPO:
         obs = stats.normalize(state.obs)
         mean, value = self.policy(state.params, obs, state.mpc_state)
         key, noise_key = jax.random.split(state.key)
-        log_std = state.params["log_std"]
+        log_std = bounded_log_std(state.params, self.config.min_log_std)
         action = mean + jnp.exp(log_std) * jax.random.normal(noise_key, mean.shape)
         log_prob = gaussian_log_prob(action, mean, log_std)
         env_action = denormalize_action(action, self.model)
-        data, reward, info = self.env.step(state.env_data, env_action)
-        next_obs, next_mpc_state = self.env.observe(data)
+        env_state, reward, info = self.env.step(state.env_state, env_action)
+        next_obs, next_mpc_state = self.env.observe(env_state)
         episode_return = state.episode_return + reward
         transition = Transition(
             obs, state.mpc_state, action, log_prob, value, reward, info.done.astype(jnp.float32)
         )
         ended = info.done.astype(jnp.float32)
+        start_ended = ended * info.from_start
+        start_finished = info.finished & info.from_start
         episodes = Episodes(
             count=ended.sum(),
             returns=(episode_return * ended).sum(),
-            finished=info.finished.sum(),
             crashed=info.crashed.sum(),
             missed=info.missed.sum(),
             truncated=info.truncated.sum(),
-            gates=(info.gates_passed * ended).sum(),
-            finish_steps=(info.steps * info.finished).sum(),
+            start_count=start_ended.sum(),
+            start_finished=start_finished.sum(),
+            start_gates=(info.gates_passed * start_ended).sum(),
+            start_finish_steps=(info.steps * start_finished).sum(),
         )
         state = state.replace(
             obs_stats=stats,
-            env_data=data,
+            env_state=env_state,
             obs=next_obs,
             mpc_state=next_mpc_state,
             episode_return=episode_return * (1.0 - ended),
@@ -269,28 +287,41 @@ class PPO:
         """PPO loss of a minibatch."""
         t, advantage, target = batch
         mean, value = self.policy(params, t.obs, t.mpc_state)
-        log_prob = gaussian_log_prob(t.action, mean, params["log_std"])
+        log_std = bounded_log_std(params, self.config.min_log_std)
+        log_prob = gaussian_log_prob(t.action, mean, log_std)
         ratio = jnp.exp(log_prob - t.log_prob)
         advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
         clipped = jnp.clip(ratio, 1 - self.config.clip, 1 + self.config.clip)
         actor_loss = -jnp.minimum(ratio * advantage, clipped * advantage).mean()
         value_loss = 0.5 * ((value - target) ** 2).mean()
-        entropy = gaussian_entropy(params["log_std"])
+        entropy = gaussian_entropy(log_std)
         loss = actor_loss + self.config.vf_coef * value_loss - self.config.ent_coef * entropy
         approx_kl = ((ratio - 1) - jnp.log(ratio)).mean()
         return loss, {"actor_loss": actor_loss, "value_loss": value_loss, "approx_kl": approx_kl}
 
     def _minibatch_step(self, carry: tuple, batch: tuple) -> tuple[tuple, dict]:
-        """One gradient step."""
-        params, opt_state, lr = carry
+        """One gradient step, skipped once the policy has moved too far (target KL).
+
+        As in Stable-Baselines3, the KL is measured on the minibatch before its step, and all
+        further steps of the update are skipped once it exceeds 1.5 times the target.
+        """
+        params, opt_state, lr, stopped = carry
         grads, metrics = jax.grad(self._loss, has_aux=True)(params, batch)
-        updates, opt_state = self._tx.update(grads, opt_state, params)
-        params = optax.apply_updates(params, jax.tree.map(lambda u: -lr * u, updates))
-        return (params, opt_state, lr), metrics
+        stopped = stopped | (metrics["approx_kl"] > 1.5 * self.config.target_kl)
+        updates, new_opt_state = self._tx.update(grads, opt_state, params)
+        new_params = optax.apply_updates(params, jax.tree.map(lambda u: -lr * u, updates))
+
+        def keep(old: Array, new: Array) -> Array:
+            return jnp.where(stopped, old, new)
+
+        params = jax.tree.map(keep, params, new_params)
+        opt_state = jax.tree.map(keep, opt_state, new_opt_state)
+        metrics["grad_steps"] = 1.0 - stopped.astype(jnp.float32)
+        return (params, opt_state, lr, stopped), metrics
 
     def _epoch(self, carry: tuple, _: None) -> tuple[tuple, dict]:
         """One pass over the shuffled rollout in minibatches."""
-        params, opt_state, lr, key, batch = carry
+        params, opt_state, lr, stopped, key, batch = carry
         key, perm_key = jax.random.split(key)
         n = batch[1].shape[0]
         n_minibatches = n // self.config.minibatch_size
@@ -298,10 +329,10 @@ class PPO:
         minibatches = jax.tree.map(
             lambda x: x[perm].reshape(n_minibatches, -1, *x.shape[1:]), batch
         )
-        (params, opt_state, _), metrics = jax.lax.scan(
-            self._minibatch_step, (params, opt_state, lr), minibatches
+        (params, opt_state, _, stopped), metrics = jax.lax.scan(
+            self._minibatch_step, (params, opt_state, lr, stopped), minibatches
         )
-        return (params, opt_state, lr, key, batch), metrics
+        return (params, opt_state, lr, stopped, key, batch), metrics
 
     def _update(self, state: TrainState, lr: Array) -> tuple[TrainState, dict]:
         """Collect a rollout and train on it.
@@ -328,12 +359,14 @@ class PPO:
 
         batch = jax.tree.map(flatten, (transitions, advantage, target))
         key, epoch_key = jax.random.split(state.key)
-        carry = (state.params, state.opt_state, lr, epoch_key, batch)
+        carry = (state.params, state.opt_state, lr, jnp.array(False), epoch_key, batch)
         (params, opt_state, *_), metrics = jax.lax.scan(
             self._epoch, carry, None, length=cfg.n_epochs
         )
+        grad_steps = metrics.pop("grad_steps").sum()
         metrics = jax.tree.map(jnp.mean, metrics)
+        metrics["grad_steps"] = grad_steps
         metrics |= jax.tree.map(jnp.sum, episodes._asdict())
         metrics["mean_reward"] = transitions.reward.mean()
-        metrics["log_std"] = params["log_std"].mean()
+        metrics["log_std"] = bounded_log_std(params, cfg.min_log_std).mean()
         return state.replace(params=params, opt_state=opt_state, key=key), metrics
