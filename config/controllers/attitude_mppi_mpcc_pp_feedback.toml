@@ -2,18 +2,19 @@
 # sampling on non-uniform time grids. The schema with the meaning of every parameter is
 # `FeedbackMPCCPPParams` in `lsy_drone_racing/control/mpcc/config.py`.
 #
-# Starting values, not tuned yet: the cost weights of `attitude_mppi_mpcc_pp_spline_tuned.toml`,
+# Starting values, not tuned yet (except the discount, the fastest of a few tried): the cost weights of `attitude_mppi_mpcc_pp_spline_tuned.toml`,
 # the grid and the tracking controller of `attitude_mppi.toml` (`[grid]`, `[feedback]`). The
 # penalties on what the noise causes (`r_du`, `q_rates_rp`) are scaled by (old sigma / new sigma)^2
 # per channel for the noise of `attitude_mppi.toml`.
 
 horizon = 30  # Grid steps, spread over 1 to 3 s by [grid]
 tunnel_w_nominal = 0.4  # Tunnel half-width in meters away from gates
-# The curvature speed cap of MPCC++ is off: so high that it never binds. The longer horizon is meant
-# to see turns early enough without it.
-a_lat = 1e6
-a_brake = 1e6
-discount_tau = 1.0  # Time constant in seconds of the cost's discount
+# Progress speed profile along the path: sideways acceleration in m/s^2 in turns and deceleration
+# in m/s^2 before them, the values of `attitude_mppi_mpcc_pp_spline_tuned.toml`. Without it, the
+# sampled progress outruns the drone in turns.
+a_lat = 15.963430302412242
+a_brake = 9.48815786769999
+discount_tau = 0.45  # Time constant in seconds of the cost's discount
 sigma_dt_exponent = 2.0  # Longer grid steps get less offset noise
 delta_decay = 0.95  # Factor on the warm-started offsets
 

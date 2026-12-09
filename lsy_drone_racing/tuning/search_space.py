@@ -294,29 +294,27 @@ def pp_spline_space(start_file: Path = PP_SPLINE_PARAMS_FILE) -> SearchSpace:
 # Ranges that differ from the spline MPCC++'s for MPCC++ with feedback sampling, whose noise is on
 # offsets from a tracking controller and shrinks on long grid steps
 PP_FEEDBACK_RANGES = {
-    "sigma_roll_pitch": (0.3, 1.0),
-    "sigma_thrust": (0.05, 0.5),
+    "sigma_roll_pitch": (0.1, 1.0),
+    "sigma_thrust": (0.03, 0.5),
     "sigma_dv_theta": (1.0, 15.0),
     "target_ess": (0.005, 0.15),
 }
-# The spline MPCC++ variables without the curvature speed cap, which stays off, plus the discount
-# and the tracking controller. kp_scale and kd_scale multiply the start's gains.
+# The spline MPCC++ variables plus the discount, the noise's shrinking on long steps and the
+# tracking controller. kp_scale and kd_scale multiply the start's gains.
 PP_FEEDBACK_BOUNDS = tuple(
     Bound(bound.name, *PP_FEEDBACK_RANGES[bound.name], bound.log)
     if bound.name in PP_FEEDBACK_RANGES
     else bound
     for bound in PP_SPLINE_BOUNDS
-    if bound.name not in ("a_lat", "a_brake")
 ) + (
+    Bound("sigma_dt_exponent", 0.5, 3.0, log=False),  # Noise shrinking on long grid steps
     Bound("discount_tau", 0.2, 3.0, log=True),  # Time constant of the cost's discount in s
     Bound("lookahead", 0.2, 1.0, log=False),  # Pursued point ahead of the progress in m
     Bound("k_lag", 0.5, 6.0, log=True),  # Gain on the lag behind the progress in 1/s
     Bound("kp_scale", 0.5, 2.0, log=True),  # Factor on the position gains
     Bound("kd_scale", 0.5, 2.0, log=True),  # Factor on the velocity gains
 )
-PP_FEEDBACK_DIRECT = tuple(
-    name for name in PP_SPLINE_DIRECT if name not in ("a_lat", "a_brake")
-) + ("discount_tau", "lookahead", "k_lag")
+PP_FEEDBACK_DIRECT = PP_SPLINE_DIRECT + ("sigma_dt_exponent", "discount_tau", "lookahead", "k_lag")
 
 
 def pp_feedback_space() -> SearchSpace:
@@ -336,10 +334,10 @@ def pp_feedback_space() -> SearchSpace:
 
     def default_values() -> dict[str, float]:
         values = mpcc_pp_default_values(start)
-        for name in ("horizon", "a_lat", "a_brake"):
-            del values[name]
+        del values["horizon"]
         return values | {
             "r_du_scale": 1.0,
+            "sigma_dt_exponent": start.sigma_dt_exponent,
             "discount_tau": start.discount_tau,
             "lookahead": start.tracking.lookahead,
             "k_lag": start.tracking.k_lag,

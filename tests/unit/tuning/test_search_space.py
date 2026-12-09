@@ -161,12 +161,14 @@ def test_pp_spline_start_must_not_change_unsearched_parameters(tmp_path: Path):
 def test_pp_feedback_defaults_reproduce_the_controllers_file():
     space = SEARCH_SPACES["pp_feedback"]
     names = [bound.name for bound in space.bounds]
-    assert "a_lat" not in names and "a_brake" not in names and "horizon" not in names
+    assert "a_lat" in names and "sigma_dt_exponent" in names and "horizon" not in names
     params = load_params(FeedbackMPCCPPParams, PP_FEEDBACK_FILE)
     overrides = space.to_overrides(space.default_values())
     reproduced = load_params(FeedbackMPCCPPParams, PP_FEEDBACK_FILE, overrides)
     assert reproduced.tracking == params.tracking
     assert reproduced.discount_tau == params.discount_tau
+    assert reproduced.sigma_dt_exponent == params.sigma_dt_exponent
+    assert reproduced.a_lat == params.a_lat
     np.testing.assert_allclose(reproduced.weights.r_du, params.weights.r_du)
     assert reproduced.weights.r_v_theta == pytest.approx(params.weights.r_v_theta)
     assert reproduced.weights.r_v_theta_unrevealed == pytest.approx(
