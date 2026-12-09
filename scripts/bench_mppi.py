@@ -4,16 +4,20 @@ Run as:
 
     $ python scripts/bench_mppi.py --variants=default,no_discount --n_seeds=100 --rngs=0,1,2
     $ python scripts/bench_mppi.py --variants=config/controllers/attitude_mppi_lab.toml
+    $ python scripts/bench_mppi.py --config=scenarios/ci/rand_2x.toml  # a scenario
 
 A variant is a TOML file of MPPI parameters, applied as overrides on top of the controller's config
 (`config/controllers/attitude_mppi.toml`), like the `[controller.mppi]` section of a race config. A
 variant is given by name, for `benchmarks/mppi/variants/<name>.toml`, or as path to any such file,
 e.g. a full controller config; its name is then the file name without extension. Each variant is
 evaluated on the seeds 1 to `n_seeds` of the given race config, so all variants run on identical
-tracks and disturbances. Every episode records the outcome (success, gate, obstacle, out of bounds,
-ground, timeout, missed gate), the number of gates passed, the lap time and the speed.
+tracks and disturbances. The race config can also be a scenario in `config/scenarios/` (a race
+config with changed randomization, see `load_scenario`). Every episode records the outcome
+(success, gate, obstacle, out of bounds, ground, timeout, missed gate), the number of gates passed,
+the lap time and the speed.
 
-Results are written to `benchmarks/mppi/results/<config stem>/<variant>.json`, with the git commit
+Results are written to `benchmarks/mppi/results/<config without .toml>/<variant>.json`, e.g.
+`results/scenarios/ci/nominal/default.json`, with the git commit
 they were run on, and a summary table is printed. `--compare=default` prints paired differences
 against another variant's results. `--upload` logs every evaluated variant to the central W&B
 project of evaluations, see `lsy_drone_racing/utils/eval_wandb.py`.
@@ -44,6 +48,7 @@ ROOT = Path(__file__).parents[1]
 TASKS_PER_WORKER = 5
 RESULTS = ROOT / "benchmarks" / "mppi" / "results"
 VARIANTS = ROOT / "benchmarks" / "mppi" / "variants"
+SCENARIOS = ROOT / "config" / "scenarios"
 logger = logging.getLogger("bench_mppi")
 
 
@@ -109,9 +114,9 @@ def run_episode(config_name: str, controller: str, params: dict, seed: int) -> d
     import gymnasium
     from gymnasium.wrappers.jax_to_numpy import JaxToNumpy
 
-    from lsy_drone_racing.utils import load_config, load_controller
+    from lsy_drone_racing.utils import load_controller
 
-    config = load_config(ROOT / "config" / config_name)
+    config = load_race_config(config_name)
     config.sim.render = False
     config.controller.mppi = params
     controller_cls = load_controller(Path(controller))
@@ -214,9 +219,22 @@ HEADER = (
 )
 
 
+def load_race_config(name: str) -> Any:
+    """Load a race config or a scenario (in `config/scenarios/`), given relative to `config/`."""
+    from lsy_drone_racing.utils import load_config, load_scenario
+
+    path = ROOT / "config" / name
+    return load_scenario(path) if path.is_relative_to(SCENARIOS) else load_config(path)
+
+
+def results_dir(config: str) -> Path:
+    """Directory of the results on a race config: its path in `config/` without `.toml`."""
+    return RESULTS / Path(config).with_suffix("")
+
+
 def load_results(config: str, name: str) -> list[dict] | None:
     """Load the stored records of a variant, or None if it was not run."""
-    path = RESULTS / Path(config).stem / f"{name}.json"
+    path = results_dir(config) / f"{name}.json"
     return json.loads(path.read_text())["records"] if path.exists() else None
 
 
@@ -270,7 +288,7 @@ def main(
             to TOML files of MPPI parameters.
         n_seeds: Number of seeds per variant.
         seed_start: First seed.
-        config: Config file in `config/`.
+        config: Race config or scenario, relative to `config/` (e.g. `scenarios/ci/nominal.toml`).
         controller: Controller file in `lsy_drone_racing/control/`.
         workers: Number of parallel processes, each pinned to one physical core.
         compare: Variant to compare against seed by seed, or None.
@@ -285,7 +303,7 @@ def main(
     files = {f.stem: f for f in map(variant_file, variants)}
     params = {name: tomllib.loads(f.read_text()) for name, f in files.items()}
     names = list(files)
-    out_dir = RESULTS / Path(config).stem
+    out_dir = results_dir(config)
     out_dir.mkdir(parents=True, exist_ok=True)
     seeds = list(range(seed_start, seed_start + n_seeds))
     rngs = [int(r) for r in str(rngs).strip("()").split(",") if r.strip() != ""]
