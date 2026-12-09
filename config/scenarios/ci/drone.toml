@@ -1,8 +1,8 @@
 # CI evaluation scenario (half of the race track, faster): a heavier randomized drone
 # Overlay on config/real_track_shorter.toml: only the sections below differ from it, see
 # `load_scenario`.
-# The track randomization stays the base's: in the lab, gates and obstacles are measured precisely,
-# the sim-to-real gap is mostly in the drone.
+# The focus is the drone, where most of the sim-to-real gap is; the track is randomized only a bit
+# more than in the race (1.5x), as gates and obstacles are measured precisely in the lab.
 base = "real_track_shorter.toml"
 
 # Mass of the race drone: 43.4 g nominal, randomized by +-15 % (base: +-5 g, ~12 %). Inertia stays
@@ -11,3 +11,23 @@ base = "real_track_shorter.toml"
 [env.randomizations.drone_mass.kwargs]
 maxval = 0.0065
 minval = -0.0065
+
+# Command noise, normal with this standard deviation on [roll, pitch, yaw] in rad and thrust in N
+# (base: 0.001): ~0.6 deg on the attitude and ~2 % of the hover thrust, of the order of real command
+# and estimation jitter. The start position stays the base's +-10 cm, more would mostly spread the
+# lap times.
+[env.disturbances.action]
+scale = 0.01
+
+# Track randomization scaled 1.5x from the base (gates, gate rotations, obstacles)
+[env.randomizations.gate_pos.kwargs]
+maxval = [0.075, 0.075, 0.075]
+minval = [-0.075, -0.075, -0.075]
+
+[env.randomizations.gate_rpy.kwargs]
+maxval = [0.045, 0.12, 0.15]
+minval = [-0.045, -0.12, -0.15]
+
+[env.randomizations.obstacle_pos.kwargs]
+maxval = [0.225, 0.225, 0.075]
+minval = [-0.225, -0.225, -0.075]
