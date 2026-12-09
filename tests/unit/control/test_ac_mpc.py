@@ -15,6 +15,7 @@ from lsy_drone_racing.control.ac_mpc.env import (
     START_DISTANCE,
     START_OFFSET,
     START_SPEED,
+    START_XY_LIMIT,
     hover_rotor_speed,
     start_before_gate,
 )
@@ -416,6 +417,17 @@ def test_start_before_gate_flies_towards_the_gate() -> None:
         speed = jnp.linalg.norm(vel)
         assert START_SPEED[0] <= speed <= START_SPEED[1] + 1e-6
         np.testing.assert_allclose(vel, speed * rot[:, 0], atol=1e-6)
+
+
+@pytest.mark.unit
+def test_start_before_gate_stays_inside_the_arena() -> None:
+    """A reverse pass of a gate at x = 2 m starts on its +x side, at most up to the limit."""
+    gate = jnp.array([2.0, 0.0, 0.67])
+    rot = pass_frame(jnp.asarray(R.from_euler("z", 0.0).as_quat()), -1.0)
+    for key in jax.random.split(jax.random.key(1), 20):
+        pos, _ = start_before_gate(key, gate, rot)
+        assert pos[0] > gate[0]
+        assert jnp.all(jnp.abs(pos[:2]) <= START_XY_LIMIT + START_OFFSET + 1e-6)
 
 
 @pytest.mark.unit

@@ -39,6 +39,9 @@ TRACK_START_PROB = 0.5  # Share of the episodes that start at the track's start,
 START_DISTANCE = (0.5, 1.5)  # Distance of a mid-track start before its gate along the pass (m)
 START_OFFSET = 0.1  # Uniform offset of a mid-track start in the gate plane, each axis (m)
 START_SPEED = (0.0, 2.0)  # Speed of a mid-track start towards its gate (m/s)
+# Mid-track starts stay this far inside the env's hard-coded xy position limits (+-3 m), where the
+# drone would be disabled; starts that would lie beyond are moved closer to their gate (m).
+START_XY_LIMIT = 2.8
 
 
 class EnvState(NamedTuple):
@@ -88,6 +91,9 @@ def true_gates_obs(data: EnvData) -> dict[str, Array]:
 def start_before_gate(key: Array, gate_pos: Array, rot: Array) -> tuple[Array, Array]:
     """Random position and velocity of a start before a gate, flying towards it.
 
+    The distance to the gate is shortened where needed to keep the start within
+    `START_XY_LIMIT` in x and y.
+
     Args:
         key: Random key.
         gate_pos: Gate center with shape (3,).
@@ -100,6 +106,11 @@ def start_before_gate(key: Array, gate_pos: Array, rot: Array) -> tuple[Array, A
     distance = jax.random.uniform(key_distance, minval=START_DISTANCE[0], maxval=START_DISTANCE[1])
     offset = jax.random.uniform(key_offset, (2,), minval=-START_OFFSET, maxval=START_OFFSET)
     speed = jax.random.uniform(key_speed, minval=START_SPEED[0], maxval=START_SPEED[1])
+    # Largest distance along -x of the passing frame that stays within the xy limits
+    away = -rot[:2, 0]
+    room = jnp.where(away > 0, START_XY_LIMIT - gate_pos[:2], -START_XY_LIMIT - gate_pos[:2])
+    safe = jnp.where(jnp.abs(away) > 1e-6, room / jnp.where(away == 0, 1.0, away), jnp.inf)
+    distance = jnp.minimum(distance, jnp.min(safe))
     pos = gate_pos + rot @ jnp.concatenate((-distance[None], offset))
     return pos, speed * rot[:, 0]
 
