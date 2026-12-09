@@ -57,6 +57,7 @@ def episode_summary(metrics: dict[str, float], freq: int) -> dict[str, float]:
         "crash_rate": metrics["crashed"] / n if n else math.nan,
         "miss_rate": metrics["missed"] / n if n else math.nan,
         "idle_rate": metrics["idle"] / n if n else math.nan,
+        "outside_rate": metrics["outside"] / n if n else math.nan,
         "mean_gates": metrics["start_gates"] / n_start if n_start else math.nan,
         "finish_rate": finished / n_start if n_start else math.nan,
         "lap_time": metrics["start_finish_steps"] / finished / freq if finished else math.nan,
@@ -133,13 +134,14 @@ def main(
             log.write(json.dumps(row) + "\n")
             log.flush()
             logger.info(
-                "it %d  steps %.2e  %.0f s  return %.2f  crash %.2f  miss %.2f  idle %.2f  "
-                "gates %.2f  finish %.3f  lap %.2f s  log_std %.2f  grad steps %.0f",
+                "it %d  steps %.2e  %.0f s  return %.2f  crash %.2f (outside %.2f)  miss %.2f  "
+                "idle %.2f  gates %.2f  finish %.3f  lap %.2f s  log_std %.2f  grad steps %.0f",
                 iteration,
                 env_steps,
                 row["elapsed"],
                 row["mean_return"],
                 row["crash_rate"],
+                row["outside_rate"],
                 row["miss_rate"],
                 row["idle_rate"],
                 row["mean_gates"],

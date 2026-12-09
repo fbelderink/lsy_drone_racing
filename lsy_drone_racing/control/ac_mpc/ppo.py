@@ -92,6 +92,7 @@ class Episodes(NamedTuple):
     crashed: Array
     missed: Array
     idle: Array
+    outside: Array
     truncated: Array
     start_count: Array  # Episodes that started at the track's start
     start_finished: Array
@@ -285,6 +286,7 @@ class PPO:
             crashed=info.crashed.sum(),
             missed=info.missed.sum(),
             idle=info.idle.sum(),
+            outside=info.outside.sum(),
             truncated=info.truncated.sum(),
             start_count=start_ended.sum(),
             start_finished=start_finished.sum(),

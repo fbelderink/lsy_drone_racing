@@ -15,8 +15,8 @@ from lsy_drone_racing.control.ac_mpc.env import (
     START_DISTANCE,
     START_OFFSET,
     START_SPEED,
-    START_XY_LIMIT,
     hover_rotor_speed,
+    outside_limits,
     start_before_gate,
 )
 from lsy_drone_racing.control.ac_mpc.ilqr import linearize, nominal_inputs, rollout, solve
@@ -414,12 +414,16 @@ def test_log_std_floor() -> None:
 # region Mid-track starts
 
 
+XY_LOW = jnp.array([-2.3, -1.55])
+XY_HIGH = jnp.array([2.3, 1.55])
+
+
 @pytest.mark.unit
 def test_start_before_gate_flies_towards_the_gate() -> None:
-    gate = jnp.array([1.0, 2.0, 1.0])
+    gate = jnp.array([0.5, 0.2, 1.0])
     rot = pass_frame(jnp.asarray(R.from_euler("z", 0.8).as_quat()), -1.0)
     for key in jax.random.split(jax.random.key(0), 20):
-        pos, vel = start_before_gate(key, gate, rot)
+        pos, vel = start_before_gate(key, gate, rot, XY_LOW, XY_HIGH)
         local = rot.T @ (pos - gate)
         assert START_DISTANCE[0] <= -local[0] <= START_DISTANCE[1]
         assert jnp.all(jnp.abs(local[1:]) <= START_OFFSET + 1e-6)
@@ -429,14 +433,24 @@ def test_start_before_gate_flies_towards_the_gate() -> None:
 
 
 @pytest.mark.unit
-def test_start_before_gate_stays_inside_the_arena() -> None:
-    """A reverse pass of a gate at x = 2 m starts on its +x side, at most up to the limit."""
+def test_start_before_gate_stays_within_bounds() -> None:
+    """A reverse pass of a gate at x = 2 m starts on its +x side, at most up to the bound."""
     gate = jnp.array([2.0, 0.0, 0.67])
     rot = pass_frame(jnp.asarray(R.from_euler("z", 0.0).as_quat()), -1.0)
     for key in jax.random.split(jax.random.key(1), 20):
-        pos, _ = start_before_gate(key, gate, rot)
-        assert pos[0] > gate[0]
-        assert jnp.all(jnp.abs(pos[:2]) <= START_XY_LIMIT + START_OFFSET + 1e-6)
+        pos, _ = start_before_gate(key, gate, rot, XY_LOW, XY_HIGH)
+        assert gate[0] < pos[0] <= XY_HIGH[0] + 1e-6
+        assert XY_LOW[1] - START_OFFSET <= pos[1] <= XY_HIGH[1] + START_OFFSET
+
+
+@pytest.mark.unit
+def test_outside_limits_ignores_the_floor() -> None:
+    low, high = jnp.array([-2.5, -1.75, -0.001]), jnp.array([2.5, 1.75, 2.0])
+    assert not outside_limits(jnp.array([2.4, -1.7, 1.9]), low, high)
+    assert not outside_limits(jnp.array([0.0, 0.0, -0.01]), low, high)  # On the floor
+    assert outside_limits(jnp.array([2.6, 0.0, 1.0]), low, high)
+    assert outside_limits(jnp.array([0.0, -1.8, 1.0]), low, high)
+    assert outside_limits(jnp.array([0.0, 0.0, 2.1]), low, high)
 
 
 @pytest.mark.unit

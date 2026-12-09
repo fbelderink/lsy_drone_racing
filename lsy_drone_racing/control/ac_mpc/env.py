@@ -4,7 +4,9 @@
 functions of it. `TrainEnv` wraps them into pure functions as well, so a whole rollout can run in
 one `jax.lax.scan` on the GPU. Episodes end on a crash, a gate miss, the finish, the step limit or,
 for episodes from the track's start, when the drone has not taken off within `TAKEOFF_STEPS`. The
-ended worlds are reset in the same step.
+ended worlds are reset in the same step. Leaving the track's safety limits counts as a crash, as in
+the evaluation (`tuning/episode.py`) and on the real track; the simulator alone only disables the
+drone at its own, wider position limits.
 
 To explore beyond the first gate, a share of the episodes starts mid-track (Song et al., IROS
 2021): in the air before a random gate of the sequence, with the gates before it counted as passed.
@@ -40,9 +42,9 @@ TRACK_START_PROB = 0.5  # Share of the episodes that start at the track's start,
 START_DISTANCE = (0.5, 1.5)  # Distance of a mid-track start before its gate along the pass (m)
 START_OFFSET = 0.1  # Uniform offset of a mid-track start in the gate plane, each axis (m)
 START_SPEED = (0.0, 2.0)  # Speed of a mid-track start towards its gate (m/s)
-# Mid-track starts stay this far inside the env's hard-coded xy position limits (+-3 m), where the
-# drone would be disabled; starts that would lie beyond are moved closer to their gate (m).
-START_XY_LIMIT = 2.8
+# Mid-track starts stay this far inside the track's safety limits in x and y; starts that would lie
+# beyond are moved closer to their gate (m).
+START_LIMIT_MARGIN = 0.2
 # An episode from the track's start ends as idle (penalized like a crash) if the drone is still
 # below this height after this many steps: otherwise staying on the ground is a safe local optimum.
 TAKEOFF_STEPS = 50
@@ -64,6 +66,7 @@ class StepInfo(NamedTuple):
     crashed: Array
     missed: Array
     idle: Array
+    outside: Array  # Left the safety limits (also counted in `crashed`)
     truncated: Array
     gates_passed: Array  # Gates passed in the episode so far (before a reset)
     steps: Array  # Steps of the episode so far (before a reset)
@@ -94,16 +97,20 @@ def true_gates_obs(data: EnvData) -> dict[str, Array]:
     return drone_obs(data) | {"gates_pos": data.gates_pos, "gates_quat": data.gates_quat}
 
 
-def start_before_gate(key: Array, gate_pos: Array, rot: Array) -> tuple[Array, Array]:
+def start_before_gate(
+    key: Array, gate_pos: Array, rot: Array, xy_low: Array, xy_high: Array
+) -> tuple[Array, Array]:
     """Random position and velocity of a start before a gate, flying towards it.
 
-    The distance to the gate is shortened where needed to keep the start within
-    `START_XY_LIMIT` in x and y.
+    The distance to the gate is shortened where needed to keep the start within the given x and y
+    bounds (the gate itself must lie within them).
 
     Args:
         key: Random key.
         gate_pos: Gate center with shape (3,).
         rot: Rotation of the gate's passing frame with shape (3, 3).
+        xy_low: Lower bounds of the start's x and y with shape (2,).
+        xy_high: Upper bounds of the start's x and y with shape (2,).
 
     Returns:
         Position and velocity in the world frame, each with shape (3,).
@@ -114,11 +121,28 @@ def start_before_gate(key: Array, gate_pos: Array, rot: Array) -> tuple[Array, A
     speed = jax.random.uniform(key_speed, minval=START_SPEED[0], maxval=START_SPEED[1])
     # Largest distance along -x of the passing frame that stays within the xy limits
     away = -rot[:2, 0]
-    room = jnp.where(away > 0, START_XY_LIMIT - gate_pos[:2], -START_XY_LIMIT - gate_pos[:2])
+    room = jnp.where(away > 0, xy_high - gate_pos[:2], xy_low - gate_pos[:2])
     safe = jnp.where(jnp.abs(away) > 1e-6, room / jnp.where(away == 0, 1.0, away), jnp.inf)
     distance = jnp.minimum(distance, jnp.min(safe))
     pos = gate_pos + rot @ jnp.concatenate((-distance[None], offset))
     return pos, speed * rot[:, 0]
+
+
+def outside_limits(pos: Array, low: Array, high: Array) -> Array:
+    """Whether a drone is outside the safety limits, as `tuning.episode.outside_limits` checks it.
+
+    The floor (the lower z-limit) is not checked: the drone starts on it, and the simulator already
+    disables the drone on floor contact.
+
+    Args:
+        pos: Drone position with shape (3,).
+        low: Lower position limits with shape (3,).
+        high: Upper position limits with shape (3,).
+
+    Returns:
+        Whether the drone is outside, a boolean scalar.
+    """
+    return jnp.any(pos[:2] < low[:2]) | jnp.any(pos > high)
 
 
 def hover_rotor_speed(drone: str) -> float:
@@ -169,6 +193,9 @@ class TrainEnv:
         self.n_envs = n_envs
         self.n_gates = int(self.core.data.gate_sequence.shape[0])
         self._seed = seed
+        limits = config.env.track.safety_limits
+        self._limit_low = jnp.asarray(limits.pos_limit_low, dtype=jnp.float32)
+        self._limit_high = jnp.asarray(limits.pos_limit_high, dtype=jnp.float32)
         # Mid-air starts get hover rotor speeds; the other dynamics models have no rotor state
         self._start_rotor_speed = (
             hover_rotor_speed(config.sim.drone)
@@ -213,7 +240,13 @@ class TrainEnv:
         mid_track = mask & (jax.random.uniform(key_share, (n,)) >= TRACK_START_PROB)
         seq_index = jax.random.randint(key_gate, (n,), 1, self.n_gates)
         gate_pos, rot = jax.vmap(gate_pose)(true_gates_obs(data), seq_index)
-        pos, vel = jax.vmap(start_before_gate)(jax.random.split(key_start, n), gate_pos, rot)
+        pos, vel = jax.vmap(start_before_gate, in_axes=(0, 0, 0, None, None))(
+            jax.random.split(key_start, n),
+            gate_pos,
+            rot,
+            self._limit_low[:2] + START_LIMIT_MARGIN,
+            self._limit_high[:2] - START_LIMIT_MARGIN,
+        )
 
         def put(old: Array, new: Array) -> Array:
             return jnp.where(mid_track[:, None, None], new[:, None, :], old)
@@ -273,7 +306,11 @@ class TrainEnv:
         n_after = after["n_gates_passed"]
         finished = n_after >= self.n_gates
         passed = n_after > n_before
-        crashed = terminated[:, 0] & ~finished
+        outside = jax.vmap(outside_limits, in_axes=(0, None, None))(
+            after["pos"], self._limit_low, self._limit_high
+        )
+        outside = outside & ~terminated[:, 0] & ~finished
+        crashed = (terminated[:, 0] & ~finished) | outside
         crossed, radius = jax.vmap(plane_crossing)(prev_pos, after["pos"], target_pos, target_rot)
         missed = crossed & (radius < MISS_RADIUS) & ~passed & ~crashed
         idle = (
@@ -292,6 +329,7 @@ class TrainEnv:
             crashed=crashed,
             missed=missed,
             idle=idle,
+            outside=outside,
             truncated=truncated & ~(crashed | finished | missed | idle),
             gates_passed=n_after,
             steps=data.steps,
