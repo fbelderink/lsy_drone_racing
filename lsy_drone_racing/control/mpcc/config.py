@@ -432,3 +432,48 @@ def _integer_parameters(schema: type) -> set[str]:
         elif field_type is int:
             names.add(f.name)
     return names
+
+
+@dataclass
+class PDParams:
+    """Jan's PD path follower inside the rollouts of `mpcc/pd_mpcc.py`, see `mppi/feedback.py`.
+
+    The PD controller follows the path at its own target speed: at most `pd_v_max`, limited in
+    curves by the sideways acceleration `pd_a_lat` and before them by braking at `pd_a_brake`
+    (`mppi/feedback.target_speeds`). The names differ from `MPCCPPParams.a_lat` and `a_brake`,
+    which shape the progress speed instead.
+
+    Attributes:
+        kp: Position gains in 1/s^2 (x, y, z), across the path only.
+        kd: Velocity gains in 1/s (x, y, z).
+        lookahead: Distance in meters of the pursued path point ahead of the rollout's progress.
+        pd_v_max: Largest target speed in m/s.
+        pd_a_lat: Largest sideways acceleration in m/s^2 of the target speed in curves.
+        pd_a_brake: Deceleration in m/s^2 the target speed may assume before a curve.
+        pd_a_accel: Acceleration in m/s^2 of the target speed from the drone's speed, 0 for none.
+        max_tilt: Largest tilt of the thrust direction in rad.
+        min_thrust_acc: Smallest vertical acceleration of the thrust in m/s^2.
+    """
+
+    kp: list[float]
+    kd: list[float]
+    lookahead: float
+    pd_v_max: float
+    pd_a_lat: float
+    pd_a_brake: float
+    pd_a_accel: float
+    max_tilt: float
+    min_thrust_acc: float
+
+
+@dataclass
+class PDMPCCPPParams(MPCCPPParams):
+    """Parameters of MPCC++ with samples around a PD path follower (`mpcc/pd_mpcc.py`).
+
+    Attributes:
+        delta_decay: Factor on the shifted offsets of the last step, 1 for the full warm start.
+        pd: The PD path follower.
+    """
+
+    delta_decay: float
+    pd: PDParams

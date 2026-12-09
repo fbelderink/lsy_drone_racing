@@ -6,6 +6,7 @@ import pytest
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import AttitudeMPPIMPCCPMM
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import AttitudeMPPIMPCCPP
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_feedback import AttitudeMPPIMPCCPPFeedback
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp_pd import AttitudeMPPIMPCCPPPD
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline import AttitudeMPPIMPCCPPSpline
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     AttitudeMPPIMPCCPPSplineTuned,
@@ -48,6 +49,7 @@ def real_track_obs() -> dict:
         AttitudeMPPIMPCCPPSpline,
         AttitudeMPPIMPCCPPSplineTuned,
         AttitudeMPPIMPCCPPFeedback,
+        AttitudeMPPIMPCCPPPD,
     ],
 )
 def test_controller_computes_a_finite_command_on_the_real_track(controller_cls: type):

@@ -344,6 +344,79 @@ def progress_rollout(
     return theta, v_theta, jnp.diff(v_theta) / dt
 
 
+def mpcc_rollout_cost(
+    X: Array,
+    U: Array,
+    theta: Array,
+    v_theta: Array,
+    dv_theta: Array,
+    *,
+    u_prev: Array,
+    path: ArcLengthPath,
+    cost_fn: CostFunction,
+    cost_inputs: dict,
+    gates: Array,
+    obstacles_pos: Array,
+    obstacles_inflation: Array,
+    pos_limits: Array,
+    drone_radius: Array,
+    gate_margin: Array,
+    obstacle_radius: Array,
+    collision_weights: dict,
+    next_gates: Array,
+    next_gates_active: Array,
+    gate_crossings: bool,
+) -> Array:
+    """Cost of one rollout of the drone and the progress: path following plus collisions.
+
+    A rollout that crashes stays where it crashed and earns no progress from then on.
+
+    Args:
+        X: States with shape (H + 1, 13).
+        U: Commands with shape (H, 4).
+        theta: Progress in meters with shape (H + 1,).
+        v_theta: Progress speed in m/s with shape (H + 1,).
+        dv_theta: Effective progress accelerations with shape (H,).
+        u_prev: Previous command with shape (4,).
+        path: The path to follow.
+        cost_fn: Path-following cost of one rollout, see `CostFunction`.
+        cost_inputs: Weights and arrays passed on to cost_fn.
+        gates: Position and normal vector of every gate with shape (n_gates, 6).
+        obstacles_pos: Obstacle positions with shape (n_obstacles, 3).
+        obstacles_inflation: Extra obstacle radius in meters with shape (n_obstacles,).
+        pos_limits: Lower and upper position limits with shape (2, 3).
+        drone_radius: Collision radius of the drone in meters.
+        gate_margin: Extra radius in meters of the drone in the gate contact check.
+        obstacle_radius: Collision radius of the obstacle poles in meters.
+        collision_weights: Obstacle and crash cost weights by name.
+        next_gates: The next gates of the sequence, see `missed_gate_mask`.
+        next_gates_active: Whether each of next_gates exists.
+        gate_crossings: Whether missing one of next_gates counts as a crash and passing one earns
+            collision_weights["w_gate_pass"].
+
+    Returns:
+        The scalar cost.
+    """
+    radius = drone_radius + obstacle_radius
+    clearance = obstacle_clearance(X[:, :3], obstacles_pos, obstacles_inflation, radius)
+    crashed = crash_mask(
+        X[:, :3], clearance - OBSTACLE_CRASH_MARGIN, gates, pos_limits, drone_radius + gate_margin
+    )
+    if gate_crossings:
+        crashed = crashed | missed_gate_mask(X[:, :3], next_gates, next_gates_active)
+    # A crashed rollout stays where it crashed and earns no progress from then on
+    X = freeze_after_crash(X, crashed)
+    clearance = obstacle_clearance(X[:, :3], obstacles_pos, obstacles_inflation, radius)
+    contouring = cost_fn(X, U, u_prev, theta, v_theta * ~crashed, dv_theta, path, cost_inputs)
+    cost = contouring + collision_cost(clearance, crashed, collision_weights)
+    if gate_crossings:
+        # From the frozen trajectory, so a pass after a crash earns nothing
+        cost -= gate_pass_reward(
+            X[:, :3], next_gates, next_gates_active, collision_weights["w_gate_pass"]
+        )
+    return cost
+
+
 def mppi_mpcc_update(
     key: Array,
     x0: Array,
@@ -453,30 +526,24 @@ def mppi_mpcc_update(
         progress_rollout, in_axes=(None, None, 0, None, None, None, None, None, None)
     )(theta0, v_theta0, sampled_dv_theta, path, speed_limit, gates, gates_revealed, dt, limits)
 
-    def rollout_cost(X: Array, U: Array, theta: Array, v_theta: Array, dv_theta: Array) -> Array:
-        radius = drone_radius + obstacle_radius
-        clearance = obstacle_clearance(X[:, :3], obstacles_pos, obstacles_inflation, radius)
-        crashed = crash_mask(
-            X[:, :3],
-            clearance - OBSTACLE_CRASH_MARGIN,
-            gates,
-            pos_limits,
-            drone_radius + gate_margin,
-        )
-        if gate_crossings:
-            crashed = crashed | missed_gate_mask(X[:, :3], next_gates, next_gates_active)
-        # A crashed rollout stays where it crashed and earns no progress from then on
-        X = freeze_after_crash(X, crashed)
-        clearance = obstacle_clearance(X[:, :3], obstacles_pos, obstacles_inflation, radius)
-        contouring = cost_fn(X, U, u_prev, theta, v_theta * ~crashed, dv_theta, path, cost_inputs)
-        cost = contouring + collision_cost(clearance, crashed, collision_weights)
-        if gate_crossings:
-            # From the frozen trajectory, so a pass after a crash earns nothing
-            cost -= gate_pass_reward(
-                X[:, :3], next_gates, next_gates_active, collision_weights["w_gate_pass"]
-            )
-        return cost
-
+    rollout_cost = partial(
+        mpcc_rollout_cost,
+        u_prev=u_prev,
+        path=path,
+        cost_fn=cost_fn,
+        cost_inputs=cost_inputs,
+        gates=gates,
+        obstacles_pos=obstacles_pos,
+        obstacles_inflation=obstacles_inflation,
+        pos_limits=pos_limits,
+        drone_radius=drone_radius,
+        gate_margin=gate_margin,
+        obstacle_radius=obstacle_radius,
+        collision_weights=collision_weights,
+        next_gates=next_gates,
+        next_gates_active=next_gates_active,
+        gate_crossings=gate_crossings,
+    )
     costs = jax.vmap(rollout_cost)(rollouts, sampled_actions, theta, v_theta, dv_theta)
 
     lam = adaptive_lambda(costs, target_ess)
