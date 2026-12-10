@@ -59,6 +59,9 @@ class CostConfig:
 
     # Exponential discount for running costs, 0 for none.
     discount_tau: float
+    # Exponential discount for the progress, 0 to reward only the progress at the horizon's end
+    progress_tau: float
+    miss_tau: float  # Exponential discount for missing a gate, 0 for none
 
     contouring_tolerance: float  # Tolerance in meters for the distance to the path
     smoothness_tolerance: float  # Tolerance for control smoothness in multiples of sigma
@@ -69,6 +72,9 @@ class CostConfig:
     # Fraction of the largest position offset by which unrevealed obstacles are inflated
     # (1.0 covers every possible position, 0.0 disables the inflation)
     obstacle_inflation: float
+    # Distance in meters by which the frame of a gate is inflated beyond the drone's radius while
+    # the gate's true pose is not revealed yet, 0 for none
+    gate_margin: float = 0.0
 
 
 @dataclass
@@ -86,17 +92,77 @@ class DisturbanceConfig:
 
 
 @dataclass
+class GridConfig:
+    """Parameters of the time grid: short steps first, then steps that grow geometrically.
+
+    The horizon length is chosen every control step, so that the drone reaches the gate
+    `n_gates` ahead within it, and is limited to [min_length, max_length]. The number of steps
+    stays the same, so the computation time does not depend on the length.
+    """
+
+    n_fine: int  # Number of leading steps with the length of the control period
+    min_length: float  # Shortest horizon in seconds
+    max_length: float  # Longest horizon in seconds, equal to min_length for a fixed horizon
+    n_lengths: int  # Number of horizon lengths between the limits that are prepared
+    n_gates: int  # Number of upcoming gates the horizon has to cover
+    gate_speed: float  # Speed in m/s at which the drone is expected to reach these gates
+    margin: float  # Time in seconds added to the expected time to reach them
+    substep: float  # Longest time in seconds between two states checked by the cost
+    # Feedback sampling only: longest time in seconds of a rollout's simulation step, 0 for
+    # `substep`. If longer, the cost's checks in between are interpolated, see `mppi/feedback.py`
+    feedback_substep: float = 0.0
+
+
+@dataclass
+class FeedbackConfig:
+    """Tracking controller that the rollouts of `sampling = "feedback"` are sampled around.
+
+    A PD controller on position and velocity with gravity compensation and a tilt limit, see
+    `mppi/feedback.py`. Its reference is a point `lookahead` meters ahead of the rollout's own
+    progress along the path window (pure pursuit), with the path's tangent there times a target
+    speed as the desired velocity. The target speed is limited by `v_max`, by the lateral
+    acceleration `a_lat_max` in curves and by braking at `a_brake` before them.
+    """
+
+    kp: tuple[float, float, float]  # Position gains in 1/s^2 (x, y, z), lateral to the path only
+    kd: tuple[float, float, float]  # Velocity gains in 1/s (x, y, z)
+    lookahead: float  # Distance in meters of the reference point ahead of the progress
+    v_max: float  # Largest target speed in m/s
+    a_lat_max: float  # Largest lateral acceleration in m/s^2 in curves
+    a_brake: float  # Deceleration in m/s^2 the target speed may assume before a curve
+    max_tilt: float  # Largest tilt of the thrust direction in rad
+    min_thrust_acc: float  # Smallest vertical acceleration of the thrust in m/s^2
+    unroll: int  # Sub-steps per iteration of the rollouts' scan, only affects the compute time
+    # Acceleration in m/s^2 the target speed may assume from the drone's current speed along the
+    # path ahead, 0 for none (the target jumps to v_max at once, e.g. at takeoff)
+    a_accel: float = 0.0
+
+
+@dataclass
 class MPPIConfig:
     """Parameters of the MPPI controller."""
 
     horizon: int
     n_samples: int
     sigma: tuple[float, float, float, float]
+    sigma_dt_exponent: float  # The noise of a step scales with (dt_control / dt)^exponent
+    near_fraction: float  # Fraction of samples with noise on the first grid.n_fine steps only
     target_ess: float
     rng_seed: int
+    # "open_loop": sample action sequences. "feedback": sample offsets added to a tracking
+    # controller that runs inside the rollouts, see `FeedbackConfig`
+    sampling: str
+    # Feedback only: factor on the shifted offsets of the last step, 1 for the full warm start,
+    # 0 to start every step from the tracking controller alone
+    delta_decay: float
+    grid: GridConfig
     costs: CostConfig
     planner: PlannerConfig
     disturbance: DisturbanceConfig
+    feedback: FeedbackConfig
+    # Draw the perceived gates and obstacles and the sampled rollouts into the viewer when
+    # rendering. Off by default because selecting and drawing the rollouts costs time every step
+    draw_plan: bool = False
 
 
 def load_mppi_config(
