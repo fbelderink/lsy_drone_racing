@@ -68,6 +68,9 @@ class Schedule(NamedTuple):
 
     lr: Array
     min_log_std: Array
+    # Learning-rate factors of the parameter groups of `PPO`'s `groups` (warm starts only)
+    actor_scale: Array = 1.0  # Actor and exploration noise
+    kept_scale: Array = 1.0  # Additionally the actor's copied hidden layers
 
 
 def schedule_at(frac: float, config: PPOConfig) -> Schedule:
@@ -87,6 +90,8 @@ def schedule_at(frac: float, config: PPOConfig) -> Schedule:
     return Schedule(
         lr=interpolate(config.lr_start, config.lr_end),
         min_log_std=interpolate(config.min_log_std_start, config.min_log_std_end),
+        actor_scale=jnp.asarray(1.0),
+        kept_scale=jnp.asarray(1.0),
     )
 
 
@@ -234,7 +239,7 @@ class PPO:
         actor_mean: Callable[[dict, Array, Array], Array],
         model: ModelParams,
         config: PPOConfig,
-        lr_scales: dict | None = None,
+        groups: tuple[dict, dict] | None = None,
     ):
         """Set up the networks, the optimizer and the jitted update.
 
@@ -244,8 +249,9 @@ class PPO:
             actor_mean: `mean(params, obs, mpc_state)` of the policy, see `networks.build_actor`.
             model: Model parameters (action limits).
             config: PPO settings.
-            lr_scales: Optional factors of the learning rate per parameter, a tree with the
-                structure of the parameters (see `warm_start.lr_scales`).
+            groups: Optional parameter groups (`warm_start.param_groups`): trees with the
+                structure of the parameters, 1 for actor parameters and 1 for copied hidden
+                layers, whose learning rates `Schedule.actor_scale` and `kept_scale` scale.
         """
         batch = config.n_steps * env.n_envs
         if batch % config.minibatch_size:
@@ -256,7 +262,7 @@ class PPO:
         self._actor = actor
         self._actor_mean = actor_mean
         self._critic = Critic()
-        self._lr_scales = lr_scales
+        self._groups = groups
         # The learning rate is applied by hand, so that it can follow the wall-clock budget
         self.tx = optax.chain(
             optax.clip_by_global_norm(config.max_grad_norm), optax.scale_by_adam()
@@ -393,8 +399,13 @@ class PPO:
 
         def stepped(scale: Array) -> dict:
             step = jax.tree.map(lambda u: -scale * schedule.lr * u, updates)
-            if self._lr_scales is not None:
-                step = jax.tree.map(jnp.multiply, step, self._lr_scales)
+            if self._groups is not None:
+
+                def factor(is_actor: Array, is_kept: Array) -> Array:
+                    actor = 1 + is_actor * (schedule.actor_scale - 1)
+                    return actor * (1 + is_kept * (schedule.kept_scale - 1))
+
+                step = jax.tree.map(lambda s, a, k: s * factor(a, k), step, *self._groups)
             return optax.apply_updates(params, step)
 
         def too_far(carry: tuple[Array, Array, Array]) -> Array:

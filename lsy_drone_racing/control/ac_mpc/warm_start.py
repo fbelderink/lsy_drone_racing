@@ -3,7 +3,8 @@
 The cost map's output layer has one block of 2 * TAU_DIM outputs per MPC stage, so its size
 depends on the horizon. The hidden layers, the critic and the exploration noise are copied. The
 output layer is stretched: the new stages take the trained stages' weights, and stages beyond the
-trained horizon repeat its last stage, so that the new policy starts close to the trained one.
+trained horizon repeat its last stage. Since that alone does not reproduce the trained policy's
+actions, `fit_output_layer` then fits the output layer to them on states the trained policy flies.
 """
 
 from __future__ import annotations
@@ -12,11 +13,19 @@ from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
+import optax
 
+from lsy_drone_racing.control.ac_mpc.model import denormalize_action
 from lsy_drone_racing.control.ac_mpc.networks import HIDDEN, TAU_DIM
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from jax import Array
+
+    from lsy_drone_racing.control.ac_mpc.env import EnvState, TrainEnv
+    from lsy_drone_racing.control.ac_mpc.model import ModelParams
+    from lsy_drone_racing.control.ac_mpc.ppo import RunningStats
 
 OUTPUT_LAYER = f"Dense_{len(HIDDEN)}"  # Name of the MLP's output layer in flax's parameter tree
 
@@ -58,22 +67,107 @@ def warm_start_params(saved: dict, old_horizon: int, new_horizon: int) -> dict:
     return jax.tree.map(jnp.asarray, saved | {"actor": actor})
 
 
-def lr_scales(params: dict, kept_scale: float) -> dict:
-    """Per-parameter learning-rate factors that tune the copied hidden layers more slowly.
-
-    The actor's output layer, the critic and the exploration noise get factor 1, the actor's
-    hidden layers `kept_scale`.
+def param_groups(params: dict) -> tuple[dict, dict]:
+    """Parameter groups for separate learning rates (see `ppo.Schedule`).
 
     Args:
         params: Parameters {"actor", "critic", "log_std"}.
-        kept_scale: Factor of the actor's hidden layers, which come from the trained policy.
 
     Returns:
-        A tree of factors with the structure of params.
+        Two trees with the structure of params: 1.0 for the actor and the exploration noise (else
+        0.0), and 1.0 for the actor's hidden layers, which come from the trained policy.
     """
-    scales = jax.tree.map(lambda _: 1.0, params)
-    mlp = scales["actor"]["params"]["MLP_0"]
+    is_actor = jax.tree.map(lambda _: 0.0, params)
+    is_actor["actor"] = jax.tree.map(lambda _: 1.0, params["actor"])
+    is_actor["log_std"] = jnp.ones_like(params["log_std"])
+    is_kept = jax.tree.map(lambda _: 0.0, params)
+    mlp = is_kept["actor"]["params"]["MLP_0"]
     for name in mlp:
         if name != OUTPUT_LAYER:
-            mlp[name] = jax.tree.map(lambda _: kept_scale, mlp[name])
-    return scales
+            mlp[name] = jax.tree.map(lambda _: 1.0, mlp[name])
+    return is_actor, is_kept
+
+
+def collect_states(
+    env: TrainEnv,
+    policy_mean: Callable[[dict, Array, Array], Array],
+    model: ModelParams,
+    params: dict,
+    obs_stats: RunningStats,
+    n_steps: int,
+) -> tuple[Array, Array, Array]:
+    """Fly a policy's mean in the training env and record its states and actions.
+
+    Jit with `env`, `policy_mean`, `model` and `n_steps` bound.
+
+    Args:
+        env: Training environment.
+        policy_mean: `mean(params, obs, mpc_state)` of a batch, in normalized action space.
+        model: Model parameters (action limits).
+        params: Network parameters of the policy.
+        obs_stats: Observation statistics of the policy.
+        n_steps: Env steps.
+
+    Returns:
+        Normalized observations, MPC states and the policy's mean actions, each with leading
+        shape (n_steps * n_envs,).
+    """
+
+    def step(state: EnvState, _: None) -> tuple[EnvState, tuple]:
+        obs, mpc_state = env.observe(state)
+        obs = obs_stats.normalize(obs)
+        mean = policy_mean(params, obs, mpc_state)
+        state, _, _ = env.step(state, denormalize_action(mean, model))
+        return state, (obs, mpc_state, mean)
+
+    _, data = jax.lax.scan(step, env.reset(), None, length=n_steps)
+    return jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), data)
+
+
+def fit_output_layer(
+    actor_mean: Callable[[dict, Array, Array], Array],
+    params: dict,
+    data: tuple[Array, Array, Array],
+    key: Array,
+    n_iters: int = 2000,
+    batch_size: int = 4096,
+    lr: float = 1e-3,
+) -> tuple[dict, Array]:
+    """Fit the actor's output layer so that the policy reproduces recorded actions.
+
+    Only the output layer changes; the loss is the mean squared error of the policy mean.
+
+    Args:
+        actor_mean: `mean(actor_params, obs, mpc_state)` of the new policy for one observation.
+        params: Network parameters {"actor", ...} of the new policy.
+        data: Normalized observations, MPC states and target actions from `collect_states`.
+        key: Random key for the minibatches.
+        n_iters: Gradient steps.
+        batch_size: Samples per gradient step.
+        lr: Adam learning rate.
+
+    Returns:
+        The parameters with the fitted output layer and the loss of every step.
+    """
+    mlp = params["actor"]["params"]["MLP_0"]
+    batched = jax.vmap(actor_mean, in_axes=(None, 0, 0))
+
+    def loss(output: dict, obs: Array, mpc_state: Array, target: Array) -> Array:
+        actor = {"params": {"MLP_0": mlp | {OUTPUT_LAYER: output}}}
+        return ((batched(actor, obs, mpc_state) - target) ** 2).mean()
+
+    tx = optax.adam(lr)
+
+    def step(carry: tuple, key: Array) -> tuple[tuple, Array]:
+        output, opt_state = carry
+        index = jax.random.randint(key, (batch_size,), 0, data[0].shape[0])
+        value, grads = jax.value_and_grad(loss)(output, *(x[index] for x in data))
+        updates, opt_state = tx.update(grads, opt_state)
+        return (optax.apply_updates(output, updates), opt_state), value
+
+    output = mlp[OUTPUT_LAYER]
+    (output, _), losses = jax.lax.scan(
+        step, (output, tx.init(output)), jax.random.split(key, n_iters)
+    )
+    actor = {"params": {"MLP_0": mlp | {OUTPUT_LAYER: output}}}
+    return params | {"actor": actor}, losses

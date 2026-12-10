@@ -12,10 +12,11 @@ policy with the most finished laps (then the most gates, then the shortest lap) 
 the first to the last update of the budget.
 
 With `--init_from`, an AC-MPC policy starts from a trained one (`warm_start.py`), possibly with
-another horizon: the actor's hidden layers learn `kept_lr_scale` times slower than its re-learned
-output layer, the exploration noise starts at its end value, and the observation statistics are
-kept fixed. Without saved reward statistics, the first `WARMUP_UPDATES` updates only re-estimate
-them (learning rate 0).
+another horizon. Its output layer is first fitted to reproduce the trained policy's actions; then
+the first `critic_updates` updates train only the critic, the next ones until `freeze_minutes`
+also the output layer and the exploration noise, and afterwards the hidden layers too, at
+`kept_lr_scale` times the learning rate. The exploration noise floor stays at its end value and
+the observation statistics are kept fixed.
 """
 
 from __future__ import annotations
@@ -38,7 +39,12 @@ from lsy_drone_racing.control.ac_mpc.evaluation import evaluate_from_start, rank
 from lsy_drone_racing.control.ac_mpc.model import load_model_params
 from lsy_drone_racing.control.ac_mpc.networks import build_actor
 from lsy_drone_racing.control.ac_mpc.ppo import PPO, PPOConfig, RunningStats, schedule_at
-from lsy_drone_racing.control.ac_mpc.warm_start import lr_scales, warm_start_params
+from lsy_drone_racing.control.ac_mpc.warm_start import (
+    collect_states,
+    fit_output_layer,
+    param_groups,
+    warm_start_params,
+)
 from lsy_drone_racing.utils import load_config
 
 logger = logging.getLogger(__name__)
@@ -46,7 +52,7 @@ REPO = Path(__file__).parents[1]
 INIT_LOG_STD = {"mpc": -1.2, "mlp": -0.5}  # Paper, Table II
 EVAL_WORLDS = 200
 EVAL_SEED_OFFSET = 10_000  # The evaluation's tracks differ from the training's
-WARMUP_UPDATES = 10
+FIT_STEPS = 100  # Env steps of the trained policy recorded to fit the new output layer
 FROZEN_COUNT = 1e12  # Sample count that keeps warm-started observation statistics fixed
 
 
@@ -91,6 +97,8 @@ def main(
     device: str = "gpu",
     init_from: str | None = None,
     kept_lr_scale: float = 0.1,
+    critic_updates: int = 20,
+    freeze_minutes: float = 10.0,
 ):
     """Train a policy until the time budget is used up.
 
@@ -107,6 +115,8 @@ def main(
         device: "gpu" or "cpu".
         init_from: Checkpoint directory of a trained AC-MPC policy to start from.
         kept_lr_scale: Learning-rate factor of the copied hidden layers with `init_from`.
+        critic_updates: Updates that train only the critic with `init_from`.
+        freeze_minutes: Minutes in which the copied hidden layers stay fixed with `init_from`.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     out_dir = Path(out).expanduser()
@@ -125,8 +135,25 @@ def main(
         ppo_config = PPOConfig(min_log_std_start=min_log_std, min_log_std_end=min_log_std)
     env = TrainEnv(cfg, n_envs, seed, device)
     actor, actor_mean = build_actor(mode, horizon, model, dt)
-    scales = None if warm is None else lr_scales(params, kept_lr_scale)
-    ppo = PPO(env, actor, actor_mean, model, ppo_config, scales)
+    groups = None
+    if warm is not None:
+        old_mean = build_actor(mode, warm_meta["horizon"], model, dt)[1]
+        obs_stats = RunningStats(
+            jnp.asarray(warm["obs_mean"]), jnp.asarray(warm["obs_var"]), jnp.asarray(FROZEN_COUNT)
+        )
+        collect = partial(
+            collect_states,
+            env,
+            lambda p, o, m: jax.vmap(old_mean, in_axes=(None, 0, 0))(p["actor"], o, m),
+            model,
+            n_steps=FIT_STEPS,
+        )
+        data = jax.jit(collect)(warm["params"], obs_stats)
+        fit = jax.jit(partial(fit_output_layer, actor_mean))
+        params, losses = fit(params, data, jax.random.key(seed))
+        logger.info("Output layer fit: loss %.2e -> %.2e", float(losses[0]), float(losses[-1]))
+        groups = param_groups(params)
+    ppo = PPO(env, actor, actor_mean, model, ppo_config, groups)
     meta = {
         "mode": mode,
         "horizon": horizon,
@@ -147,19 +174,13 @@ def main(
     start = time.monotonic()
     budget = hours * 3600.0
     state = ppo.init(jax.random.key(seed))
-    warmup = 0
     if warm is not None:
-        obs_stats = RunningStats(
-            jnp.asarray(warm["obs_mean"]), jnp.asarray(warm["obs_var"]), jnp.asarray(FROZEN_COUNT)
-        )
         state = state.replace(params=params, opt_state=ppo.tx.init(params), obs_stats=obs_stats)
         if "reward_var" in warm:
             reward_stats = RunningStats(
                 jnp.zeros(1), jnp.asarray(warm["reward_var"]), jnp.asarray(warm["reward_count"])
             )
             state = state.replace(reward_stats=reward_stats)
-        else:
-            warmup = WARMUP_UPDATES
     last_checkpoint = start
     last_eval = start - 60 * eval_minutes  # Evaluate the starting policy after the first update
     iteration = 0
@@ -167,8 +188,11 @@ def main(
     with (out_dir / "metrics.jsonl").open("a") as log, (out_dir / "eval.jsonl").open("a") as evals:
         while (elapsed := time.monotonic() - start) < budget:
             schedule = schedule_at(elapsed / budget, ppo_config)
-            if iteration < warmup:
-                schedule = schedule._replace(lr=jnp.zeros_like(schedule.lr))
+            if warm is not None:
+                schedule = schedule._replace(
+                    actor_scale=jnp.asarray(float(iteration >= critic_updates)),
+                    kept_scale=jnp.asarray(kept_lr_scale if elapsed > 60 * freeze_minutes else 0.0),
+                )
             state, metrics = ppo.update(state, schedule)
             metrics = {k: float(v) for k, v in jax.device_get(metrics).items()}
             iteration += 1

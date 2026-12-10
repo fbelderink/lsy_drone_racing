@@ -71,7 +71,8 @@ from lsy_drone_racing.control.ac_mpc.reward import (
 )
 from lsy_drone_racing.control.ac_mpc.warm_start import (
     OUTPUT_LAYER,
-    lr_scales,
+    fit_output_layer,
+    param_groups,
     stretch_stages,
     warm_start_params,
 )
@@ -568,8 +569,25 @@ def test_warm_start_keeps_hidden_layers_and_first_stages(model: ModelParams) -> 
         np.testing.assert_allclose(long[:2], short, rtol=1e-6)
         np.testing.assert_allclose(long[2:], jnp.broadcast_to(short[1], (3, TAU_DIM)), rtol=1e-6)
     np.testing.assert_allclose(params["log_std"], saved["log_std"])
-    scales = lr_scales(params, 0.1)
-    mlp = scales["actor"]["params"]["MLP_0"]
-    assert mlp[OUTPUT_LAYER]["kernel"] == 1.0
-    assert mlp["Dense_0"]["kernel"] == 0.1
-    assert scales["critic"]["w"] == 1.0
+    is_actor, is_kept = param_groups(params)
+    kept = is_kept["actor"]["params"]["MLP_0"]
+    assert kept[OUTPUT_LAYER]["kernel"] == 0.0
+    assert kept["Dense_0"]["kernel"] == 1.0
+    assert is_actor["actor"]["params"]["MLP_0"][OUTPUT_LAYER]["kernel"] == 1.0
+    assert is_actor["critic"]["w"] == 0.0
+    np.testing.assert_allclose(is_actor["log_std"], 1.0)
+
+
+@pytest.mark.unit
+def test_fit_output_layer_reproduces_targets(model: ModelParams) -> None:
+    actor, mean = build_actor("mpc", 3, model, 0.02)
+    obs = jax.random.normal(jax.random.key(1), (64, N_OBS))
+    states = jnp.zeros((64, 12)).at[:, 2].set(1.0)
+    params = {"actor": actor.init(jax.random.key(0), obs[0])}
+    target = jnp.tile(jnp.array([0.1, -0.1, 0.0, 0.2]), (64, 1))
+    fitted, losses = fit_output_layer(
+        mean, params, (obs, states, target), jax.random.key(2), 300, 64
+    )
+    assert losses[-1] < 0.1 * losses[0]
+    hidden = params["actor"]["params"]["MLP_0"]["Dense_0"]["kernel"]
+    np.testing.assert_allclose(fitted["actor"]["params"]["MLP_0"]["Dense_0"]["kernel"], hidden)
