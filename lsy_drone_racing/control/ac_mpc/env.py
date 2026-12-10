@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from lsy_drone_racing.envs.race_core import EnvData
 
 MAX_EPISODE_STEPS = 1500  # The env's limit (30 s at 50 Hz)
-TRACK_START_PROB = 0.5  # Share of the episodes that start at the track's start, the rest mid-track
+TRACK_START_PROB = 0.5  # Default share of the episodes from the track's start, the rest mid-track
 START_DISTANCE = (0.5, 1.5)  # Distance of a mid-track start before its gate along the pass (m)
 START_OFFSET = 0.1  # Uniform offset of a mid-track start in the gate plane, each axis (m)
 START_SPEED = (0.0, 2.0)  # Speed of a mid-track start towards its gate (m/s)
@@ -171,7 +171,12 @@ class TrainEnv:
     """The race env as pure functions for PPO, with `n_envs` worlds of one drone each."""
 
     def __init__(
-        self, config: ConfigDict, n_envs: int, seed: int, device: Literal["cpu", "gpu"] = "gpu"
+        self,
+        config: ConfigDict,
+        n_envs: int,
+        seed: int,
+        device: Literal["cpu", "gpu"] = "gpu",
+        track_start_prob: float = TRACK_START_PROB,
     ):
         """Build the core env from a race config.
 
@@ -180,6 +185,8 @@ class TrainEnv:
             n_envs: Number of parallel worlds.
             seed: Seed of the env's randomization.
             device: Device of the env and the simulation.
+            track_start_prob: Share of the episodes that start at the track's start (1 for
+                evaluation), the others start mid-track.
         """
         if config.env.control_mode != "attitude":
             raise ValueError("AC-MPC needs the attitude control mode")
@@ -198,6 +205,8 @@ class TrainEnv:
             device=device,
         )
         self.n_envs = n_envs
+        self.dt = 1.0 / config.env.freq
+        self.track_start_prob = track_start_prob
         self.n_gates = int(self.core.data.gate_sequence.shape[0])
         self._seed = seed
         limits = config.env.track.safety_limits
@@ -244,7 +253,7 @@ class TrainEnv:
         """
         n = self.n_envs
         key, key_share, key_gate, key_start = jax.random.split(data.sim_data.core.rng_key, 4)
-        mid_track = mask & (jax.random.uniform(key_share, (n,)) >= TRACK_START_PROB)
+        mid_track = mask & (jax.random.uniform(key_share, (n,)) >= self.track_start_prob)
         seq_index = jax.random.randint(key_gate, (n,), 1, self.n_gates)
         gate_pos, rot = jax.vmap(gate_pose)(true_gates_obs(data), seq_index)
         pos, vel = jax.vmap(start_before_gate, in_axes=(0, 0, 0, None, None))(

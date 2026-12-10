@@ -19,6 +19,7 @@ from lsy_drone_racing.control.ac_mpc.env import (
     outside_limits,
     start_before_gate,
 )
+from lsy_drone_racing.control.ac_mpc.evaluation import ranking_key
 from lsy_drone_racing.control.ac_mpc.ilqr import linearize, nominal_inputs, rollout, solve
 from lsy_drone_racing.control.ac_mpc.model import (
     body_z_axis,
@@ -48,12 +49,14 @@ from lsy_drone_racing.control.ac_mpc.observation import (
     target_gates,
 )
 from lsy_drone_racing.control.ac_mpc.ppo import (
+    PPOConfig,
     RunningStats,
     Transition,
     approx_kl,
     bounded_log_std,
     gae,
     gaussian_log_prob,
+    schedule_at,
 )
 from lsy_drone_racing.control.ac_mpc.reward import (
     CLIMB_REWARD,
@@ -505,3 +508,28 @@ def test_approx_kl_matches_gaussian_kl() -> None:
     exact = (new_mean - old_mean) ** 2 / (2 * std**2)
     np.testing.assert_allclose(approx_kl(new, old), exact, rtol=0.05)
     np.testing.assert_allclose(approx_kl(old, old), 0.0, atol=1e-7)
+
+
+@pytest.mark.unit
+def test_reward_scale_keeps_the_sign() -> None:
+    stats = RunningStats.create(1).update(jnp.array([[2.0], [-2.0], [6.0], [-6.0]]))
+    scaled = stats.scale(jnp.array([[4.0], [-4.0]]))
+    np.testing.assert_allclose(scaled[:, 0], [4.0, -4.0] / np.sqrt(stats.var[0] + 1e-8), rtol=1e-5)
+
+
+@pytest.mark.unit
+def test_schedule_interpolates_linearly() -> None:
+    config = PPOConfig(lr_start=1e-3, lr_end=1e-5, min_log_std_start=-2.0, min_log_std_end=-3.0)
+    start, middle, end = (schedule_at(f, config) for f in (0.0, 0.5, 1.0))
+    np.testing.assert_allclose([start.lr, end.lr], [1e-3, 1e-5], rtol=1e-6)
+    np.testing.assert_allclose(
+        [start.min_log_std, middle.min_log_std, end.min_log_std], [-2.0, -2.5, -3.0]
+    )
+
+
+@pytest.mark.unit
+def test_ranking_prefers_finishes_then_gates_then_speed() -> None:
+    assert ranking_key(0.5, 10.0, 25.0) > ranking_key(0.4, 20.0, 18.0)
+    assert ranking_key(0.0, 3.0, float("nan")) > ranking_key(0.0, 2.0, float("nan"))
+    assert ranking_key(0.5, 20.0, 18.0) > ranking_key(0.5, 20.0, 19.0)
+    assert ranking_key(0.1, 5.0, 30.0) > ranking_key(0.1, 5.0, float("nan"))

@@ -5,15 +5,19 @@ Settings follow the paper's Table II. The policy is a diagonal Gaussian in norma
 comes from `networks.build_actor`. Observations are normalized with running statistics, updated
 at every env step. Episodes that hit the step limit are treated as terminal (no bootstrapping).
 
-Two additions to the paper's settings keep the training from stalling: the log standard deviation
-has a lower bound, so that exploration does not die out before the first gates are found, and an
-update stops early once the policy moves too far from the one that collected the data (target KL,
-as in Stable-Baselines3, but a gradient step that overshoots is also undone).
+Additions to the paper's settings that keep the training from stalling:
+- The log standard deviation has a lower bound, so that exploration does not die out before the
+  first gates are found. The bound is lowered during training (`Schedule`).
+- A gradient step that would move the policy too far from the one that collected the data (target
+  KL) is halved until it fits; if it still does not, the rest of the update is skipped.
+- Rewards are divided by the running standard deviation of the discounted return, as in
+  Stable-Baselines3's `VecNormalize`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -32,7 +36,7 @@ if TYPE_CHECKING:
     from lsy_drone_racing.control.ac_mpc.env import EnvState, TrainEnv
     from lsy_drone_racing.control.ac_mpc.model import ModelParams
 
-OBS_CLIP = 10.0  # Normalized observations are clipped to this magnitude
+OBS_CLIP = 10.0  # Normalized observations and rewards are clipped to this magnitude
 
 
 @dataclass(frozen=True)
@@ -51,8 +55,39 @@ class PPOConfig:
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     init_log_std: float = -1.2
-    min_log_std: float = -2.0  # Lower bound of the log standard deviation (not in the paper)
-    target_kl: float = 0.02  # Stop an update once the approximate KL would exceed 1.5x this
+    # Lower bound of the log standard deviation, lowered linearly over the budget (not in the paper)
+    min_log_std_start: float = -2.0
+    min_log_std_end: float = -3.0
+    target_kl: float = 0.02  # Gradient steps must keep the approximate KL below 1.5x this
+    max_halvings: int = 5  # Halvings of a gradient step that overshoots the KL before giving up
+    normalize_rewards: bool = True
+
+
+class Schedule(NamedTuple):
+    """Settings that change over the training budget."""
+
+    lr: Array
+    min_log_std: Array
+
+
+def schedule_at(frac: float, config: PPOConfig) -> Schedule:
+    """Learning rate and lower bound of the log standard deviation at a fraction of the budget.
+
+    Args:
+        frac: Used fraction of the training budget in [0, 1].
+        config: PPO settings with the start and end values.
+
+    Returns:
+        The linearly interpolated settings.
+    """
+
+    def interpolate(start: float, end: float) -> Array:
+        return jnp.asarray(start + (end - start) * frac, dtype=jnp.float32)
+
+    return Schedule(
+        lr=interpolate(config.lr_start, config.lr_end),
+        min_log_std=interpolate(config.min_log_std_start, config.min_log_std_end),
+    )
 
 
 class RunningStats(NamedTuple):
@@ -79,6 +114,10 @@ class RunningStats(NamedTuple):
     def normalize(self, x: Array) -> Array:
         """Normalize observations with shape (..., size)."""
         return jnp.clip((x - self.mean) / jnp.sqrt(self.var + 1e-8), -OBS_CLIP, OBS_CLIP)
+
+    def scale(self, x: Array) -> Array:
+        """Divide by the standard deviation, without removing the mean (for rewards)."""
+        return jnp.clip(x / jnp.sqrt(self.var + 1e-8), -OBS_CLIP, OBS_CLIP)
 
 
 class Episodes(NamedTuple):
@@ -123,6 +162,8 @@ class TrainState:
     obs: Array  # Raw observations of the current env states (n_envs, n_obs)
     mpc_state: Array  # (n_envs, 12)
     episode_return: Array  # Return of the running episodes (n_envs,)
+    reward_stats: RunningStats  # Statistics of the discounted return, for reward scaling
+    discounted_return: Array  # Discounted return of the running episodes (n_envs,)
     key: Array
 
 
@@ -243,6 +284,8 @@ class PPO:
             obs=obs,
             mpc_state=mpc_state,
             episode_return=jnp.zeros(self.env.n_envs),
+            reward_stats=RunningStats.create(1),
+            discounted_return=jnp.zeros(self.env.n_envs),
             key=key,
         )
 
@@ -261,23 +304,25 @@ class PPO:
         value = jax.vmap(self._critic.apply, in_axes=(None, 0))(params["critic"], obs)
         return mean, value
 
-    def _env_step(self, state: TrainState, _: None) -> tuple[TrainState, tuple]:
+    def _env_step(self, state: TrainState, _: None, min_log_std: Array) -> tuple[TrainState, tuple]:
         """Sample actions, step the env and record the transition."""
         stats = state.obs_stats.update(state.obs)
         obs = stats.normalize(state.obs)
         mean, value = self.policy(state.params, obs, state.mpc_state)
         key, noise_key = jax.random.split(state.key)
-        log_std = bounded_log_std(state.params, self.config.min_log_std)
+        log_std = bounded_log_std(state.params, min_log_std)
         action = mean + jnp.exp(log_std) * jax.random.normal(noise_key, mean.shape)
         log_prob = gaussian_log_prob(action, mean, log_std)
         env_action = denormalize_action(action, self.model)
         env_state, reward, info = self.env.step(state.env_state, env_action)
         next_obs, next_mpc_state = self.env.observe(env_state)
         episode_return = state.episode_return + reward
-        transition = Transition(
-            obs, state.mpc_state, action, log_prob, value, reward, info.done.astype(jnp.float32)
-        )
         ended = info.done.astype(jnp.float32)
+        discounted_return = state.discounted_return * self.config.gamma + reward
+        reward_stats = state.reward_stats.update(discounted_return[:, None])
+        if self.config.normalize_rewards:
+            reward = reward_stats.scale(reward[:, None])[:, 0]
+        transition = Transition(obs, state.mpc_state, action, log_prob, value, reward, ended)
         start_ended = ended * info.from_start
         start_finished = info.finished & info.from_start
         episodes = Episodes(
@@ -299,15 +344,17 @@ class PPO:
             obs=next_obs,
             mpc_state=next_mpc_state,
             episode_return=episode_return * (1.0 - ended),
+            reward_stats=reward_stats,
+            discounted_return=discounted_return * (1.0 - ended),
             key=key,
         )
         return state, (transition, episodes)
 
-    def _loss(self, params: dict, batch: tuple) -> tuple[Array, dict]:
+    def _loss(self, params: dict, batch: tuple, min_log_std: Array) -> tuple[Array, dict]:
         """PPO loss of a minibatch."""
         t, advantage, target = batch
         mean, value = self.policy(params, t.obs, t.mpc_state)
-        log_std = bounded_log_std(params, self.config.min_log_std)
+        log_std = bounded_log_std(params, min_log_std)
         log_prob = gaussian_log_prob(t.action, mean, log_std)
         ratio = jnp.exp(log_prob - t.log_prob)
         advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
@@ -322,37 +369,60 @@ class PPO:
             "approx_kl": approx_kl(log_prob, t.log_prob),
         }
 
-    def _policy_kl(self, params: dict, t: Transition) -> Array:
+    def _policy_kl(self, params: dict, t: Transition, min_log_std: Array) -> Array:
         """Approximate KL between the policy that collected a minibatch and the given one."""
         mean, _ = self.policy(params, t.obs, t.mpc_state)
-        log_std = bounded_log_std(params, self.config.min_log_std)
+        log_std = bounded_log_std(params, min_log_std)
         return approx_kl(gaussian_log_prob(t.action, mean, log_std), t.log_prob)
 
     def _minibatch_step(self, carry: tuple, batch: tuple) -> tuple[tuple, dict]:
-        """One gradient step, rejected if the policy would move too far (target KL).
+        """One gradient step, halved while the policy would move too far (target KL).
 
-        The KL is measured on the minibatch before and after its step. Once either exceeds 1.5
-        times the target, the step is undone and all further steps of the update are skipped.
+        The KL is measured on the minibatch before and after its step. If the policy has already
+        drifted too far before the step, or the step is still too large after `max_halvings`
+        halvings, the step is undone and all further steps of the update are skipped.
         """
-        params, opt_state, lr, stopped = carry
+        params, opt_state, schedule, stopped = carry
         max_kl = 1.5 * self.config.target_kl
-        grads, metrics = jax.grad(self._loss, has_aux=True)(params, batch)
+        grads, metrics = jax.grad(self._loss, has_aux=True)(params, batch, schedule.min_log_std)
         updates, new_opt_state = self._tx.update(grads, opt_state, params)
-        new_params = optax.apply_updates(params, jax.tree.map(lambda u: -lr * u, updates))
-        kl_after = self._policy_kl(new_params, batch[0])
+
+        def stepped(scale: Array) -> dict:
+            return optax.apply_updates(
+                params, jax.tree.map(lambda u: -scale * schedule.lr * u, updates)
+            )
+
+        def too_far(carry: tuple[Array, Array, Array]) -> Array:
+            _, halvings, kl = carry
+            return (kl > max_kl) & (halvings < self.config.max_halvings)
+
+        def halve(carry: tuple[Array, Array, Array]) -> tuple[Array, Array, Array]:
+            scale, halvings, _ = carry
+            scale = scale / 2
+            return (
+                scale,
+                halvings + 1,
+                self._policy_kl(stepped(scale), batch[0], schedule.min_log_std),
+            )
+
+        one = jnp.array(1.0)
+        first_kl = self._policy_kl(stepped(one), batch[0], schedule.min_log_std)
+        scale, _, kl_after = jax.lax.while_loop(too_far, halve, (one, jnp.array(0), first_kl))
         stopped = stopped | (metrics["approx_kl"] > max_kl) | (kl_after > max_kl)
 
         def keep(old: Array, new: Array) -> Array:
             return jnp.where(stopped, old, new)
 
-        params = jax.tree.map(keep, params, new_params)
+        params = jax.tree.map(keep, params, stepped(scale))
         opt_state = jax.tree.map(keep, opt_state, new_opt_state)
-        metrics["grad_steps"] = 1.0 - stopped.astype(jnp.float32)
-        return (params, opt_state, lr, stopped), metrics
+        accepted = 1.0 - stopped.astype(jnp.float32)
+        metrics["grad_steps"] = accepted
+        metrics["step_scale"] = scale * accepted
+        return (params, opt_state, schedule, stopped), metrics
 
     def _epoch(self, carry: tuple, _: None) -> tuple[tuple, dict]:
         """One pass over the shuffled rollout in minibatches."""
-        params, opt_state, lr, stopped, key, batch = carry
+        params, opt_state, schedule, stopped, key, batch = carry
         key, perm_key = jax.random.split(key)
         n = batch[1].shape[0]
         n_minibatches = n // self.config.minibatch_size
@@ -361,23 +431,26 @@ class PPO:
             lambda x: x[perm].reshape(n_minibatches, -1, *x.shape[1:]), batch
         )
         (params, opt_state, _, stopped), metrics = jax.lax.scan(
-            self._minibatch_step, (params, opt_state, lr, stopped), minibatches
+            self._minibatch_step, (params, opt_state, schedule, stopped), minibatches
         )
-        return (params, opt_state, lr, stopped, key, batch), metrics
+        return (params, opt_state, schedule, stopped, key, batch), metrics
 
-    def _update(self, state: TrainState, lr: Array) -> tuple[TrainState, dict]:
+    def _update(self, state: TrainState, schedule: Schedule) -> tuple[TrainState, dict]:
         """Collect a rollout and train on it.
 
         Args:
             state: Training state.
-            lr: Learning rate of this update.
+            schedule: Learning rate and lower bound of the log standard deviation of this update.
 
         Returns:
             The new state and metrics (losses and sums over the episodes that ended).
         """
         cfg = self.config
         state, (transitions, episodes) = jax.lax.scan(
-            self._env_step, state, None, length=cfg.n_steps
+            partial(self._env_step, min_log_std=schedule.min_log_std),
+            state,
+            None,
+            length=cfg.n_steps,
         )
         _, last_value = self.policy(
             state.params, state.obs_stats.normalize(state.obs), state.mpc_state
@@ -390,14 +463,17 @@ class PPO:
 
         batch = jax.tree.map(flatten, (transitions, advantage, target))
         key, epoch_key = jax.random.split(state.key)
-        carry = (state.params, state.opt_state, lr, jnp.array(False), epoch_key, batch)
+        carry = (state.params, state.opt_state, schedule, jnp.array(False), epoch_key, batch)
         (params, opt_state, *_), metrics = jax.lax.scan(
             self._epoch, carry, None, length=cfg.n_epochs
         )
-        grad_steps = metrics.pop("grad_steps").sum()
+        grad_steps = metrics["grad_steps"].sum()
+        step_scale = metrics.pop("step_scale").sum() / jnp.maximum(grad_steps, 1.0)
         metrics = jax.tree.map(jnp.mean, metrics)
         metrics["grad_steps"] = grad_steps
+        metrics["step_scale"] = step_scale  # Mean scale of the accepted steps
         metrics |= jax.tree.map(jnp.sum, episodes._asdict())
-        metrics["mean_reward"] = transitions.reward.mean()
-        metrics["log_std"] = bounded_log_std(params, cfg.min_log_std).mean()
+        metrics["mean_reward"] = transitions.reward.mean()  # Scaled if rewards are normalized
+        metrics["reward_std"] = jnp.sqrt(state.reward_stats.var[0])
+        metrics["log_std"] = bounded_log_std(params, schedule.min_log_std).mean()
         return state.replace(params=params, opt_state=opt_state, key=key), metrics

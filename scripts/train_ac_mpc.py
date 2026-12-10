@@ -5,9 +5,11 @@ Usage:
         --mode mpc --out ~/ac_mpc_runs/mpc --hours 5
 
 Writes `metrics.jsonl` (one line per PPO update) and the latest checkpoint (`policy.msgpack`,
-`meta.json`) to `--out`, and the policy with the best mean episode return over `BEST_WINDOW`
-updates to `--out/best`. The learning rate decays linearly from the first to the last update of
-the budget.
+`meta.json`) to `--out`. Every `eval_minutes`, the policy mean flies one lap attempt from the
+track's start in each of `EVAL_WORLDS` worlds (`evaluation.py`, one line in `eval.jsonl`); the
+policy with the most finished laps (then the most gates, then the shortest lap) is kept in
+`--out/best`. The learning rate and the lower bound of the exploration noise change linearly from
+the first to the last update of the budget.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ import json
 import logging
 import math
 import time
-from collections import deque
+from functools import partial
 from pathlib import Path
 
 import fire
@@ -25,15 +27,17 @@ import jax
 import lsy_drone_racing  # noqa: F401, sets SCIPY_ARRAY_API before crazyflow imports scipy
 from lsy_drone_racing.control.ac_mpc import checkpoint
 from lsy_drone_racing.control.ac_mpc.env import TrainEnv
+from lsy_drone_racing.control.ac_mpc.evaluation import evaluate_from_start, ranking_key
 from lsy_drone_racing.control.ac_mpc.model import load_model_params
 from lsy_drone_racing.control.ac_mpc.networks import build_actor
-from lsy_drone_racing.control.ac_mpc.ppo import PPO, PPOConfig
+from lsy_drone_racing.control.ac_mpc.ppo import PPO, PPOConfig, schedule_at
 from lsy_drone_racing.utils import load_config
 
 logger = logging.getLogger(__name__)
 REPO = Path(__file__).parents[1]
 INIT_LOG_STD = {"mpc": -1.2, "mlp": -0.5}  # Paper, Table II
-BEST_WINDOW = 20  # Updates over which the mean episode return of the best checkpoint is taken
+EVAL_WORLDS = 200
+EVAL_SEED_OFFSET = 10_000  # The evaluation's tracks differ from the training's
 
 
 def episode_summary(metrics: dict[str, float], freq: int) -> dict[str, float]:
@@ -73,6 +77,7 @@ def main(
     seed: int = 0,
     horizon: int = 2,
     checkpoint_minutes: float = 15.0,
+    eval_minutes: float = 5.0,
     device: str = "gpu",
 ):
     """Train a policy until the time budget is used up.
@@ -86,6 +91,7 @@ def main(
         seed: Seed of the env and the networks.
         horizon: MPC stages T.
         checkpoint_minutes: Interval between checkpoints.
+        eval_minutes: Interval between evaluations from the track's start.
         device: "gpu" or "cpu".
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -109,18 +115,21 @@ def main(
         "hours": hours,
     }
 
+    eval_env = TrainEnv(cfg, EVAL_WORLDS, seed + EVAL_SEED_OFFSET, device, track_start_prob=1.0)
+    evaluate = jax.jit(
+        partial(evaluate_from_start, eval_env, lambda p, o, m: ppo.policy(p, o, m)[0], model)
+    )
+
     start = time.monotonic()
     budget = hours * 3600.0
     state = ppo.init(jax.random.key(seed))
-    last_checkpoint = start
+    last_checkpoint = last_eval = start
     iteration = 0
-    recent_returns = deque(maxlen=BEST_WINDOW)  # Sums of returns and episode counts
-    best_return = -math.inf
-    with (out_dir / "metrics.jsonl").open("a") as log:
+    best_score = None
+    with (out_dir / "metrics.jsonl").open("a") as log, (out_dir / "eval.jsonl").open("a") as evals:
         while (elapsed := time.monotonic() - start) < budget:
-            frac = elapsed / budget
-            lr = ppo_config.lr_start + (ppo_config.lr_end - ppo_config.lr_start) * frac
-            state, metrics = ppo.update(state, lr)
+            schedule = schedule_at(elapsed / budget, ppo_config)
+            state, metrics = ppo.update(state, schedule)
             metrics = {k: float(v) for k, v in jax.device_get(metrics).items()}
             iteration += 1
             env_steps = iteration * ppo_config.n_steps * n_envs
@@ -128,7 +137,8 @@ def main(
                 "iteration": iteration,
                 "env_steps": env_steps,
                 "elapsed": time.monotonic() - start,
-                "lr": lr,
+                "lr": float(schedule.lr),
+                "min_log_std": float(schedule.min_log_std),
             }
             row |= episode_summary(metrics, cfg.env.freq) | metrics
             log.write(json.dumps(row) + "\n")
@@ -152,18 +162,26 @@ def main(
             )
             if not math.isfinite(metrics["value_loss"]):
                 raise FloatingPointError(f"Non-finite loss in iteration {iteration}")
-            recent_returns.append((metrics["returns"], metrics["count"]))
-            window_return = sum(r for r, _ in recent_returns) / max(
-                1.0, sum(c for _, c in recent_returns)
-            )
-            if len(recent_returns) == BEST_WINDOW and window_return > best_return:
-                best_return = window_return
-                best_meta = meta | {
-                    "iteration": iteration,
-                    "env_steps": env_steps,
-                    "window_return": window_return,
-                }
-                checkpoint.save(out_dir / "best", state.params, state.obs_stats, best_meta)
+            if time.monotonic() - last_eval > 60 * eval_minutes:
+                result = evaluate(state.params, state.obs_stats)
+                result = {k: float(v) for k, v in jax.device_get(result._asdict()).items()}
+                eval_row = {"iteration": iteration, "env_steps": env_steps} | result
+                eval_row["elapsed"] = time.monotonic() - start
+                evals.write(json.dumps(eval_row) + "\n")
+                evals.flush()
+                logger.info(
+                    "eval it %d  finish %.3f  lap %.2f s  gates %.2f",
+                    iteration,
+                    result["finish_rate"],
+                    result["lap_time"],
+                    result["mean_gates"],
+                )
+                if best_score is None or ranking_key(**result) > best_score:
+                    best_score = ranking_key(**result)
+                    best_meta = meta | {"iteration": iteration, "env_steps": env_steps}
+                    best_meta |= {f"eval_{k}": v for k, v in result.items()}
+                    checkpoint.save(out_dir / "best", state.params, state.obs_stats, best_meta)
+                last_eval = time.monotonic()
             if time.monotonic() - last_checkpoint > 60 * checkpoint_minutes:
                 meta |= {"iteration": iteration, "env_steps": env_steps}
                 checkpoint.save(out_dir, state.params, state.obs_stats, meta)
