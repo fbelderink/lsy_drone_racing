@@ -132,6 +132,7 @@ class FeedbackConfig:
     a_brake: float  # Deceleration in m/s^2 the target speed may assume before a curve
     max_tilt: float  # Largest tilt of the thrust direction in rad
     min_thrust_acc: float  # Smallest vertical acceleration of the thrust in m/s^2
+    unroll: int  # Sub-steps per iteration of the rollouts' scan, only affects the compute time
     # Acceleration in m/s^2 the target speed may assume from the drone's current speed along the
     # path ahead, 0 for none (the target jumps to v_max at once, e.g. at takeoff)
     a_accel: float = 0.0

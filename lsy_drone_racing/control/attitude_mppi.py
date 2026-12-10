@@ -367,12 +367,6 @@ def mppi_step_feedback(
     return U_new, action, StepInfo(ess=info.ess, lam=info.lam, preview=preview)
 
 
-# Sub-steps per iteration of the feedback rollouts' scan. On the GPU (RTX 4080 SUPER, 16384
-# samples), the whole step takes 11.8 ms with 1 (and the full mean rollout), 7.6 ms with 2, 7.0 ms
-# with 3 and 4 (JWS-31). It changes the flights by float rounding only
-FEEDBACK_UNROLL = 3
-
-
 def _compiler_options() -> dict[str, str]:
     """XLA options for the jitted MPPI step.
 
@@ -502,7 +496,7 @@ class AttitudeMPPI(Controller):
                 ),
                 lo=lo,
                 hi=hi,
-                unroll=FEEDBACK_UNROLL,
+                unroll=cfg.feedback.unroll,
                 **common,
             )
         else:
