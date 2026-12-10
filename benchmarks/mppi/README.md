@@ -43,3 +43,20 @@ What the defaults consist of:
 - **Discounted running costs** (`discount_tau` 0.3 s): costs further ahead in the horizon weigh
   less, so the spread of far rollouts does not drown the near-term costs.
 - **Nominal and hover samples** are always among the samples (neutral to +2).
+
+## Head to head (two drones)
+
+`head2head/run.py` races a controller against a sparring opponent on `real_track`, every seed in
+both start orders, and prints win rate, finish rate, drone collisions and race times:
+
+```bash
+python benchmarks/mppi/head2head/run.py --opponents=pd,rl,mppi --seeds=101-133
+python benchmarks/mppi/head2head/run.py --opponents=pd,rl,mppi --seeds=101-133 --show
+```
+
+Opponents, none of which reacts to the other drone: `pd` (PD path follower, about 34 s solo), `rl`
+(the PPO checkpoint following the same path, about 53 s) and `mppi` (the single-agent default,
+about 18 s). New controllers are added to `RACERS` in [opponents.py](head2head/opponents.py).
+
+- A drone that touches the other one is disabled, and so is the other; there is no bounce.
+- `real_track.toml` has one start position, so the harness puts two 0.4 m apart around it.
