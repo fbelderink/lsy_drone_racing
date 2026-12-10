@@ -9,6 +9,8 @@ secrets
 saves
 .pytest_cache
 **/*.json
+# Settings of the committed AC-MPC policies
+!lsy_drone_racing/control/assets/**/meta.json
 !devcontainer.json
 **/*.csv
 plots/

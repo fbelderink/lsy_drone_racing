@@ -1,0 +1,15 @@
+{
+  "mode": "mlp",
+  "horizon": 2,
+  "dt": 0.02,
+  "drone": "cf21B_500",
+  "config": "real_track.toml",
+  "n_envs": 1000,
+  "seed": 2,
+  "hours": 5,
+  "iteration": 5667,
+  "env_steps": 1416750000,
+  "eval_finish_rate": 0.9749999642372131,
+  "eval_lap_time": 17.341333389282227,
+  "eval_mean_gates": 22.46500015258789
+}

@@ -1,0 +1,16 @@
+{
+  "mode": "mpc",
+  "horizon": 10,
+  "dt": 0.02,
+  "drone": "cf21B_500",
+  "config": "real_track.toml",
+  "n_envs": 1000,
+  "seed": 0,
+  "hours": 5,
+  "init_from": "lsy_drone_racing/control/assets/ac_mpc",
+  "iteration": 36,
+  "env_steps": 9000000,
+  "eval_finish_rate": 0.9950000047683716,
+  "eval_lap_time": 15.930049896240234,
+  "eval_mean_gates": 22.979999542236328
+}
