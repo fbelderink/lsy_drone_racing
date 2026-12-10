@@ -56,11 +56,13 @@ from lsy_drone_racing.control.ac_mpc.ppo import (
     gaussian_log_prob,
 )
 from lsy_drone_racing.control.ac_mpc.reward import (
+    CLIMB_REWARD,
     CRASH_REWARD,
     GATE_REWARD,
     MISS_REWARD,
     PROGRESS_COEF,
     Events,
+    new_milestones,
     plane_crossing,
     step_reward,
 )
@@ -359,14 +361,42 @@ def test_step_reward_cases() -> None:
     ang_vel = jnp.array([0.0, 0.0, 1.0])
     no = jnp.asarray(False)
     yes = jnp.asarray(True)
-    dense = step_reward(prev, pos, target, ang_vel, Events(no, no, no, no, no))
+    zero = jnp.asarray(0)
+    dense = step_reward(prev, pos, target, ang_vel, zero, Events(no, no, no, no, no))
     np.testing.assert_allclose(dense, PROGRESS_COEF * 0.1 - 0.01, atol=1e-6)
-    assert step_reward(prev, pos, target, ang_vel, Events(no, no, yes, no, no)) == CRASH_REWARD
-    assert step_reward(prev, pos, target, ang_vel, Events(no, no, no, yes, no)) == MISS_REWARD
-    assert step_reward(prev, pos, target, ang_vel, Events(no, no, no, no, yes)) == CRASH_REWARD
-    assert step_reward(prev, pos, target, ang_vel, Events(yes, no, no, no, no)) == GATE_REWARD
+    assert (
+        step_reward(prev, pos, target, ang_vel, zero, Events(no, no, yes, no, no)) == CRASH_REWARD
+    )
+    assert step_reward(prev, pos, target, ang_vel, zero, Events(no, no, no, yes, no)) == MISS_REWARD
+    assert (
+        step_reward(prev, pos, target, ang_vel, zero, Events(no, no, no, no, yes)) == CRASH_REWARD
+    )
+    assert step_reward(prev, pos, target, ang_vel, zero, Events(yes, no, no, no, no)) == GATE_REWARD
     # A crash dominates everything else
-    assert step_reward(prev, pos, target, ang_vel, Events(yes, yes, yes, no, no)) == CRASH_REWARD
+    assert (
+        step_reward(prev, pos, target, ang_vel, zero, Events(yes, yes, yes, no, no)) == CRASH_REWARD
+    )
+
+
+@pytest.mark.unit
+def test_height_milestones_count_once() -> None:
+    assert new_milestones(jnp.asarray(0.0), jnp.asarray(0.05)) == 0
+    assert new_milestones(jnp.asarray(0.0), jnp.asarray(0.15)) == 1
+    assert new_milestones(jnp.asarray(0.15), jnp.asarray(0.5)) == 2  # 0.2 and 0.4
+    assert new_milestones(jnp.asarray(0.5), jnp.asarray(0.3)) == 0  # Already reached
+    assert new_milestones(jnp.asarray(0.6), jnp.asarray(1.0)) == 0  # Mid-track start above
+
+
+@pytest.mark.unit
+def test_climb_bonus_adds_except_on_crash() -> None:
+    prev, pos, target = jnp.zeros(3), jnp.array([0.0, 0.0, 0.1]), jnp.array([0.0, 0.0, 1.0])
+    ang_vel = jnp.zeros(3)
+    no, yes, two = jnp.asarray(False), jnp.asarray(True), jnp.asarray(2)
+    plain = step_reward(prev, pos, target, ang_vel, jnp.asarray(0), Events(no, no, no, no, no))
+    bonus = step_reward(prev, pos, target, ang_vel, two, Events(no, no, no, no, no))
+    np.testing.assert_allclose(bonus - plain, 2 * CLIMB_REWARD, atol=1e-6)
+    crash = step_reward(prev, pos, target, ang_vel, two, Events(no, no, yes, no, no))
+    assert crash == CRASH_REWARD
 
 
 # region PPO

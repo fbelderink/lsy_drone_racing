@@ -28,7 +28,13 @@ from lsy_drone_racing.control.ac_mpc.observation import (
     policy_observation,
     target_gates,
 )
-from lsy_drone_racing.control.ac_mpc.reward import MISS_RADIUS, Events, plane_crossing, step_reward
+from lsy_drone_racing.control.ac_mpc.reward import (
+    MISS_RADIUS,
+    Events,
+    new_milestones,
+    plane_crossing,
+    step_reward,
+)
 from lsy_drone_racing.envs.race_core import RaceCoreEnv, _update_visited_objects, obs
 
 if TYPE_CHECKING:
@@ -56,6 +62,7 @@ class EnvState(NamedTuple):
 
     data: EnvData
     from_start: Array  # Whether the running episode started at the track's start (n_envs,)
+    max_height: Array  # Highest height of the running episode so far (m) (n_envs,)
 
 
 class StepInfo(NamedTuple):
@@ -268,7 +275,11 @@ class TrainEnv:
             n_gates_passed=jnp.where(mid_track[:, None], seq_index[:, None], data.n_gates_passed),
             last_drone_pos=put(data.last_drone_pos, pos),
         )
-        return EnvState(data=_update_visited_objects(data), from_start=~mid_track)
+        return EnvState(
+            data=_update_visited_objects(data),
+            from_start=~mid_track,
+            max_height=data.sim_data.states.pos[:, 0, 2],
+        )
 
     @staticmethod
     def observe(state: EnvState) -> tuple[Array, Array]:
@@ -320,7 +331,12 @@ class TrainEnv:
             & ~crashed
         )
         events = Events(passed=passed, finished=finished, crashed=crashed, missed=missed, idle=idle)
-        reward = jax.vmap(step_reward)(prev_pos, after["pos"], target_pos, after["ang_vel"], events)
+        height = after["pos"][:, 2]
+        climb = jax.vmap(new_milestones)(state.max_height, height)
+        max_height = jnp.maximum(state.max_height, height)
+        reward = jax.vmap(step_reward)(
+            prev_pos, after["pos"], target_pos, after["ang_vel"], climb, events
+        )
         truncated = data.steps >= MAX_EPISODE_STEPS
         done = crashed | finished | missed | idle | truncated
         info = StepInfo(
@@ -338,8 +354,10 @@ class TrainEnv:
         reset = jax.lax.cond(
             done.any(),
             lambda d: self._reset_worlds(d, done),
-            lambda d: EnvState(d, state.from_start),
+            lambda d: EnvState(d, state.from_start, max_height),
             data,
         )
         from_start = jnp.where(done, reset.from_start, state.from_start)
-        return EnvState(reset.data, from_start), reward.astype(jnp.float32), info
+        max_height = jnp.where(done, reset.max_height, max_height)
+        new_state = EnvState(reset.data, from_start, max_height)
+        return new_state, reward.astype(jnp.float32), info
