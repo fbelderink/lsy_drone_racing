@@ -6,13 +6,20 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from flax import serialization
 
+from lsy_drone_racing.control.ac_mpc.model import denormalize_action, load_model_params
+from lsy_drone_racing.control.ac_mpc.networks import build_actor
+from lsy_drone_racing.control.ac_mpc.observation import mpc_state, policy_observation
+from lsy_drone_racing.control.ac_mpc.ppo import RunningStats
+
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
-    from lsy_drone_racing.control.ac_mpc.ppo import RunningStats
+    from jax import Array
 
 PARAMS_FILE = "policy.msgpack"
 META_FILE = "meta.json"
@@ -65,3 +72,27 @@ def load(directory: Path) -> tuple[dict, dict[str, Any]]:
     tree = serialization.msgpack_restore((directory / PARAMS_FILE).read_bytes())
     meta = json.loads((directory / META_FILE).read_text())
     return tree, meta
+
+
+def load_policy(directory: Path) -> tuple[Callable[[dict[str, Array]], Array], dict[str, Any]]:
+    """A saved policy's mean action as a pure JAX function of one drone's env observation.
+
+    Args:
+        directory: Checkpoint directory.
+
+    Returns:
+        `act(drone_obs)`, which maps one drone's observation (no drone axis) to the action
+        [roll, pitch, yaw, thrust] clipped to the action limits, and the checkpoint's settings.
+    """
+    tree, meta = load(directory)
+    model = load_model_params(meta["drone"])
+    _, actor_mean = build_actor(meta["mode"], meta["horizon"], model, meta["dt"])
+    actor_params = tree["params"]["actor"]
+    stats = RunningStats(jnp.asarray(tree["obs_mean"]), jnp.asarray(tree["obs_var"]), 1.0)
+
+    def act(drone_obs: dict[str, Array]) -> Array:
+        features = stats.normalize(policy_observation(drone_obs))
+        mean = actor_mean(actor_params, features, mpc_state(drone_obs))
+        return denormalize_action(mean, model)
+
+    return act, meta

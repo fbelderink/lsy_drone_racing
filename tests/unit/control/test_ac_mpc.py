@@ -431,8 +431,9 @@ def test_gae_matches_a_loop() -> None:
     value = rng.normal(size=(T, E))
     done = (rng.uniform(size=(T, E)) < 0.3).astype(float)
     last = rng.normal(size=E)
+    active = jnp.ones((T, E))
     t = Transition(
-        None, None, None, None, jnp.asarray(value), jnp.asarray(reward), jnp.asarray(done)
+        None, None, None, None, jnp.asarray(value), jnp.asarray(reward), jnp.asarray(done), active
     )
     adv = gae(t, jnp.asarray(last), 0.9, 0.8)
     expected = np.zeros((T, E))

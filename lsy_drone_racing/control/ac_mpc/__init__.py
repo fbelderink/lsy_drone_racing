@@ -12,7 +12,8 @@ Modules:
     observation: Policy observation (velocity, attitude, next two gates, nearby obstacles).
     reward: Racing reward with gate-pass, miss, crash, takeoff and climb terms.
     env: Vectorized training env on `RaceCoreEnv`'s pure JAX functions (mid-track starts,
-        safety limits as crashes, idle timeout at the start).
+        safety limits as crashes, idle timeout at the start, several drones per world).
+    opponents: Drones flown by a fixed JAX policy or any multi-drone controller file.
     ppo: PPO in one jitted rollout-and-update function.
     evaluation: Lap attempts from the track's start without exploration noise.
     checkpoint: Saving and loading of trained policies.

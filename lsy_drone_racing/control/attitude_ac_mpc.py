@@ -18,10 +18,6 @@ import toml
 
 from lsy_drone_racing.control import Controller
 from lsy_drone_racing.control.ac_mpc import checkpoint
-from lsy_drone_racing.control.ac_mpc.model import denormalize_action, load_model_params
-from lsy_drone_racing.control.ac_mpc.networks import build_actor
-from lsy_drone_racing.control.ac_mpc.observation import mpc_state, policy_observation
-from lsy_drone_racing.control.ac_mpc.ppo import RunningStats
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -62,22 +58,11 @@ class AttitudeACMPC(Controller):
             config: The race configuration.
         """
         super().__init__(obs, info, config)
-        tree, meta = checkpoint.load(checkpoint_dir())
+        act, meta = checkpoint.load_policy(checkpoint_dir())
         if abs(meta["dt"] - 1.0 / config.env.freq) > 1e-9:
             raise ValueError(f"Policy trained at dt={meta['dt']}, env runs at {config.env.freq} Hz")
-        model = load_model_params(meta["drone"])
-        _, actor_mean = build_actor(meta["mode"], meta["horizon"], model, meta["dt"])
-        actor_params = tree["params"]["actor"]
-        stats = RunningStats(jnp.asarray(tree["obs_mean"]), jnp.asarray(tree["obs_var"]), 1.0)
         self._n_gates = len(obs["gate_sequence"])
-
-        @jax.jit
-        def act(drone_obs: dict) -> jax.Array:
-            features = stats.normalize(policy_observation(drone_obs))
-            mean = actor_mean(actor_params, features, mpc_state(drone_obs))
-            return denormalize_action(mean, model)
-
-        self._act = act
+        self._act = jax.jit(act)
         self._act(self._jax_obs(obs))  # Compile before the episode starts
 
     @staticmethod

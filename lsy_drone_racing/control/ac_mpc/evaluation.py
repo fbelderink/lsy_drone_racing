@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 
 class EvalResult(NamedTuple):
-    """Outcome of the first episode of every world."""
+    """Outcome of the first episode of every agent (drone of a world)."""
 
     finish_rate: Array
     lap_time: Array  # Mean lap time of the finished episodes (s), NaN without finishes
@@ -49,7 +49,7 @@ def ranking_key(finish_rate: float, mean_gates: float, lap_time: float) -> tuple
 
 
 class _Progress(NamedTuple):
-    """Outcome of each world's first episode so far, each with shape (n_envs,)."""
+    """Outcome of each agent's first episode so far, each with shape (n_agents,)."""
 
     running: Array
     finished: Array
@@ -64,7 +64,7 @@ def evaluate_from_start(
     params: dict,
     obs_stats: RunningStats,
 ) -> EvalResult:
-    """Fly one episode per world from the track's start with the policy mean.
+    """Fly one episode per agent from the track's start with the policy mean.
 
     Jit with `env`, `policy_mean` and `model` bound (e.g. with `functools.partial`).
 
@@ -93,7 +93,7 @@ def evaluate_from_start(
         )
         return (state, progress), None
 
-    n = env.n_envs
+    n = env.n_agents
     start = _Progress(
         running=jnp.ones(n, dtype=bool),
         finished=jnp.zeros(n, dtype=bool),

@@ -12,6 +12,11 @@ Additions to the paper's settings that keep the training from stalling:
   KL) is halved until it fits; if it still does not, the rest of the update is skipped.
 - Rewards are divided by the running standard deviation of the discounted return, as in
   Stable-Baselines3's `VecNormalize`.
+
+With several trained drones (agents) per world, they all share the policy. The steps of agents
+whose episode has ended while others in their world still race are masked out
+(`Transition.active`): they count neither in the losses nor in the observation and reward
+statistics.
 """
 
 from __future__ import annotations
@@ -107,9 +112,21 @@ class RunningStats(NamedTuple):
         """Statistics of no data: mean 0, variance 1."""
         return RunningStats(jnp.zeros(size), jnp.ones(size), jnp.array(1e-4))
 
-    def update(self, batch: Array) -> RunningStats:
-        """Add a batch of observations with shape (n, size)."""
-        batch_mean, batch_var, n = batch.mean(0), batch.var(0), batch.shape[0]
+    def update(self, batch: Array, weight: Array | None = None) -> RunningStats:
+        """Add a batch of observations with shape (n, size), optionally only the rows of weight 1.
+
+        Args:
+            batch: Observations with shape (n, size).
+            weight: Optional 0/1 weights of the rows with shape (n,); all rows count without it.
+
+        Returns:
+            The updated statistics.
+        """
+        if weight is None:
+            weight = jnp.ones(batch.shape[0])
+        batch_mean = weighted_mean(batch, weight[:, None], axis=0)
+        batch_var = weighted_mean((batch - batch_mean) ** 2, weight[:, None], axis=0)
+        n = weight.sum()
         total = self.count + n
         delta = batch_mean - self.mean
         mean = self.mean + delta * n / total
@@ -145,15 +162,16 @@ class Episodes(NamedTuple):
 
 
 class Transition(NamedTuple):
-    """One env step of all worlds."""
+    """One env step of all agents."""
 
-    obs: Array  # Normalized observation (n_envs, n_obs)
-    mpc_state: Array  # (n_envs, 12)
-    action: Array  # Sampled normalized action (n_envs, 4)
+    obs: Array  # Normalized observation (n_agents, n_obs)
+    mpc_state: Array  # (n_agents, 12)
+    action: Array  # Sampled normalized action (n_agents, 4)
     log_prob: Array
     value: Array
     reward: Array
     done: Array
+    active: Array  # 1 if the agent was racing in this step, else 0: the transition is ignored
 
 
 @struct.dataclass
@@ -164,12 +182,27 @@ class TrainState:
     opt_state: optax.OptState
     obs_stats: RunningStats
     env_state: EnvState
-    obs: Array  # Raw observations of the current env states (n_envs, n_obs)
-    mpc_state: Array  # (n_envs, 12)
-    episode_return: Array  # Return of the running episodes (n_envs,)
+    obs: Array  # Raw observations of the current env states (n_agents, n_obs)
+    mpc_state: Array  # (n_agents, 12)
+    episode_return: Array  # Return of the running episodes (n_agents,)
     reward_stats: RunningStats  # Statistics of the discounted return, for reward scaling
-    discounted_return: Array  # Discounted return of the running episodes (n_envs,)
+    discounted_return: Array  # Discounted return of the running episodes (n_agents,)
     key: Array
+
+
+def weighted_mean(x: Array, weight: Array, axis: int | None = None) -> Array:
+    """Mean of x over the entries of weight 1 (0/1 weights); equals `x.mean(axis)` for all ones.
+
+    Args:
+        x: Values.
+        weight: 0/1 weights, broadcastable to x.
+        axis: Axis of the mean; all axes if None.
+
+    Returns:
+        The mean, 0 where all weights are 0.
+    """
+    weight = jnp.broadcast_to(weight, x.shape)
+    return (x * weight).mean(axis) / jnp.maximum(weight.mean(axis), 1e-8)
 
 
 def gaussian_log_prob(action: Array, mean: Array, log_std: Array) -> Array:
@@ -183,7 +216,7 @@ def bounded_log_std(params: dict, min_log_std: float) -> Array:
     return jnp.maximum(params["log_std"], min_log_std)
 
 
-def approx_kl(log_prob: Array, old_log_prob: Array) -> Array:
+def approx_kl(log_prob: Array, old_log_prob: Array, weight: Array | None = None) -> Array:
     """Approximate KL divergence of a new policy from the one that sampled the actions.
 
     Uses the low-variance estimator (r - 1) - log r with r = new / old probability.
@@ -191,12 +224,14 @@ def approx_kl(log_prob: Array, old_log_prob: Array) -> Array:
     Args:
         log_prob: Log probabilities of the actions under the new policy with shape (n,).
         old_log_prob: Log probabilities of the actions under the sampling policy with shape (n,).
+        weight: Optional 0/1 weights of the actions with shape (n,); all count without it.
 
     Returns:
         The mean estimate, a scalar.
     """
     log_ratio = log_prob - old_log_prob
-    return (jnp.exp(log_ratio) - 1 - log_ratio).mean()
+    estimate = jnp.exp(log_ratio) - 1 - log_ratio
+    return estimate.mean() if weight is None else weighted_mean(estimate, weight)
 
 
 def gaussian_entropy(log_std: Array) -> Array:
@@ -208,13 +243,13 @@ def gae(transitions: Transition, last_value: Array, gamma: float, lam: float) ->
     """Generalized advantage estimates of a rollout.
 
     Args:
-        transitions: Rollout with leading time axis (n_steps, n_envs, ...).
-        last_value: Value of the states after the last step with shape (n_envs,).
+        transitions: Rollout with leading time axis (n_steps, n_agents, ...).
+        last_value: Value of the states after the last step with shape (n_agents,).
         gamma: Discount factor.
         lam: GAE lambda.
 
     Returns:
-        The advantages with shape (n_steps, n_envs).
+        The advantages with shape (n_steps, n_agents); those of inactive steps are meaningless.
     """
 
     def backward(carry: tuple[Array, Array], t: Transition) -> tuple[tuple, Array]:
@@ -253,9 +288,9 @@ class PPO:
                 structure of the parameters, 1 for actor parameters and 1 for copied hidden
                 layers, whose learning rates `Schedule.actor_scale` and `kept_scale` scale.
         """
-        batch = config.n_steps * env.n_envs
+        batch = config.n_steps * env.n_agents
         if batch % config.minibatch_size:
-            raise ValueError(f"n_steps * n_envs = {batch} is no multiple of the minibatch size")
+            raise ValueError(f"n_steps * n_agents = {batch} is no multiple of the minibatch size")
         self.env = env
         self.config = config
         self.model = model
@@ -293,9 +328,9 @@ class PPO:
             env_state=env_state,
             obs=obs,
             mpc_state=mpc_state,
-            episode_return=jnp.zeros(self.env.n_envs),
+            episode_return=jnp.zeros(self.env.n_agents),
             reward_stats=RunningStats.create(1),
-            discounted_return=jnp.zeros(self.env.n_envs),
+            discounted_return=jnp.zeros(self.env.n_agents),
             key=key,
         )
 
@@ -316,7 +351,8 @@ class PPO:
 
     def _env_step(self, state: TrainState, _: None, min_log_std: Array) -> tuple[TrainState, tuple]:
         """Sample actions, step the env and record the transition."""
-        stats = state.obs_stats.update(state.obs)
+        active = self.env.active(state.env_state).astype(jnp.float32)
+        stats = state.obs_stats.update(state.obs, active)
         obs = stats.normalize(state.obs)
         mean, value = self.policy(state.params, obs, state.mpc_state)
         key, noise_key = jax.random.split(state.key)
@@ -329,10 +365,12 @@ class PPO:
         episode_return = state.episode_return + reward
         ended = info.done.astype(jnp.float32)
         discounted_return = state.discounted_return * self.config.gamma + reward
-        reward_stats = state.reward_stats.update(discounted_return[:, None])
+        reward_stats = state.reward_stats.update(discounted_return[:, None], active)
         if self.config.normalize_rewards:
             reward = reward_stats.scale(reward[:, None])[:, 0]
-        transition = Transition(obs, state.mpc_state, action, log_prob, value, reward, ended)
+        transition = Transition(
+            obs, state.mpc_state, action, log_prob, value, reward, ended, active
+        )
         start_ended = ended * info.from_start
         start_finished = info.finished & info.from_start
         episodes = Episodes(
@@ -367,23 +405,25 @@ class PPO:
         log_std = bounded_log_std(params, min_log_std)
         log_prob = gaussian_log_prob(t.action, mean, log_std)
         ratio = jnp.exp(log_prob - t.log_prob)
-        advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
+        adv_mean = weighted_mean(advantage, t.active)
+        adv_std = jnp.sqrt(weighted_mean((advantage - adv_mean) ** 2, t.active))
+        advantage = (advantage - adv_mean) / (adv_std + 1e-8)
         clipped = jnp.clip(ratio, 1 - self.config.clip, 1 + self.config.clip)
-        actor_loss = -jnp.minimum(ratio * advantage, clipped * advantage).mean()
-        value_loss = 0.5 * ((value - target) ** 2).mean()
+        actor_loss = -weighted_mean(jnp.minimum(ratio * advantage, clipped * advantage), t.active)
+        value_loss = 0.5 * weighted_mean((value - target) ** 2, t.active)
         entropy = gaussian_entropy(log_std)
         loss = actor_loss + self.config.vf_coef * value_loss - self.config.ent_coef * entropy
         return loss, {
             "actor_loss": actor_loss,
             "value_loss": value_loss,
-            "approx_kl": approx_kl(log_prob, t.log_prob),
+            "approx_kl": approx_kl(log_prob, t.log_prob, t.active),
         }
 
     def _policy_kl(self, params: dict, t: Transition, min_log_std: Array) -> Array:
         """Approximate KL between the policy that collected a minibatch and the given one."""
         mean, _ = self.policy(params, t.obs, t.mpc_state)
         log_std = bounded_log_std(params, min_log_std)
-        return approx_kl(gaussian_log_prob(t.action, mean, log_std), t.log_prob)
+        return approx_kl(gaussian_log_prob(t.action, mean, log_std), t.log_prob, t.active)
 
     def _minibatch_step(self, carry: tuple, batch: tuple) -> tuple[tuple, dict]:
         """One gradient step, halved while the policy would move too far (target KL).
@@ -489,7 +529,8 @@ class PPO:
         metrics["grad_steps"] = grad_steps
         metrics["step_scale"] = step_scale  # Mean scale of the accepted steps
         metrics |= jax.tree.map(jnp.sum, episodes._asdict())
-        metrics["mean_reward"] = transitions.reward.mean()  # Scaled if rewards are normalized
+        # Scaled if rewards are normalized
+        metrics["mean_reward"] = weighted_mean(transitions.reward, transitions.active)
         metrics["reward_std"] = jnp.sqrt(state.reward_stats.var[0])
         metrics["log_std"] = bounded_log_std(params, schedule.min_log_std).mean()
         return state.replace(params=params, opt_state=opt_state, key=key), metrics

@@ -17,6 +17,13 @@ the first `critic_updates` updates train only the critic, the next ones until `f
 also the output layer and the exploration noise, and afterwards the hidden layers too, at
 `kept_lr_scale` times the learning rate. The exploration noise floor stays at its end value and
 the observation statistics are kept fixed.
+
+With a multi-drone config (e.g. `multi_real_track.toml`), every world flies all its drones. An
+opponent can fly some of them (`--opponent_drones`, default drone 1) and the policy the others:
+`--opponent_policy <checkpoint dir>` (a trained policy, fast) or `--opponent_controller <file>`
+(any controller file for multi-drone races in `control/`, e.g.
+`attitude_mppi_mpcc_pp_spline_tuned_multi.py`; it runs in Python, so use few worlds, e.g.
+`--n_envs 20 --minibatch_size 5000 --eval_worlds 20`).
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ import math
 import time
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import fire
 import jax
@@ -34,10 +42,11 @@ import jax.numpy as jnp
 
 import lsy_drone_racing  # noqa: F401, sets SCIPY_ARRAY_API before crazyflow imports scipy
 from lsy_drone_racing.control.ac_mpc import checkpoint
-from lsy_drone_racing.control.ac_mpc.env import TrainEnv
+from lsy_drone_racing.control.ac_mpc.env import TrainEnv, race_settings
 from lsy_drone_racing.control.ac_mpc.evaluation import evaluate_from_start, ranking_key
 from lsy_drone_racing.control.ac_mpc.model import load_model_params
 from lsy_drone_racing.control.ac_mpc.networks import build_actor
+from lsy_drone_racing.control.ac_mpc.opponents import ControllerOpponent, policy_opponent
 from lsy_drone_racing.control.ac_mpc.ppo import PPO, PPOConfig, RunningStats, schedule_at
 from lsy_drone_racing.control.ac_mpc.warm_start import (
     collect_states,
@@ -46,6 +55,11 @@ from lsy_drone_racing.control.ac_mpc.warm_start import (
     warm_start_params,
 )
 from lsy_drone_racing.utils import load_config
+
+if TYPE_CHECKING:
+    from ml_collections import ConfigDict
+
+    from lsy_drone_racing.control.ac_mpc.opponents import Opponent
 
 logger = logging.getLogger(__name__)
 REPO = Path(__file__).parents[1]
@@ -84,6 +98,37 @@ def episode_summary(metrics: dict[str, float], freq: int) -> dict[str, float]:
     }
 
 
+def make_opponent(
+    config: ConfigDict,
+    n_envs: int,
+    controller: str | None,
+    policy: str | None,
+    drones: tuple[int, ...],
+) -> Opponent | None:
+    """The opponent of the given options, or None without one.
+
+    Args:
+        config: Race config.
+        n_envs: Worlds of the env that the opponent flies in.
+        controller: Controller file name in `lsy_drone_racing/control/`, or None.
+        policy: Checkpoint directory of a trained policy, or None.
+        drones: Indices of the opponent's drones.
+
+    Returns:
+        The opponent, or None if neither controller nor policy is given.
+
+    Raises:
+        ValueError: If both a controller and a policy are given.
+    """
+    if controller is not None and policy is not None:
+        raise ValueError("Give either an opponent controller or an opponent policy, not both")
+    if controller is not None:
+        return ControllerOpponent(controller, tuple(drones), config, n_envs)
+    if policy is not None:
+        return policy_opponent(Path(policy).expanduser(), tuple(drones))
+    return None
+
+
 def main(
     out: str,
     mode: str = "mpc",
@@ -99,6 +144,11 @@ def main(
     kept_lr_scale: float = 0.1,
     critic_updates: int = 20,
     freeze_minutes: float = 10.0,
+    opponent_controller: str | None = None,
+    opponent_policy: str | None = None,
+    opponent_drones: tuple[int, ...] = (1,),
+    minibatch_size: int = 25_000,
+    eval_worlds: int = EVAL_WORLDS,
 ):
     """Train a policy until the time budget is used up.
 
@@ -107,7 +157,8 @@ def main(
         mode: "mpc" for AC-MPC, "mlp" for AC-MLP.
         config: Race config file name in `config/`.
         hours: Wall-clock budget, including compilation.
-        n_envs: Parallel worlds; n_envs * 250 must be a multiple of the minibatch size 25 000.
+        n_envs: Parallel worlds; n_envs * trained drones * 250 must be a multiple of the minibatch
+            size. A multi-drone config flies all its drones in every world.
         seed: Seed of the env and the networks.
         horizon: MPC stages T.
         checkpoint_minutes: Interval between checkpoints.
@@ -117,14 +168,21 @@ def main(
         kept_lr_scale: Learning-rate factor of the copied hidden layers with `init_from`.
         critic_updates: Updates that train only the critic with `init_from`.
         freeze_minutes: Minutes in which the copied hidden layers stay fixed with `init_from`.
+        opponent_controller: Controller file in `lsy_drone_racing/control/` that flies the
+            opponent's drones (multi-drone configs only).
+        opponent_policy: Checkpoint directory of a trained policy that flies the opponent's drones.
+        opponent_drones: Indices of the drones the opponent flies.
+        minibatch_size: PPO minibatch size.
+        eval_worlds: Worlds of the evaluation.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     out_dir = Path(out).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = load_config(REPO / "config" / config)
     model = load_model_params(cfg.sim.drone)
-    dt = 1.0 / cfg.env.freq
-    ppo_config = PPOConfig(init_log_std=INIT_LOG_STD[mode])
+    freq = race_settings(cfg)[0]
+    dt = 1.0 / freq
+    ppo_config = PPOConfig(init_log_std=INIT_LOG_STD[mode], minibatch_size=minibatch_size)
     warm = None
     if init_from is not None:
         warm, warm_meta = checkpoint.load(Path(init_from).expanduser())
@@ -132,8 +190,19 @@ def main(
             raise ValueError("Warm starts are implemented for AC-MPC policies only")
         params = warm_start_params(warm["params"], warm_meta["horizon"], horizon)
         min_log_std = ppo_config.min_log_std_end
-        ppo_config = PPOConfig(min_log_std_start=min_log_std, min_log_std_end=min_log_std)
-    env = TrainEnv(cfg, n_envs, seed, device)
+        ppo_config = PPOConfig(
+            min_log_std_start=min_log_std,
+            min_log_std_end=min_log_std,
+            minibatch_size=minibatch_size,
+        )
+    opponent = partial(
+        make_opponent,
+        cfg,
+        controller=opponent_controller,
+        policy=opponent_policy,
+        drones=opponent_drones,
+    )
+    env = TrainEnv(cfg, n_envs, seed, device, opponent=opponent(n_envs))
     actor, actor_mean = build_actor(mode, horizon, model, dt)
     groups = None
     if warm is not None:
@@ -164,9 +233,19 @@ def main(
         "seed": seed,
         "hours": hours,
         "init_from": init_from,
+        "opponent_controller": opponent_controller,
+        "opponent_policy": opponent_policy,
+        "opponent_drones": list(opponent_drones),
     }
 
-    eval_env = TrainEnv(cfg, EVAL_WORLDS, seed + EVAL_SEED_OFFSET, device, track_start_prob=1.0)
+    eval_env = TrainEnv(
+        cfg,
+        eval_worlds,
+        seed + EVAL_SEED_OFFSET,
+        device,
+        track_start_prob=1.0,
+        opponent=opponent(eval_worlds),
+    )
     evaluate = jax.jit(
         partial(evaluate_from_start, eval_env, lambda p, o, m: ppo.policy(p, o, m)[0], model)
     )
@@ -204,7 +283,7 @@ def main(
                 "lr": float(schedule.lr),
                 "min_log_std": float(schedule.min_log_std),
             }
-            row |= episode_summary(metrics, cfg.env.freq) | metrics
+            row |= episode_summary(metrics, freq) | metrics
             log.write(json.dumps(row) + "\n")
             log.flush()
             logger.info(

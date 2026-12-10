@@ -110,7 +110,7 @@ def collect_states(
 
     Returns:
         Normalized observations, MPC states and the policy's mean actions, each with leading
-        shape (n_steps * n_envs,).
+        shape (n_steps * n_agents,).
     """
 
     def step(state: EnvState, _: None) -> tuple[EnvState, tuple]:
