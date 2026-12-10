@@ -1,0 +1,4 @@
+# Policy of attitude_ac_mpc_lstm_multi.py, relative to the repository root. The environment variable
+# AC_MPC_LSTM_CHECKPOINT overrides it. Trained with scripts/train_ac_mpc_lstm.py on
+# multi_real_track.toml (meta.json stores the settings).
+checkpoint = "lsy_drone_racing/control/assets/ac_mpc_lstm"

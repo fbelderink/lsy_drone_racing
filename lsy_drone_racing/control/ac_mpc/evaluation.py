@@ -8,22 +8,26 @@ reset is seeded, so every evaluation flies the same randomized tracks.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 
 from lsy_drone_racing.control.ac_mpc.env import MAX_EPISODE_STEPS
 from lsy_drone_racing.control.ac_mpc.model import denormalize_action
+from lsy_drone_racing.control.ac_mpc.networks import zero_carry
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from jax import Array
 
-    from lsy_drone_racing.control.ac_mpc.env import TrainEnv
+    from lsy_drone_racing.control.ac_mpc.env import EnvState, TrainEnv
     from lsy_drone_racing.control.ac_mpc.model import ModelParams
     from lsy_drone_racing.control.ac_mpc.ppo import RunningStats
+    from lsy_drone_racing.control.ac_mpc.ppo_recurrent import RecurrentPPO
+
+PolicyState = Any  # A policy's state between steps (a pytree), e.g. LSTM states
 
 
 class EvalResult(NamedTuple):
@@ -79,10 +83,74 @@ def evaluate_from_start(
         The finish rate, the mean lap time and the mean number of gates passed.
     """
 
-    def step(carry: tuple, _: None) -> tuple[tuple, None]:
-        state, progress = carry
+    def act(policy_state: None, state: EnvState) -> tuple[Array, None]:
         obs, mpc_state = env.observe(state)
-        mean = policy_mean(params, obs_stats.normalize(obs), mpc_state)
+        return policy_mean(params, obs_stats.normalize(obs), mpc_state), policy_state
+
+    return fly_laps(env, act, None, model, jnp.ones(env.n_agents, dtype=bool))
+
+
+def evaluate_recurrent_from_start(
+    env: TrainEnv,
+    ppo: RecurrentPPO,
+    model: ModelParams,
+    params: dict,
+    obs_stats: RunningStats,
+    opp_stats: RunningStats,
+) -> EvalResult:
+    """Fly one episode per agent from the track's start with the recurrent policy's mean.
+
+    Only the agents of the first trained drone of each world count (drone 0 with an opponent mix).
+    Jit with `env`, `ppo` and `model` bound.
+
+    Args:
+        env: Evaluation env with `track_start_prob` = 1 and two drones per world.
+        ppo: The recurrent PPO, for its LSTM step and policy.
+        model: Model parameters (action limits).
+        params: Network parameters.
+        obs_stats: Observation statistics of the training.
+        opp_stats: Opponent input statistics of the training.
+
+    Returns:
+        The finish rate, the mean lap time and the mean number of gates passed.
+    """
+
+    def act(carry: tuple[Array, Array], state: EnvState) -> tuple[Array, tuple[Array, Array]]:
+        obs, mpc_state = env.observe(state)
+        opp_obs, opp_racing, episode_start = env.observe_opponents(state)
+        opp_obs = opp_stats.normalize(opp_obs)
+        opp_active = opp_racing.astype(jnp.float32)
+        carry, h = ppo.lstm_step(params, carry, episode_start, opp_obs, opp_active)
+        mean, _ = ppo.recurrent_policy(params, obs_stats.normalize(obs), h, mpc_state)
+        return mean, carry
+
+    counted = jnp.arange(env.n_agents) % len(env.trained) == 0
+    return fly_laps(env, act, zero_carry((env.n_agents,)), model, counted)
+
+
+def fly_laps(
+    env: TrainEnv,
+    act: Callable[[PolicyState, EnvState], tuple[Array, PolicyState]],
+    policy_state: PolicyState,
+    model: ModelParams,
+    counted: Array,
+) -> EvalResult:
+    """Fly one episode per agent from the track's start and summarize the counted agents.
+
+    Args:
+        env: Evaluation env with `track_start_prob` = 1.
+        act: `act(policy_state, env_state) -> (normalized actions (n_agents, 4), policy_state)`.
+        policy_state: Initial state of the policy (e.g. LSTM states), or None.
+        model: Model parameters (action limits).
+        counted: Agents that count in the result with shape (n_agents,).
+
+    Returns:
+        The finish rate, the mean lap time and the mean number of gates passed.
+    """
+
+    def step(carry: tuple, _: None) -> tuple[tuple, None]:
+        state, policy_state, progress = carry
+        mean, policy_state = act(policy_state, state)
         state, _, info = env.step(state, denormalize_action(mean, model))
         ends = progress.running & info.done
         progress = _Progress(
@@ -91,7 +159,7 @@ def evaluate_from_start(
             gates=jnp.where(ends, info.gates_passed, progress.gates),
             steps=jnp.where(ends, info.steps, progress.steps),
         )
-        return (state, progress), None
+        return (state, policy_state, progress), None
 
     n = env.n_agents
     start = _Progress(
@@ -100,10 +168,14 @@ def evaluate_from_start(
         gates=jnp.zeros(n, dtype=jnp.int32),
         steps=jnp.zeros(n, dtype=jnp.int32),
     )
-    (_, progress), _ = jax.lax.scan(step, (env.reset(), start), None, length=MAX_EPISODE_STEPS)
-    n_finished = progress.finished.sum()
-    lap_steps = jnp.where(progress.finished, progress.steps, 0).sum()
+    (_, _, progress), _ = jax.lax.scan(
+        step, (env.reset(), policy_state, start), None, length=MAX_EPISODE_STEPS
+    )
+    finished = progress.finished & counted
+    n_finished = finished.sum()
+    lap_steps = jnp.where(finished, progress.steps, 0).sum()
     lap_time = jnp.where(n_finished > 0, lap_steps / jnp.maximum(n_finished, 1), jnp.nan)
+    mean_gates = jnp.where(counted, progress.gates, 0).sum() / counted.sum()
     return EvalResult(
-        finish_rate=n_finished / n, lap_time=lap_time * env.dt, mean_gates=progress.gates.mean()
+        finish_rate=n_finished / counted.sum(), lap_time=lap_time * env.dt, mean_gates=mean_gates
     )

@@ -356,9 +356,35 @@ class PPO:
         obs = stats.normalize(state.obs)
         mean, value = self.policy(state.params, obs, state.mpc_state)
         key, noise_key = jax.random.split(state.key)
-        log_std = bounded_log_std(state.params, min_log_std)
-        action = mean + jnp.exp(log_std) * jax.random.normal(noise_key, mean.shape)
-        log_prob = gaussian_log_prob(action, mean, log_std)
+        action, log_prob = self._sample(state.params, mean, noise_key, min_log_std)
+        transition = Transition(obs, state.mpc_state, action, log_prob, value, None, None, active)
+        state, reward, ended, episodes = self._step_env(
+            state.replace(obs_stats=stats, key=key), action, active
+        )
+        return state, (transition._replace(reward=reward, done=ended), episodes)
+
+    def _sample(
+        self, params: dict, mean: Array, key: Array, min_log_std: Array
+    ) -> tuple[Array, Array]:
+        """Sample normalized actions around the policy means and their log probabilities."""
+        log_std = bounded_log_std(params, min_log_std)
+        action = mean + jnp.exp(log_std) * jax.random.normal(key, mean.shape)
+        return action, gaussian_log_prob(action, mean, log_std)
+
+    def _step_env(
+        self, state: TrainState, action: Array, active: Array
+    ) -> tuple[TrainState, Array, Array, Episodes]:
+        """Step the env with sampled actions and update the return statistics.
+
+        Args:
+            state: Training state before the step.
+            action: Sampled normalized actions with shape (n_agents, 4).
+            active: 1 for agents racing in this step, else 0, with shape (n_agents,).
+
+        Returns:
+            The state after the step, the (scaled) rewards, 1 for agents whose episode ended, and
+            the sums over the ended episodes.
+        """
         env_action = denormalize_action(action, self.model)
         env_state, reward, info = self.env.step(state.env_state, env_action)
         next_obs, next_mpc_state = self.env.observe(env_state)
@@ -368,9 +394,6 @@ class PPO:
         reward_stats = state.reward_stats.update(discounted_return[:, None], active)
         if self.config.normalize_rewards:
             reward = reward_stats.scale(reward[:, None])[:, 0]
-        transition = Transition(
-            obs, state.mpc_state, action, log_prob, value, reward, ended, active
-        )
         start_ended = ended * info.from_start
         start_finished = info.finished & info.from_start
         episodes = Episodes(
@@ -387,21 +410,23 @@ class PPO:
             start_finish_steps=(info.steps * start_finished).sum(),
         )
         state = state.replace(
-            obs_stats=stats,
             env_state=env_state,
             obs=next_obs,
             mpc_state=next_mpc_state,
             episode_return=episode_return * (1.0 - ended),
             reward_stats=reward_stats,
             discounted_return=discounted_return * (1.0 - ended),
-            key=key,
         )
-        return state, (transition, episodes)
+        return state, reward, ended, episodes
+
+    def _evaluate(self, params: dict, t: Transition) -> tuple[Array, Array]:
+        """Policy means and values of the recorded steps of a minibatch."""
+        return self.policy(params, t.obs, t.mpc_state)
 
     def _loss(self, params: dict, batch: tuple, min_log_std: Array) -> tuple[Array, dict]:
         """PPO loss of a minibatch."""
         t, advantage, target = batch
-        mean, value = self.policy(params, t.obs, t.mpc_state)
+        mean, value = self._evaluate(params, t)
         log_std = bounded_log_std(params, min_log_std)
         log_prob = gaussian_log_prob(t.action, mean, log_std)
         ratio = jnp.exp(log_prob - t.log_prob)
@@ -421,7 +446,7 @@ class PPO:
 
     def _policy_kl(self, params: dict, t: Transition, min_log_std: Array) -> Array:
         """Approximate KL between the policy that collected a minibatch and the given one."""
-        mean, _ = self.policy(params, t.obs, t.mpc_state)
+        mean, _ = self._evaluate(params, t)
         log_std = bounded_log_std(params, min_log_std)
         return approx_kl(gaussian_log_prob(t.action, mean, log_std), t.log_prob, t.active)
 
@@ -480,16 +505,43 @@ class PPO:
         """One pass over the shuffled rollout in minibatches."""
         params, opt_state, schedule, stopped, key, batch = carry
         key, perm_key = jax.random.split(key)
-        n = batch[1].shape[0]
-        n_minibatches = n // self.config.minibatch_size
-        perm = jax.random.permutation(perm_key, n)
-        minibatches = jax.tree.map(
-            lambda x: x[perm].reshape(n_minibatches, -1, *x.shape[1:]), batch
-        )
+        minibatches = self._minibatches(batch, perm_key)
         (params, opt_state, _, stopped), metrics = jax.lax.scan(
             self._minibatch_step, (params, opt_state, schedule, stopped), minibatches
         )
         return (params, opt_state, schedule, stopped, key, batch), metrics
+
+    def _minibatches(self, batch: tuple, key: Array) -> tuple:
+        """Shuffle the flat batch of transitions and split it into minibatches."""
+        n = batch[1].shape[0]
+        n_minibatches = n // self.config.minibatch_size
+        perm = jax.random.permutation(key, n)
+        return jax.tree.map(lambda x: x[perm].reshape(n_minibatches, -1, *x.shape[1:]), batch)
+
+    def _last_value(self, state: TrainState) -> Array:
+        """Values of the states after the rollout, with shape (n_agents,)."""
+        _, value = self.policy(state.params, state.obs_stats.normalize(state.obs), state.mpc_state)
+        return value
+
+    def _training_batch(
+        self, start: TrainState, transitions: Transition, advantage: Array, target: Array
+    ) -> tuple:
+        """The rollout as one flat batch of transitions (the time and agent axes merged).
+
+        Args:
+            start: Training state at the start of the rollout.
+            transitions: Rollout with leading axes (n_steps, n_agents).
+            advantage: Advantages with shape (n_steps, n_agents).
+            target: Value targets with shape (n_steps, n_agents).
+
+        Returns:
+            The batch (transitions, advantage, target) with leading axis n_steps * n_agents.
+        """
+
+        def flatten(x: Array) -> Array:
+            return x.reshape(-1, *x.shape[2:])
+
+        return jax.tree.map(flatten, (transitions, advantage, target))
 
     def _update(self, state: TrainState, schedule: Schedule) -> tuple[TrainState, dict]:
         """Collect a rollout and train on it.
@@ -502,22 +554,17 @@ class PPO:
             The new state and metrics (losses and sums over the episodes that ended).
         """
         cfg = self.config
+        start = state
         state, (transitions, episodes) = jax.lax.scan(
             partial(self._env_step, min_log_std=schedule.min_log_std),
             state,
             None,
             length=cfg.n_steps,
         )
-        _, last_value = self.policy(
-            state.params, state.obs_stats.normalize(state.obs), state.mpc_state
-        )
+        last_value = self._last_value(state)
         advantage = gae(transitions, last_value, cfg.gamma, cfg.gae_lambda)
         target = advantage + transitions.value
-
-        def flatten(x: Array) -> Array:
-            return x.reshape(-1, *x.shape[2:])
-
-        batch = jax.tree.map(flatten, (transitions, advantage, target))
+        batch = self._training_batch(start, transitions, advantage, target)
         key, epoch_key = jax.random.split(state.key)
         carry = (state.params, state.opt_state, schedule, jnp.array(False), epoch_key, batch)
         (params, opt_state, *_), metrics = jax.lax.scan(

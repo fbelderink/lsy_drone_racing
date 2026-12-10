@@ -5,6 +5,10 @@ depends on the horizon. The hidden layers, the critic and the exploration noise 
 output layer is stretched: the new stages take the trained stages' weights, and stages beyond the
 trained horizon repeat its last stage. Since that alone does not reproduce the trained policy's
 actions, `fit_output_layer` then fits the output layer to them on states the trained policy flies.
+
+A recurrent policy (`ppo_recurrent.py`) with the same horizon starts from a trained AC-MPC policy
+with `recurrent_params_from`: actor, critic and exploration noise are copied, the opponent LSTM and
+its layers into the actor and critic keep their random initialization.
 """
 
 from __future__ import annotations
@@ -171,3 +175,44 @@ def fit_output_layer(
     )
     actor = {"params": {"MLP_0": mlp | {OUTPUT_LAYER: output}}}
     return params | {"actor": actor}, losses
+
+
+def recurrent_params_from(saved: dict, fresh: dict) -> dict:
+    """Recurrent policy parameters that take over a trained AC-MPC policy's parameters.
+
+    Args:
+        saved: Trained parameters {"actor", "critic", "log_std"} of an AC-MPC policy with the
+            recurrent policy's horizon.
+        fresh: Initialized recurrent parameters {"actor", "critic", "lstm", "log_std"}.
+
+    Returns:
+        The fresh parameters with the trained actor and critic MLPs and log standard deviation.
+    """
+    params = jax.tree.map(lambda x: x, fresh)  # Copy of the tree structure
+    for net in ("actor", "critic"):
+        layers = params[net]["params"]
+        layers["MLP_0"] = jax.tree.map(jnp.asarray, saved[net]["params"]["MLP_0"])
+    params["log_std"] = jnp.asarray(saved["log_std"])
+    return params
+
+
+def recurrent_param_groups(params: dict) -> tuple[dict, dict]:
+    """Parameter groups that hold the parameters taken over from a trained policy fixed.
+
+    For `ppo.Schedule`: no parameter belongs to the actor group, and the copied ones (actor and
+    critic MLPs, log standard deviation) to the kept group, whose learning rate `kept_scale`
+    scales; the opponent LSTM and its layers into actor and critic always train.
+
+    Args:
+        params: Recurrent parameters {"actor", "critic", "lstm", "log_std"}.
+
+    Returns:
+        Trees with the structure of params: all 0.0, and 1.0 for the copied parameters.
+    """
+    is_actor = jax.tree.map(lambda _: 0.0, params)
+    is_kept = jax.tree.map(lambda _: 0.0, params)
+    for net in ("actor", "critic"):
+        layers = is_kept[net]["params"]
+        layers["MLP_0"] = jax.tree.map(lambda _: 1.0, layers["MLP_0"])
+    is_kept["log_std"] = jnp.ones_like(params["log_std"])
+    return is_actor, is_kept

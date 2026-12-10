@@ -1,4 +1,8 @@
-"""Save and load trained policies: network parameters, observation statistics and settings."""
+"""Save and load trained policies: network parameters, observation statistics and settings.
+
+Recurrent policies (meta `mode` "mpc_lstm", `ppo_recurrent.py`) also store the opponent input
+statistics and the LSTM's parameters.
+"""
 
 from __future__ import annotations
 
@@ -11,8 +15,14 @@ import numpy as np
 from flax import serialization
 
 from lsy_drone_racing.control.ac_mpc.model import denormalize_action, load_model_params
-from lsy_drone_racing.control.ac_mpc.networks import build_actor
+from lsy_drone_racing.control.ac_mpc.networks import (
+    OpponentLSTM,
+    build_actor,
+    build_recurrent_actor,
+    zero_carry,
+)
 from lsy_drone_racing.control.ac_mpc.observation import mpc_state, policy_observation
+from lsy_drone_racing.control.ac_mpc.opponent_obs import opponent_input
 from lsy_drone_racing.control.ac_mpc.ppo import RunningStats
 
 if TYPE_CHECKING:
@@ -23,6 +33,7 @@ if TYPE_CHECKING:
 
 PARAMS_FILE = "policy.msgpack"
 META_FILE = "meta.json"
+RECURRENT_MODE = "mpc_lstm"
 
 
 def save(
@@ -31,6 +42,7 @@ def save(
     obs_stats: RunningStats,
     meta: dict[str, Any],
     reward_stats: RunningStats | None = None,
+    opp_stats: RunningStats | None = None,
 ) -> None:
     """Write a checkpoint, replacing the files atomically.
 
@@ -40,6 +52,7 @@ def save(
         obs_stats: Observation statistics.
         meta: Settings needed to rebuild the policy (mode, horizon, dt, drone, ...) and progress.
         reward_stats: Statistics of the discounted return, to continue training (optional).
+        opp_stats: Opponent input statistics of a recurrent policy (optional).
     """
     directory.mkdir(parents=True, exist_ok=True)
     tree = {
@@ -50,6 +63,8 @@ def save(
     }
     if reward_stats is not None:
         tree |= {"reward_var": reward_stats.var, "reward_count": reward_stats.count}
+    if opp_stats is not None:
+        tree |= {"opp_mean": opp_stats.mean, "opp_var": opp_stats.var, "opp_count": opp_stats.count}
     tree = jax.tree.map(np.asarray, jax.device_get(tree))
     for name, content in (
         (PARAMS_FILE, serialization.msgpack_serialize(tree)),
@@ -96,3 +111,47 @@ def load_policy(directory: Path) -> tuple[Callable[[dict[str, Array]], Array], d
         return denormalize_action(mean, model)
 
     return act, meta
+
+
+def load_recurrent_policy(
+    directory: Path,
+) -> tuple[Callable[..., tuple[Array, tuple[Array, Array]]], tuple[Array, Array], dict[str, Any]]:
+    """A saved recurrent policy's mean action as a pure JAX function of the two drones' state.
+
+    Args:
+        directory: Checkpoint directory of a policy trained with `ppo_recurrent.RecurrentPPO`.
+
+    Returns:
+        `act(own_obs, opp_obs, opp_active, carry) -> (action, carry)`, the LSTM state at the
+        start of an episode, and the checkpoint's settings. `own_obs` and `opp_obs` are the env
+        observations of the own and the other drone (no drone axis), `opp_active` is False once
+        the other drone is out of the race, and the action [roll, pitch, yaw, thrust] is clipped
+        to the action limits. Call `act` exactly once per env step: it advances the LSTM.
+
+    Raises:
+        ValueError: If the checkpoint is not a recurrent policy.
+    """
+    tree, meta = load(directory)
+    if meta["mode"] != RECURRENT_MODE:
+        raise ValueError(f"{directory} holds a {meta['mode']} policy, not {RECURRENT_MODE}")
+    model = load_model_params(meta["drone"])
+    _, actor_mean = build_recurrent_actor(meta["horizon"], model, meta["dt"])
+    params = tree["params"]
+    stats = RunningStats(jnp.asarray(tree["obs_mean"]), jnp.asarray(tree["obs_var"]), 1.0)
+    opp_stats = RunningStats(jnp.asarray(tree["opp_mean"]), jnp.asarray(tree["opp_var"]), 1.0)
+    lstm = OpponentLSTM()
+
+    def act(
+        own_obs: dict[str, Array],
+        opp_obs: dict[str, Array],
+        opp_active: Array,
+        carry: tuple[Array, Array],
+    ) -> tuple[Array, tuple[Array, Array]]:
+        opp_input = opp_stats.normalize(opponent_input(own_obs, opp_obs))
+        carry, h = lstm.apply(params["lstm"], carry, opp_input)
+        h = h * jnp.asarray(opp_active, dtype=jnp.float32)
+        features = stats.normalize(policy_observation(own_obs))
+        mean = actor_mean(params["actor"], features, h, mpc_state(own_obs))
+        return denormalize_action(mean, model), carry
+
+    return act, zero_carry(), meta

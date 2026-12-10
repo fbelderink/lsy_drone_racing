@@ -14,7 +14,10 @@ Modules:
     env: Vectorized training env on `RaceCoreEnv`'s pure JAX functions (mid-track starts,
         safety limits as crashes, idle timeout at the start, several drones per world).
     opponents: Drones flown by a fixed JAX policy or any multi-drone controller file.
+    hover: Hovering opponent in the trained drone's way (placement and PD controller).
+    opponent_obs: What the recurrent policy sees of the other drone, and when it is out.
     ppo: PPO in one jitted rollout-and-update function.
+    ppo_recurrent: PPO on whole sequences for the policy with an opponent LSTM.
     evaluation: Lap attempts from the track's start without exploration noise.
     checkpoint: Saving and loading of trained policies.
 
