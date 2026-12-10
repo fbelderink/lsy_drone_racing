@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import time
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Callable, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -29,9 +29,11 @@ from lsy_drone_racing.control import Controller
 from lsy_drone_racing.control.mid_level.path_tracker import PathTracker
 from lsy_drone_racing.control.mppi.config import MPPIConfig, load_mppi_config
 from lsy_drone_racing.control.mppi.cost import (
+    CheckTimes,
     CostGeometry,
     check_times,
     path_geometry,
+    track_path_step,
     tracked_cost,
     trajectory_cost,
 )
@@ -48,8 +50,8 @@ from lsy_drone_racing.control.mppi.dynamics import (
     select_grid,
     thrust_gain,
 )
-from lsy_drone_racing.control.mppi.cost import track_path_step
 from lsy_drone_racing.control.mppi.feedback import (
+    FeedbackModel,
     SubSteps,
     TrackingPath,
     at_checks,
@@ -269,57 +271,32 @@ def mppi_step_feedback(
         - action: The action to apply now, the controller's action plus the first offset, (4,).
         - info: ESS, temperature and, when rendering, the preview, see `StepInfo`.
     """
-    grid = select_grid(grids, grid_index)
-    sub_grid = select_grid(sub_grids, grid_index)
-    U_nom = cfg.delta_decay * resample_actions(
-        U_nom, select_grid(grids, grid_index_prev).dts, grid.dts, dt, hold_last=False
-    )
-    sigma_steps = sigma * (dt / grid.dts[:, None]) ** cfg.sigma_dt_exponent
-    ct = check_times(grid.dts, n_sub)
-
-    geom = path_geometry(path_window)
-    path = TrackingPath(
-        geom=geom, speed=target_speeds(geom, cfg.feedback, jnp.linalg.norm(x0[6:9]))
-    )
-    first = np.concatenate([[True] + [False] * (n - 1) for n in n_rollout_sub])
-    sub = SubSteps(
-        step=jnp.asarray(np.repeat(np.arange(len(n_rollout_sub)), n_rollout_sub)),
-        first=jnp.asarray(first),
-        dts=sub_grid.dts,
-        disc=sub_grid.disc,
-    )
-    n_lookahead = int(round(cfg.feedback.lookahead / cfg.planner.progress_ds))
-    rollout_fn = partial(
-        feedback_rollout,
-        path=path,
-        sub=sub,
+    fs = prepare_feedback_step(
+        x0,
+        U_nom,
+        path_window,
+        dist_acc,
+        grid_index,
+        grid_index_prev,
+        params=params,
+        grids=grids,
+        sub_grids=sub_grids,
+        n_sub=n_sub,
+        n_rollout_sub=n_rollout_sub,
+        path_reach=path_reach,
+        rollout_path_reach=rollout_path_reach,
+        dt=dt,
+        cfg=cfg,
+        sigma=sigma,
         lo=lo,
         hi=hi,
-        params=params,
-        fc=cfg.feedback,
-        dist_acc=dist_acc,
-        max_speed=cfg.planner.progress_max_speed,
-        progress_behind=cfg.planner.progress_behind,
-        path_reach=rollout_path_reach,
-        n_lookahead=n_lookahead,
-        unroll=unroll,
     )
-    if n_rollout_sub == n_sub:  # the sub-steps are the check times
-
-        def checked(r: FeedbackRollout) -> tuple[Array, Array, Array]:
-            return r.X[:, :3], r.s, r.dist_sq
-
-    else:  # interpolated between the sub-steps
-        cm = check_map(n_rollout_sub, n_sub)
-        _, s0, dist_sq0 = track_path_step(
-            geom, geom.start, x0[:3], 0.0, cfg.planner.progress_behind, *path_reach
-        )
-
-        def checked(r: FeedbackRollout) -> tuple[Array, Array, Array]:
-            return at_checks(r, sub.dts, cm, s0, dist_sq0)
+    U_nom, sigma_steps, ct, path = fs.U_nom, fs.sigma_steps, fs.ct, fs.model.path
+    n_lookahead = fs.model.n_lookahead
+    rollout_fn = partial(feedback_rollout, sub=fs.sub, unroll=unroll, **fs.model._asdict())
 
     def cost_fn(r: FeedbackRollout, _sample: tuple[Array, Array]) -> Array:
-        pos, s, dist_sq = checked(r)
+        pos, s, dist_sq = fs.checked(r)
         return tracked_cost(
             pos,
             r.U,
@@ -365,6 +342,92 @@ def mppi_step_feedback(
         mean = rollout_fn(x0, (U_new, jnp.ones(())))
         preview = rollout_preview(info._replace(rollouts=info.rollouts.X), mean.X[..., :3])
     return U_new, action, StepInfo(ess=info.ess, lam=info.lam, preview=preview)
+
+
+class FeedbackStep(NamedTuple):
+    """What a feedback MPPI step prepares before sampling, see `prepare_feedback_step`."""
+
+    U_nom: Array  # (H, 4) warm-started offsets on this step's grid
+    sigma_steps: Array  # (H, 4) noise std per step
+    ct: CheckTimes  # check times of the cost
+    sub: SubSteps  # sub-steps of the rollouts
+    model: FeedbackModel  # fixed data of the rollouts
+    # Positions (S + 1, 3), progress (S,) and squared distance to the path (S,) at the check times
+    checked: Callable[[FeedbackRollout], tuple[Array, Array, Array]]
+
+
+def prepare_feedback_step(
+    x0: Array,
+    U_nom: Array,
+    path_window: Array,
+    dist_acc: Array,
+    grid_index: Array,
+    grid_index_prev: Array,
+    *,
+    params: dict,
+    grids: TimeGrid,
+    sub_grids: TimeGrid,
+    n_sub: tuple[int, ...],
+    n_rollout_sub: tuple[int, ...],
+    path_reach: tuple[int, int],
+    rollout_path_reach: tuple[int, int],
+    dt: float,
+    cfg: MPPIConfig,
+    sigma: Array,
+    lo: Array,
+    hi: Array,
+    speed: Array | None = None,
+) -> FeedbackStep:
+    """The grid, warm start, path and rollout data of one feedback step, see `mppi_step_feedback`.
+
+    `speed` are the target speeds along the path window if already known, see `target_speeds`.
+    """
+    grid = select_grid(grids, grid_index)
+    sub_grid = select_grid(sub_grids, grid_index)
+    U_nom = cfg.delta_decay * resample_actions(
+        U_nom, select_grid(grids, grid_index_prev).dts, grid.dts, dt, hold_last=False
+    )
+    sigma_steps = sigma * (dt / grid.dts[:, None]) ** cfg.sigma_dt_exponent
+    ct = check_times(grid.dts, n_sub)
+
+    geom = path_geometry(path_window)
+    if speed is None:
+        speed = target_speeds(geom, cfg.feedback, jnp.linalg.norm(x0[6:9]))
+    path = TrackingPath(geom=geom, speed=speed)
+    first = np.concatenate([[True] + [False] * (n - 1) for n in n_rollout_sub])
+    sub = SubSteps(
+        step=jnp.asarray(np.repeat(np.arange(len(n_rollout_sub)), n_rollout_sub)),
+        first=jnp.asarray(first),
+        dts=sub_grid.dts,
+        disc=sub_grid.disc,
+    )
+    model = FeedbackModel(
+        path=path,
+        lo=lo,
+        hi=hi,
+        params=params,
+        fc=cfg.feedback,
+        dist_acc=dist_acc,
+        max_speed=cfg.planner.progress_max_speed,
+        progress_behind=cfg.planner.progress_behind,
+        path_reach=rollout_path_reach,
+        n_lookahead=int(round(cfg.feedback.lookahead / cfg.planner.progress_ds)),
+    )
+    if n_rollout_sub == n_sub:  # the sub-steps are the check times
+
+        def checked(r: FeedbackRollout) -> tuple[Array, Array, Array]:
+            return r.X[:, :3], r.s, r.dist_sq
+
+    else:  # interpolated between the sub-steps
+        cm = check_map(n_rollout_sub, n_sub)
+        _, s0, dist_sq0 = track_path_step(
+            geom, geom.start, x0[:3], 0.0, cfg.planner.progress_behind, *path_reach
+        )
+
+        def checked(r: FeedbackRollout) -> tuple[Array, Array, Array]:
+            return at_checks(r, sub.dts, cm, s0, dist_sq0)
+
+    return FeedbackStep(U_nom, sigma_steps, ct, sub, model, checked)
 
 
 # Sub-steps per iteration of the feedback rollouts' scan. On the GPU (RTX 4080 SUPER, 16384
@@ -491,19 +554,21 @@ class AttitudeMPPI(Controller):
             )
             max_sub = max(steps.max(axis=0) / n_rollout_sub)
             pl = cfg.planner
-            step_fn = partial(
-                mppi_step_feedback,
-                sample_fn=self._sample_fn,
-                sub_grids=build_grids(self._params, sub_steps),
-                n_rollout_sub=n_rollout_sub,
-                rollout_path_reach=(
+            # The fixed arguments of the step, also used by `MultiAgentMPPI`
+            self._feedback_kwargs = {
+                "sub_grids": build_grids(self._params, sub_steps),
+                "n_rollout_sub": n_rollout_sub,
+                "rollout_path_reach": (
                     path_reach[0],
                     int(np.ceil(pl.progress_max_speed * max_sub / pl.progress_ds)),
                 ),
-                lo=lo,
-                hi=hi,
-                unroll=FEEDBACK_UNROLL,
+                "lo": lo,
+                "hi": hi,
+                "unroll": FEEDBACK_UNROLL,
                 **common,
+            }
+            step_fn = partial(
+                mppi_step_feedback, sample_fn=self._sample_fn, **self._feedback_kwargs
             )
         else:
             self._sample_fn = partial(
@@ -676,20 +741,39 @@ class AttitudeMPPI(Controller):
 
     def _select_horizon(self, obs: ObservationDict):
         """Choose the shortest prepared horizon in which the required gates are reached."""
-        gc = self._cfg.grid
-        index = int(obs["n_gates_passed"]) + gc.n_gates - 1
-        needed = self._tracker.distance_to_gate(index) / gc.gate_speed + gc.margin
-        i = int(np.searchsorted(self._lengths, needed))
-        self._grid_index = min(i, len(self._lengths) - 1)
+        self._grid_index = self._horizon_index(self._tracker, int(obs["n_gates_passed"]))
 
-    def _state(self, obs: ObservationDict) -> Array:
-        """Convert an observation to the planning state [pos, rpy, vel, drpy, thrust]."""
+    def _horizon_index(self, tracker: PathTracker, n_gates_passed: int) -> int:
+        """Index of the shortest prepared horizon in which a drone reaches the required gates."""
+        gc = self._cfg.grid
+        index = n_gates_passed + gc.n_gates - 1
+        needed = tracker.distance_to_gate(index) / gc.gate_speed + gc.margin
+        i = int(np.searchsorted(self._lengths, needed))
+        return min(i, len(self._lengths) - 1)
+
+    def _state(self, obs: ObservationDict, thrust: float | None = None) -> Array:
+        """Convert an observation to the planning state [pos, rpy, vel, drpy, thrust].
+
+        The thrust is not observed: the own estimate is used, or `thrust` if given. The model uses
+        roll/pitch/yaw rates, the observation gives the body angular velocity.
+        """
+        thrust = self._thrust if thrust is None else thrust
+        return jnp.asarray(self._state_np(obs, thrust))
+
+    def _state_np(self, obs: ObservationDict, thrust: float) -> NDArray:
+        """`_state` as a float32 numpy array, with the given thrust."""
         rpy = R.from_quat(obs["quat"]).as_euler("xyz")
-        # The model uses roll/pitch/yaw rates, the observation gives the body angular velocity
         drpy = ang_vel2rpy_rates(obs["quat"], obs["ang_vel"])
-        return jnp.asarray(
-            np.concatenate((obs["pos"], rpy, obs["vel"], drpy, [self._thrust])), dtype=jnp.float32
-        )
+        return np.concatenate((obs["pos"], rpy, obs["vel"], drpy, [thrust])).astype(np.float32)
+
+    def _gates_np(self, obs: ObservationDict) -> NDArray:
+        """`_get_gates_pos_and_normal` as a float32 numpy array, without device operations."""
+        gates_normal = R.from_quat(obs["gates_quat"]).apply([1, 0, 0])
+        columns = [obs["gates_pos"], gates_normal]
+        if self._cfg.costs.gate_margin > 0:
+            margin = np.where(obs["gates_visited"], 0.0, self._cfg.costs.gate_margin)
+            columns.append(margin[:, None])
+        return np.hstack(columns).astype(np.float32)
 
     def _get_gates_pos_and_normal(self, obs: ObservationDict) -> Array:
         """Return the position and the normal vector of every gate with shape (n_gates, 6).
@@ -706,6 +790,10 @@ class AttitudeMPPI(Controller):
 
     def _target_gates(self, obs: ObservationDict) -> Array:
         """Position, normal in the passing direction and validity flag of the next gates, (n, 7)."""
+        return jnp.asarray(self._target_gates_np(obs))
+
+    def _target_gates_np(self, obs: ObservationDict) -> NDArray:
+        """`_target_gates` as a numpy array."""
         targets = np.zeros((self._cfg.grid.n_gates, 7), dtype=np.float32)
         n_passed = int(obs["n_gates_passed"])
         for i in range(len(targets)):
@@ -716,4 +804,4 @@ class AttitudeMPPI(Controller):
             direction = float(obs["gate_sequence_direction"][k])
             normal = direction * R.from_quat(obs["gates_quat"][gate]).apply([1.0, 0.0, 0.0])
             targets[i] = np.concatenate((obs["gates_pos"][gate], normal, [1.0]))
-        return jnp.asarray(targets)
+        return targets

@@ -12,7 +12,7 @@ Unknown keys and values of the wrong type raise an error.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -138,6 +138,40 @@ class FeedbackConfig:
 
 
 @dataclass
+class MultiAgentConfig:
+    """Planning against one other drone, see `lsy_drone_racing/control/multi_agent_mppi.py`.
+
+    The other drone is predicted with this controller's own racing cost: its rollouts run in the
+    same jitted call as the ego's. Each drone is scored against the other's plan of the last step
+    (a simultaneous, Jacobi-style update). With `enabled` false, the controller is the
+    single-agent MPPI and ignores the other drone.
+    """
+
+    enabled: bool = False
+    # Samples of the other drone's MPPI. 0 predicts it at constant velocity instead
+    opponent_samples: int = 4096
+    # Whether the other drone's MPPI avoids this drone too (with the same terms), or races alone
+    opponent_avoids: bool = True
+    # Reward per meter of progress ahead of the other drone along the same path
+    rel_progress_weight: float = 0.0
+    # Smooth barrier around an ellipsoid at the other drone's predicted position: 0 outside, rising
+    # quadratically to 1 at its center. Its half-axes in meters: horizontal, and vertical above and
+    # below the other drone (taller below, for its downwash). They grow with the prediction's time
+    collision_weight: float = 0.0
+    radius_xy: float = 0.3
+    radius_up: float = 0.2
+    radius_down: float = 0.4
+    radius_growth: float = 0.0  # m/s added to every half-axis per second of prediction time
+    # Factor on the barrier at the check times at which this drone is behind the other one
+    behind_factor: float = 1.0
+    # Constant cost of touching the other drone: inside the contact ellipsoid at any check time,
+    # discounted with `costs.miss_tau` as a gate miss. Half-axes in meters
+    contact_weight: float = 0.0
+    contact_xy: float = 0.2
+    contact_z: float = 0.1
+
+
+@dataclass
 class MPPIConfig:
     """Parameters of the MPPI controller."""
 
@@ -159,6 +193,7 @@ class MPPIConfig:
     planner: PlannerConfig
     disturbance: DisturbanceConfig
     feedback: FeedbackConfig
+    multi_agent: MultiAgentConfig = field(default_factory=MultiAgentConfig)
 
 
 def load_mppi_config(

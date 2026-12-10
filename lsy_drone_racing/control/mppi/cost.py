@@ -437,6 +437,7 @@ def track_path_step(
     progress_behind: float,
     n_behind: int,
     n_ahead: int,
+    bounds: tuple[Array, Array] | None = None,
 ) -> tuple[Array, Array, Array]:
     """Advance the progress of a rollout by one state, see `_track_path`.
 
@@ -448,6 +449,8 @@ def track_path_step(
         progress_behind: Largest step back in meters.
         n_behind: Number of window points a step back can reach.
         n_ahead: Number of window points a step ahead can reach.
+        bounds: First and last index of the window in `geom`, None for all of it. Several windows
+            can be concatenated into one geometry, see `joint_feedback_rollouts`.
 
     Returns:
         The state's window index, its progress in meters and its squared distance to the path.
@@ -455,7 +458,8 @@ def track_path_step(
     points, offsets, tangents = geom.points, geom.offsets, geom.tangents
     local = jnp.arange(-n_behind, n_ahead + 1)
     # only the few points around the previous one can be reached, the rest is not looked at
-    idx = jnp.clip(i_prev + local, 0, len(points) - 1)
+    first, last = (0, len(points) - 1) if bounds is None else bounds
+    idx = jnp.clip(i_prev + local, first, last)
     s_prev, s = offsets[i_prev], offsets[idx]
     reachable = (
         (s >= s_prev - progress_behind) & (s <= s_prev + max_step + 1e-4) & geom.distinct[idx]

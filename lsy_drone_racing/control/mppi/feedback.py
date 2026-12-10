@@ -27,6 +27,7 @@ the applied action.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -215,9 +216,14 @@ def tracking_action(
     return jnp.concatenate((gain * jnp.stack((roll, pitch)), jnp.zeros(1), thrust_cmd[None]))
 
 
-def pursuit_reference(path: TrackingPath, i: Array, n_lookahead: int) -> tuple[Array, Array, Array]:
-    """Reference point, velocity and tangent `n_lookahead` window points ahead of index i."""
-    j = jnp.minimum(i + n_lookahead, len(path.speed) - 1)
+def pursuit_reference(
+    path: TrackingPath, i: Array, n_lookahead: int, last: Array | None = None
+) -> tuple[Array, Array, Array]:
+    """Reference point, velocity and tangent `n_lookahead` window points ahead of index i.
+
+    `last` is the window's last index in `path`, None for the end of `path`.
+    """
+    j = jnp.minimum(i + n_lookahead, len(path.speed) - 1 if last is None else last)
     tangent = path.geom.tangents[j]
     return path.geom.points[j], jnp.minimum(path.speed[i], path.speed[j]) * tangent, tangent
 
@@ -238,6 +244,7 @@ def feedback_rollout(
     path_reach: tuple[int, int],
     n_lookahead: int,
     unroll: int = 1,
+    bounds: tuple[Array, Array] | None = None,
 ) -> FeedbackRollout:
     """Simulate one sample of offsets with the tracking controller in the loop.
 
@@ -258,23 +265,30 @@ def feedback_rollout(
         unroll: Sub-steps per iteration of the scan. On the GPU, an iteration costs more launch
             overhead than computation, so unrolling a few is faster. The result is the same up to
             float rounding (which is enough to change single flights).
+        bounds: First and last index of the rollout's window in `path`, None for all of it.
 
     Returns:
         The rollout, see `FeedbackRollout`.
     """
     D, m = sample
+    model = FeedbackModel(
+        path=path,
+        lo=lo,
+        hi=hi,
+        params=params,
+        fc=fc,
+        dist_acc=dist_acc,
+        max_speed=max_speed,
+        progress_behind=progress_behind,
+        path_reach=path_reach,
+        n_lookahead=n_lookahead,
+        bounds=bounds,
+    )
 
     def step_fn(carry: tuple[Array, Array], inputs: tuple) -> tuple[tuple, tuple]:
         x, i = carry
         k, dt, disc = inputs
-        p_ref, v_ref, tangent = pursuit_reference(path, i, n_lookahead)
-        pi = tracking_action(x, p_ref, v_ref, tangent, fc, params, dist_acc)
-        u = jnp.clip(m * pi + D[k], lo, hi)
-        x_next = dynamics_step(x, u, params, dt, disc, dist_acc)
-        i_next, s, dist_sq = track_path_step(
-            path.geom, i, x_next[:3], max_speed * dt, progress_behind, *path_reach
-        )
-        return (x_next, i_next), (x_next, u, u - pi, s, dist_sq)
+        return feedback_substep(model, x, i, D[k], m, dt, disc)
 
     _, (X, U, offsets, s, dist_sq) = jax.lax.scan(
         step_fn, (x0, path.geom.start), (sub.step, sub.dts, sub.disc), unroll=unroll
@@ -283,6 +297,146 @@ def feedback_rollout(
     return FeedbackRollout(
         X=jnp.vstack((x0, X)), U=U[first], offsets=offsets[first], s=s, dist_sq=dist_sq
     )
+
+
+class FeedbackModel(NamedTuple):
+    """What a sub-step of `feedback_rollout` needs besides the state, see its arguments."""
+
+    path: TrackingPath
+    lo: Array
+    hi: Array
+    params: dict
+    fc: FeedbackConfig
+    dist_acc: Array
+    max_speed: float
+    progress_behind: float
+    path_reach: tuple[int, int]
+    n_lookahead: int
+    # First and last index of the rollout's window in `path`, None for all of it
+    bounds: tuple[Array, Array] | None = None
+
+
+def feedback_substep(
+    model: FeedbackModel,
+    x: Array,
+    i: Array,
+    offset: Array,
+    m: Array,
+    dt: Array,
+    disc: Discretization,
+) -> tuple[tuple[Array, Array], tuple]:
+    """One sub-step of a feedback rollout: tracking action plus offset, dynamics, progress.
+
+    Args:
+        model: The rollout's fixed data.
+        x: State with shape (13,).
+        i: Path window index of the state's progress.
+        offset: Offset of this grid step with shape (4,).
+        m: Feedback flag (scalar, 1 or 0).
+        dt: Sub-step length in seconds.
+        disc: Discretization of the sub-step.
+
+    Returns:
+        The next state and window index, and the outputs: next state, applied action, applied
+        offset, progress and squared distance to the path.
+    """
+    path = model.path
+    last = None if model.bounds is None else model.bounds[1]
+    p_ref, v_ref, tangent = pursuit_reference(path, i, model.n_lookahead, last)
+    pi = tracking_action(x, p_ref, v_ref, tangent, model.fc, model.params, model.dist_acc)
+    u = jnp.clip(m * pi + offset, model.lo, model.hi)
+    x_next = dynamics_step(x, u, model.params, dt, disc, model.dist_acc)
+    i_next, s, dist_sq = track_path_step(
+        path.geom,
+        i,
+        x_next[:3],
+        model.max_speed * dt,
+        model.progress_behind,
+        *model.path_reach,
+        bounds=model.bounds,
+    )
+    return (x_next, i_next), (x_next, u, u - pi, s, dist_sq)
+
+
+def joint_feedback_rollouts(
+    x0s: list[Array],
+    samples: list[tuple[Array, Array]],
+    models: list[FeedbackModel],
+    subs: list[SubSteps],
+    unroll: int = 1,
+) -> list[FeedbackRollout]:
+    """The feedback rollouts of two drones' samples as one batch.
+
+    The time of the feedback rollouts comes from the scan's sequential sub-steps, not from the
+    number of samples (JWS-31). Here the samples of both drones form one batch that runs through
+    the same scan, with the same operations per sub-step as for one drone: what differs per drone
+    is selected per sample. Their path windows are concatenated into one, which a sample only
+    leaves within its own part (`FeedbackModel.bounds`); the sub-step lengths, the discretization
+    and the disturbance are selected elementwise. Two separate batches in one scan would double
+    the operations per sub-step instead, which costs as much as a second step on the GPU.
+
+    Args:
+        x0s: Initial state (13,) of every drone.
+        samples: Offsets (N_a, H, 4) and feedback flags (N_a,) of every drone.
+        models: Fixed data of every drone's rollouts. Their path windows have the same number of
+            points, and everything but the path and the disturbance is the same.
+        subs: Sub-steps of every drone's grid, with the same `step` and `first`.
+        unroll: Sub-steps per iteration of the scan, see `feedback_rollout`.
+
+    Returns:
+        The batched rollouts of every drone, with a leading axis of N_a as `jax.vmap` of
+        `feedback_rollout` returns them.
+    """
+    if len(models) == 1:
+        rollout = partial(feedback_rollout, sub=subs[0], unroll=unroll, **models[0]._asdict())
+        return [jax.vmap(rollout, in_axes=(None, 0))(x0s[0], samples[0])]
+    assert len(models) == 2, "the per-sample selection is written for two drones"
+    m0, m1 = models
+    n_points = len(m0.path.speed)
+    path = jax.tree.map(lambda a, b: jnp.concatenate((a, b)) if a.ndim else a, m0.path, m1.path)
+    counts = [len(m) for _, m in samples]
+    agent = jnp.concatenate([jnp.full(n, k, dtype=jnp.int32) for k, n in enumerate(counts)])
+    x0 = jnp.concatenate([jnp.broadcast_to(x, (n, x.shape[0])) for x, n in zip(x0s, counts)])
+    D = jnp.concatenate([d for d, _ in samples])
+    m = jnp.concatenate([f for _, f in samples])
+
+    def one(x0: Array, D: Array, m: Array, a: Array) -> tuple:
+        first = a * n_points
+        model = m0._replace(
+            path=path,
+            dist_acc=jnp.where(a == 0, m0.dist_acc, m1.dist_acc),
+            bounds=(first, first + n_points - 1),
+        )
+        start = jnp.where(a == 0, m0.path.geom.start, n_points + m1.path.geom.start)
+
+        def step_fn(carry: tuple[Array, Array], inputs: tuple) -> tuple[tuple, tuple]:
+            x, i = carry
+            k, dts, discs = inputs
+            dt = jnp.where(a == 0, dts[0], dts[1])
+            disc = jax.tree.map(lambda u, v: jnp.where(a == 0, u, v), *discs)
+            return feedback_substep(model, x, i, D[k], m, dt, disc)
+
+        xs = (subs[0].step, (subs[0].dts, subs[1].dts), (subs[0].disc, subs[1].disc))
+        _, out = jax.lax.scan(step_fn, (x0, start), xs, unroll=unroll)
+        return out
+
+    X, U, offsets, s, dist_sq = jax.vmap(one)(x0, D, m, agent)
+    first = jnp.nonzero(subs[0].first, size=D.shape[1])[0]
+    rollouts, begin = [], 0
+    for x, n in zip(x0s, counts):
+        part = slice(begin, begin + n)
+        begin += n
+        X0 = jnp.broadcast_to(x, (n, 1, x.shape[0]))
+        rollouts.append(
+            FeedbackRollout(
+                X=jnp.concatenate((X0, X[part]), axis=1),
+                U=U[part][:, first],
+                offsets=offsets[part][:, first],
+                s=s[part],
+                dist_sq=dist_sq[part],
+            )
+        )
+    return rollouts
 
 
 def first_action(

@@ -61,18 +61,69 @@ def mppi_update(
     sampled_actions = sample_fn(key=key, U_nom=U_nom)
     rollouts = jax.vmap(rollout_fn, in_axes=(None, 0))(x0, sampled_actions)
     costs = jax.vmap(cost_fn)(rollouts, sampled_actions)
+    averaged = sampled_actions if averaged_fn is None else averaged_fn(rollouts, sampled_actions)
+    return weighted_average(rollouts, costs, averaged, target_ess)
 
-    # weighting the runs by costs
+
+def weighted_average(
+    rollouts: Any, costs: Array, averaged: Array, target_ess: float
+) -> tuple[Array, MPPIInfo]:
+    """The second half of `mppi_update`: softmin weights of the costs and the weighted average.
+
+    Args:
+        rollouts: The rollouts, only passed on to the info.
+        costs: Rollout costs with shape (N,).
+        averaged: The sequences to average with shape (N, H, 4).
+        target_ess: Desired effective sample size as a fraction of N.
+
+    Returns:
+        The weighted average (H, 4) and the info, see `mppi_update`.
+    """
     lam = adaptive_lambda(costs, target_ess)
     weights = jax.nn.softmax(-costs / lam)
-
-    # calculate effective sample size (ESS) for debugging and logging
+    # effective sample size (ESS) for debugging and logging
     ess = 1 / jnp.sum(weights**2)
-
-    averaged = sampled_actions if averaged_fn is None else averaged_fn(rollouts, sampled_actions)
     U_new = jnp.sum(weights[:, None, None] * averaged, axis=0)
-
     return U_new, MPPIInfo(rollouts, costs, weights, lam, ess)
+
+
+def weighted_averages(
+    rollouts: list, costs: list[Array], averaged: list[Array], target_ess: float
+) -> list[tuple[Array, MPPIInfo]]:
+    """`weighted_average` of several drones, with one bisection for all their temperatures.
+
+    The bisection is a sequential loop; one loop for all drones costs as much as one for a drone.
+    """
+    lams = adaptive_lambdas(costs, target_ess)
+    results = []
+    for r, c, avg, lam in zip(rollouts, costs, averaged, lams):
+        weights = jax.nn.softmax(-c / lam)
+        ess = 1 / jnp.sum(weights**2)
+        U_new = jnp.sum(weights[:, None, None] * avg, axis=0)
+        results.append((U_new, MPPIInfo(r, c, weights, lam, ess)))
+    return results
+
+
+def adaptive_lambdas(costs: list[Array], target_ess: float, n_iter: int = 30) -> list[Array]:
+    """`adaptive_lambda` of several cost vectors (of any lengths) in one bisection loop."""
+    costs = [c - jnp.min(c) for c in costs]
+    targets = [target_ess * c.shape[0] for c in costs]
+
+    def ess(c: Array, log_lam: Array) -> Array:
+        weights = jax.nn.softmax(-c / jnp.exp(log_lam))
+        return 1 / jnp.sum(weights**2)
+
+    def bisect(_, bounds: tuple) -> tuple:
+        new = []
+        for c, target, (lo, hi) in zip(costs, targets, bounds):
+            mid = 0.5 * (lo + hi)
+            too_peaked = ess(c, mid) < target
+            new.append((jnp.where(too_peaked, mid, lo), jnp.where(too_peaked, hi, mid)))
+        return tuple(new)
+
+    init = tuple((jnp.log(1e-6), jnp.log(1e6)) for _ in costs)
+    bounds = jax.lax.fori_loop(0, n_iter, bisect, init)
+    return [jnp.exp(0.5 * (lo + hi)) for lo, hi in bounds]
 
 
 def adaptive_lambda(costs: Array, target_ess: float, n_iter: int = 30) -> Array:
