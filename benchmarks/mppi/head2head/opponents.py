@@ -8,6 +8,7 @@ controller that reacts to the opponent is added as another entry of `RACERS` wit
 - `mppi`: the current single-agent default of `AttitudeMPPI`.
 - `pd`: the tracking controller of the MPPI's feedback sampling on its own, along the same path.
 - `rl`: the PPO checkpoint of `attitude_rl.py`, fed samples of the same path.
+- `ma` and its variants (`variants.py`): `MultiAgentMPPI`, which plans against the other drone.
 
 `pd` and `rl` plan their path with the MPPI's planner, so they replan when gates and obstacles are
 revealed, as the MPPI does. Unlike the MPPI, they do not avoid obstacles themselves, so their
@@ -16,7 +17,10 @@ planner keeps more distance to the poles and may push the path in more places (`
 
 from __future__ import annotations
 
+import copy
+import sys
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 import jax
@@ -37,7 +41,11 @@ from lsy_drone_racing.control.mppi.feedback import (
     target_speeds,
     tracking_action,
 )
+from lsy_drone_racing.control.multi_agent_mppi import MultiAgentMPPI
 from lsy_drone_racing.control.planner.high_level_planner import SplinePlanner
+
+sys.path.insert(0, str(Path(__file__).parent))
+from variants import MULTI_AGENT_VARIANTS  # noqa: E402
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -194,9 +202,24 @@ class Blind:
         return self.controller.finished
 
 
+def multi_agent_racer(params: dict) -> Callable:
+    """Factory of a `MultiAgentMPPI` with these `multi_agent` parameters (enabled)."""
+
+    def make(obs: dict, info: dict, config: dict) -> MultiAgentMPPI:
+        config = copy.deepcopy(config)
+        mppi = dict(config.controller.get("mppi", {}))
+        mppi["multi_agent"] = {"enabled": True, **params}
+        config.controller.mppi = mppi
+        return MultiAgentMPPI(obs, info, config)
+
+    return make
+
+
 # name -> factory(obs of all drones, info with "rank", race config)
 RACERS: dict[str, Callable] = {
     "mppi": lambda obs, info, config: Blind(MPPIRacer, obs, info, config),
     "pd": lambda obs, info, config: Blind(PDRacer, obs, info, config),
     "rl": lambda obs, info, config: Blind(RLRacer, obs, info, config),
+    # the multi-agent MPPI, plans against the other drone; variants in `variants.py`
+    **{name: multi_agent_racer(params) for name, params in MULTI_AGENT_VARIANTS.items()},
 }

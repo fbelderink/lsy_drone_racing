@@ -1,0 +1,36 @@
+"""Parameters of the multi-agent MPPI racers (`MultiAgentMPPI`), by racer name.
+
+Every entry is the `multi_agent` section of the MPPI config (`MultiAgentConfig`), with `enabled`
+set by the racer. The rest of the MPPI's parameters are the single-agent defaults.
+"""
+
+C1 = {"collision_weight": 300.0, "contact_weight": 600.0, "behind_factor": 2.0}
+
+MULTI_AGENT_VARIANTS: dict[str, dict] = {
+    # multi-agent terms off: flies as the single-agent default, but plans the opponent too
+    "ma_off": {},
+    "ma_c1": C1,
+    "ma_cv": {**C1, "opponent_samples": 0},
+    "ma_na": {**C1, "opponent_avoids": False},
+    "ma_na_rel": {**C1, "opponent_avoids": False, "rel_progress_weight": 150.0},
+    "ma_cv_rel": {**C1, "opponent_samples": 0, "rel_progress_weight": 150.0},
+}
+
+SMALL = {"radius_xy": 0.22, "radius_up": 0.12, "radius_down": 0.3, "contact_xy": 0.18}
+MULTI_AGENT_VARIANTS |= {
+    "ma_cv_small": {**C1, **SMALL, "opponent_samples": 0},
+    "ma_cv_small_g": {**C1, **SMALL, "opponent_samples": 0, "radius_growth": 0.1},
+    "ma_cv_small_rel": {**C1, **SMALL, "opponent_samples": 0, "rel_progress_weight": 300.0},
+    "ma_na_small": {**C1, **SMALL, "opponent_avoids": False},
+}
+
+BIG = {"radius_xy": 0.4, "radius_up": 0.25, "radius_down": 0.5, "contact_xy": 0.25}
+MULTI_AGENT_VARIANTS |= {
+    "ma_cv_g": {**C1, "opponent_samples": 0, "radius_growth": 0.1},
+    "ma_cv_big": {**C1, **BIG, "opponent_samples": 0},
+    "ma_cv_w2": {**C1, "opponent_samples": 0, "collision_weight": 600.0, "behind_factor": 3.0},
+}
+
+# The tuned racer: constant-velocity prediction of the other drone; with the opponent's MPPI
+# (`ma_c1`) the ego expects the slower sparring drones to pull away and runs into them
+MULTI_AGENT_VARIANTS["ma"] = MULTI_AGENT_VARIANTS["ma_cv"]

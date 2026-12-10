@@ -54,7 +54,17 @@ python benchmarks/mppi/head2head/run.py --opponents=pd,rl,mppi --seeds=101-133
 python benchmarks/mppi/head2head/run.py --opponents=pd,rl,mppi --seeds=101-133 --show
 ```
 
-Opponents, none of which reacts to the other drone: `pd` (PD path follower, about 34 s solo), `rl`
+The multi-agent MPPI (`lsy_drone_racing/control/multi_agent_mppi.py`, JWS-59) races as `ma`, and
+its tuning variants as `ma_*` ([variants.py](head2head/variants.py)):
+
+```bash
+python benchmarks/mppi/head2head/run.py --ego=ma --opponents=pd,rl,mppi,ma --seeds=101-133
+```
+
+A race process with two MPPIs holds about 2.5 GB, so `--workers` times the number of parallel runs
+must stay at about 8 on a 32 GB machine.
+
+Sparring opponents, none of which reacts to the other drone: `pd` (PD path follower, about 34 s solo), `rl`
 (the PPO checkpoint following the same path, about 53 s) and `mppi` (the single-agent default,
 about 18 s). New controllers are added to `RACERS` in [opponents.py](head2head/opponents.py).
 
