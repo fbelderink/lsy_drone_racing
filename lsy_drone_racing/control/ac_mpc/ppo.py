@@ -234,6 +234,7 @@ class PPO:
         actor_mean: Callable[[dict, Array, Array], Array],
         model: ModelParams,
         config: PPOConfig,
+        lr_scales: dict | None = None,
     ):
         """Set up the networks, the optimizer and the jitted update.
 
@@ -243,6 +244,8 @@ class PPO:
             actor_mean: `mean(params, obs, mpc_state)` of the policy, see `networks.build_actor`.
             model: Model parameters (action limits).
             config: PPO settings.
+            lr_scales: Optional factors of the learning rate per parameter, a tree with the
+                structure of the parameters (see `warm_start.lr_scales`).
         """
         batch = config.n_steps * env.n_envs
         if batch % config.minibatch_size:
@@ -253,8 +256,9 @@ class PPO:
         self._actor = actor
         self._actor_mean = actor_mean
         self._critic = Critic()
+        self._lr_scales = lr_scales
         # The learning rate is applied by hand, so that it can follow the wall-clock budget
-        self._tx = optax.chain(
+        self.tx = optax.chain(
             optax.clip_by_global_norm(config.max_grad_norm), optax.scale_by_adam()
         )
         self.update = jax.jit(self._update)
@@ -278,7 +282,7 @@ class PPO:
         }
         return TrainState(
             params=params,
-            opt_state=self._tx.init(params),
+            opt_state=self.tx.init(params),
             obs_stats=RunningStats.create(obs.shape[-1]),
             env_state=env_state,
             obs=obs,
@@ -385,12 +389,13 @@ class PPO:
         params, opt_state, schedule, stopped = carry
         max_kl = 1.5 * self.config.target_kl
         grads, metrics = jax.grad(self._loss, has_aux=True)(params, batch, schedule.min_log_std)
-        updates, new_opt_state = self._tx.update(grads, opt_state, params)
+        updates, new_opt_state = self.tx.update(grads, opt_state, params)
 
         def stepped(scale: Array) -> dict:
-            return optax.apply_updates(
-                params, jax.tree.map(lambda u: -scale * schedule.lr * u, updates)
-            )
+            step = jax.tree.map(lambda u: -scale * schedule.lr * u, updates)
+            if self._lr_scales is not None:
+                step = jax.tree.map(jnp.multiply, step, self._lr_scales)
+            return optax.apply_updates(params, step)
 
         def too_far(carry: tuple[Array, Array, Array]) -> Array:
             _, halvings, kl = carry

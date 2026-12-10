@@ -69,6 +69,12 @@ from lsy_drone_racing.control.ac_mpc.reward import (
     plane_crossing,
     step_reward,
 )
+from lsy_drone_racing.control.ac_mpc.warm_start import (
+    OUTPUT_LAYER,
+    lr_scales,
+    stretch_stages,
+    warm_start_params,
+)
 
 if TYPE_CHECKING:
     from lsy_drone_racing.control.ac_mpc.model import ModelParams
@@ -533,3 +539,37 @@ def test_ranking_prefers_finishes_then_gates_then_speed() -> None:
     assert ranking_key(0.0, 3.0, float("nan")) > ranking_key(0.0, 2.0, float("nan"))
     assert ranking_key(0.5, 20.0, 18.0) > ranking_key(0.5, 20.0, 19.0)
     assert ranking_key(0.1, 5.0, 30.0) > ranking_key(0.1, 5.0, float("nan"))
+
+
+# region Warm start
+
+
+@pytest.mark.unit
+def test_stretch_stages_repeats_the_last_stage() -> None:
+    block = 2 * TAU_DIM
+    x = jnp.concatenate([jnp.full((3, block), 1.0), jnp.full((3, block), 2.0)], axis=-1)
+    y = stretch_stages(x, 2, 4).reshape(3, 4, block)
+    np.testing.assert_allclose(y[:, :, 0], [[1, 2, 2, 2]] * 3)
+    np.testing.assert_allclose(stretch_stages(x, 2, 2), x)
+
+
+@pytest.mark.unit
+def test_warm_start_keeps_hidden_layers_and_first_stages(model: ModelParams) -> None:
+    actor, _ = build_actor("mpc", 2, model, 0.02)
+    obs = jnp.ones(N_OBS)
+    saved = {"actor": actor.init(jax.random.key(0), obs), "critic": {"w": jnp.ones(2)}}
+    saved["log_std"] = jnp.full(4, -2.5)
+    params = warm_start_params(saved, 2, 5)
+    long_actor, _ = build_actor("mpc", 5, model, 0.02)
+    cost_short = actor.apply(saved["actor"], obs)
+    cost_long = long_actor.apply(params["actor"], obs)
+    for short, long in zip(cost_short, cost_long, strict=True):
+        assert long.shape == (5, TAU_DIM)
+        np.testing.assert_allclose(long[:2], short, rtol=1e-6)
+        np.testing.assert_allclose(long[2:], jnp.broadcast_to(short[1], (3, TAU_DIM)), rtol=1e-6)
+    np.testing.assert_allclose(params["log_std"], saved["log_std"])
+    scales = lr_scales(params, 0.1)
+    mlp = scales["actor"]["params"]["MLP_0"]
+    assert mlp[OUTPUT_LAYER]["kernel"] == 1.0
+    assert mlp["Dense_0"]["kernel"] == 0.1
+    assert scales["critic"]["w"] == 1.0

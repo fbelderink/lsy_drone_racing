@@ -10,6 +10,12 @@ track's start in each of `EVAL_WORLDS` worlds (`evaluation.py`, one line in `eva
 policy with the most finished laps (then the most gates, then the shortest lap) is kept in
 `--out/best`. The learning rate and the lower bound of the exploration noise change linearly from
 the first to the last update of the budget.
+
+With `--init_from`, an AC-MPC policy starts from a trained one (`warm_start.py`), possibly with
+another horizon: the actor's hidden layers learn `kept_lr_scale` times slower than its re-learned
+output layer, the exploration noise starts at its end value, and the observation statistics are
+kept fixed. Without saved reward statistics, the first `WARMUP_UPDATES` updates only re-estimate
+them (learning rate 0).
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ from pathlib import Path
 
 import fire
 import jax
+import jax.numpy as jnp
 
 import lsy_drone_racing  # noqa: F401, sets SCIPY_ARRAY_API before crazyflow imports scipy
 from lsy_drone_racing.control.ac_mpc import checkpoint
@@ -30,7 +37,8 @@ from lsy_drone_racing.control.ac_mpc.env import TrainEnv
 from lsy_drone_racing.control.ac_mpc.evaluation import evaluate_from_start, ranking_key
 from lsy_drone_racing.control.ac_mpc.model import load_model_params
 from lsy_drone_racing.control.ac_mpc.networks import build_actor
-from lsy_drone_racing.control.ac_mpc.ppo import PPO, PPOConfig, schedule_at
+from lsy_drone_racing.control.ac_mpc.ppo import PPO, PPOConfig, RunningStats, schedule_at
+from lsy_drone_racing.control.ac_mpc.warm_start import lr_scales, warm_start_params
 from lsy_drone_racing.utils import load_config
 
 logger = logging.getLogger(__name__)
@@ -38,6 +46,8 @@ REPO = Path(__file__).parents[1]
 INIT_LOG_STD = {"mpc": -1.2, "mlp": -0.5}  # Paper, Table II
 EVAL_WORLDS = 200
 EVAL_SEED_OFFSET = 10_000  # The evaluation's tracks differ from the training's
+WARMUP_UPDATES = 10
+FROZEN_COUNT = 1e12  # Sample count that keeps warm-started observation statistics fixed
 
 
 def episode_summary(metrics: dict[str, float], freq: int) -> dict[str, float]:
@@ -79,6 +89,8 @@ def main(
     checkpoint_minutes: float = 15.0,
     eval_minutes: float = 5.0,
     device: str = "gpu",
+    init_from: str | None = None,
+    kept_lr_scale: float = 0.1,
 ):
     """Train a policy until the time budget is used up.
 
@@ -93,6 +105,8 @@ def main(
         checkpoint_minutes: Interval between checkpoints.
         eval_minutes: Interval between evaluations from the track's start.
         device: "gpu" or "cpu".
+        init_from: Checkpoint directory of a trained AC-MPC policy to start from.
+        kept_lr_scale: Learning-rate factor of the copied hidden layers with `init_from`.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     out_dir = Path(out).expanduser()
@@ -101,9 +115,18 @@ def main(
     model = load_model_params(cfg.sim.drone)
     dt = 1.0 / cfg.env.freq
     ppo_config = PPOConfig(init_log_std=INIT_LOG_STD[mode])
+    warm = None
+    if init_from is not None:
+        warm, warm_meta = checkpoint.load(Path(init_from).expanduser())
+        if mode != "mpc" or warm_meta["mode"] != "mpc":
+            raise ValueError("Warm starts are implemented for AC-MPC policies only")
+        params = warm_start_params(warm["params"], warm_meta["horizon"], horizon)
+        min_log_std = ppo_config.min_log_std_end
+        ppo_config = PPOConfig(min_log_std_start=min_log_std, min_log_std_end=min_log_std)
     env = TrainEnv(cfg, n_envs, seed, device)
     actor, actor_mean = build_actor(mode, horizon, model, dt)
-    ppo = PPO(env, actor, actor_mean, model, ppo_config)
+    scales = None if warm is None else lr_scales(params, kept_lr_scale)
+    ppo = PPO(env, actor, actor_mean, model, ppo_config, scales)
     meta = {
         "mode": mode,
         "horizon": horizon,
@@ -113,6 +136,7 @@ def main(
         "n_envs": n_envs,
         "seed": seed,
         "hours": hours,
+        "init_from": init_from,
     }
 
     eval_env = TrainEnv(cfg, EVAL_WORLDS, seed + EVAL_SEED_OFFSET, device, track_start_prob=1.0)
@@ -123,12 +147,28 @@ def main(
     start = time.monotonic()
     budget = hours * 3600.0
     state = ppo.init(jax.random.key(seed))
-    last_checkpoint = last_eval = start
+    warmup = 0
+    if warm is not None:
+        obs_stats = RunningStats(
+            jnp.asarray(warm["obs_mean"]), jnp.asarray(warm["obs_var"]), jnp.asarray(FROZEN_COUNT)
+        )
+        state = state.replace(params=params, opt_state=ppo.tx.init(params), obs_stats=obs_stats)
+        if "reward_var" in warm:
+            reward_stats = RunningStats(
+                jnp.zeros(1), jnp.asarray(warm["reward_var"]), jnp.asarray(warm["reward_count"])
+            )
+            state = state.replace(reward_stats=reward_stats)
+        else:
+            warmup = WARMUP_UPDATES
+    last_checkpoint = start
+    last_eval = start - 60 * eval_minutes  # Evaluate the starting policy after the first update
     iteration = 0
     best_score = None
     with (out_dir / "metrics.jsonl").open("a") as log, (out_dir / "eval.jsonl").open("a") as evals:
         while (elapsed := time.monotonic() - start) < budget:
             schedule = schedule_at(elapsed / budget, ppo_config)
+            if iteration < warmup:
+                schedule = schedule._replace(lr=jnp.zeros_like(schedule.lr))
             state, metrics = ppo.update(state, schedule)
             metrics = {k: float(v) for k, v in jax.device_get(metrics).items()}
             iteration += 1
@@ -180,14 +220,20 @@ def main(
                     best_score = ranking_key(**result)
                     best_meta = meta | {"iteration": iteration, "env_steps": env_steps}
                     best_meta |= {f"eval_{k}": v for k, v in result.items()}
-                    checkpoint.save(out_dir / "best", state.params, state.obs_stats, best_meta)
+                    checkpoint.save(
+                        out_dir / "best",
+                        state.params,
+                        state.obs_stats,
+                        best_meta,
+                        state.reward_stats,
+                    )
                 last_eval = time.monotonic()
             if time.monotonic() - last_checkpoint > 60 * checkpoint_minutes:
                 meta |= {"iteration": iteration, "env_steps": env_steps}
-                checkpoint.save(out_dir, state.params, state.obs_stats, meta)
+                checkpoint.save(out_dir, state.params, state.obs_stats, meta, state.reward_stats)
                 last_checkpoint = time.monotonic()
     meta |= {"iteration": iteration, "env_steps": iteration * ppo_config.n_steps * n_envs}
-    checkpoint.save(out_dir, state.params, state.obs_stats, meta)
+    checkpoint.save(out_dir, state.params, state.obs_stats, meta, state.reward_stats)
     logger.info("Done after %d updates, checkpoint in %s", iteration, out_dir)
 
 

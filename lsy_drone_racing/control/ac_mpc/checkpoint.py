@@ -18,7 +18,13 @@ PARAMS_FILE = "policy.msgpack"
 META_FILE = "meta.json"
 
 
-def save(directory: Path, params: dict, obs_stats: RunningStats, meta: dict[str, Any]) -> None:
+def save(
+    directory: Path,
+    params: dict,
+    obs_stats: RunningStats,
+    meta: dict[str, Any],
+    reward_stats: RunningStats | None = None,
+) -> None:
     """Write a checkpoint, replacing the files atomically.
 
     Args:
@@ -26,9 +32,17 @@ def save(directory: Path, params: dict, obs_stats: RunningStats, meta: dict[str,
         params: Network parameters {"actor", "critic", "log_std"}.
         obs_stats: Observation statistics.
         meta: Settings needed to rebuild the policy (mode, horizon, dt, drone, ...) and progress.
+        reward_stats: Statistics of the discounted return, to continue training (optional).
     """
     directory.mkdir(parents=True, exist_ok=True)
-    tree = {"params": params, "obs_mean": obs_stats.mean, "obs_var": obs_stats.var}
+    tree = {
+        "params": params,
+        "obs_mean": obs_stats.mean,
+        "obs_var": obs_stats.var,
+        "obs_count": obs_stats.count,
+    }
+    if reward_stats is not None:
+        tree |= {"reward_var": reward_stats.var, "reward_count": reward_stats.count}
     tree = jax.tree.map(np.asarray, jax.device_get(tree))
     for name, content in (
         (PARAMS_FILE, serialization.msgpack_serialize(tree)),
