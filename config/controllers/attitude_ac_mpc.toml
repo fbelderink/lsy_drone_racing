@@ -1,3 +1,5 @@
-# Checkpoint of attitude_ac_mpc.py, relative to the repository root (git-ignored).
-# The environment variable AC_MPC_CHECKPOINT overrides it.
-checkpoint = "checkpoints/ac_mpc"
+# Policy of attitude_ac_mpc.py, relative to the repository root. The environment variable
+# AC_MPC_CHECKPOINT overrides it. The repository holds the best AC-MPC policy (assets/ac_mpc) and
+# the best AC-MLP policy (assets/ac_mlp), both trained on real_track.toml; training output goes to
+# the git-ignored checkpoints/.
+checkpoint = "lsy_drone_racing/control/assets/ac_mpc"
