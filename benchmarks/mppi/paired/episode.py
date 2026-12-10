@@ -142,7 +142,11 @@ def main(tree: str, config: str, seeds: str, out: str):
                 "end": {
                     "cause": classify(np.asarray(last_pos), gates_pos, obstacles_pos)
                     if terminated and n_passed < len(obs["gate_sequence"])
-                    else ("timeout" if truncated else ("missed_gate" if n_passed < len(obs["gate_sequence"]) else None)),
+                    else (
+                        "timeout"
+                        if truncated
+                        else ("missed_gate" if n_passed < len(obs["gate_sequence"]) else None)
+                    ),
                     "gate": int(np.argmin(np.linalg.norm(gates_pos - last_pos, axis=-1))),
                     "d_gate": float(np.min(np.linalg.norm(gates_pos - last_pos, axis=-1))),
                     "obstacle": int(

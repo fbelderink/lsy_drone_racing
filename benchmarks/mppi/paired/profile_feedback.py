@@ -18,6 +18,7 @@ import json
 import os
 import time
 import warnings
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -36,7 +37,7 @@ warnings.filterwarnings("ignore")
 UNROLL = int(os.environ.get("UNROLL", "1"))
 
 
-def _time(fn, args_list, repeats: int = 3) -> tuple[float, float]:
+def _time(fn: Callable, args_list: list, repeats: int = 3) -> tuple[float, float]:
     jax.block_until_ready(fn(*args_list[0]))
     ts = []
     for _ in range(repeats):
@@ -179,8 +180,12 @@ def _piece(  # noqa: ANN202, D417
                 i_next, s, d2 = i + 1, x_next[0], x_next[1]
             else:
                 i_next, s, d2 = track_path_step(
-                    geom, i, x_next[:3], cfg.planner.progress_max_speed * dts,
-                    cfg.planner.progress_behind, *path_reach,
+                    geom,
+                    i,
+                    x_next[:3],
+                    cfg.planner.progress_max_speed * dts,
+                    cfg.planner.progress_behind,
+                    *path_reach,
                 )
             return (x_next, i_next), (x_next, u, s, d2)
 
@@ -200,9 +205,20 @@ def _piece(  # noqa: ANN202, D417
     def c(Xi, Ui, si, di):  # noqa: ANN001, ANN202
         pos = jnp.vstack((x0[None, :3], Xi[:, :3]))
         return tracked_cost(
-            pos, Ui[idx], si, di, u_prev=u_prev, gates=gates, target_gates=target_gates,
-            obstacles_pos=obstacles_pos, obstacles_inflation=obstacles_inflation, sigma=sigma,
-            cc=cfg.costs, cg=cg, ct=ct, dt_control=dt,
+            pos,
+            Ui[idx],
+            si,
+            di,
+            u_prev=u_prev,
+            gates=gates,
+            target_gates=target_gates,
+            obstacles_pos=obstacles_pos,
+            obstacles_inflation=obstacles_inflation,
+            sigma=sigma,
+            cc=cfg.costs,
+            cg=cg,
+            ct=ct,
+            dt_control=dt,
         )
 
     return jnp.sum(jax.vmap(c)(X, U, s, d2))

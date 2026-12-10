@@ -32,6 +32,7 @@ from lsy_drone_racing.control.mppi.cost import (
     CostGeometry,
     check_times,
     path_geometry,
+    track_path_step,
     tracked_cost,
     trajectory_cost,
 )
@@ -48,7 +49,6 @@ from lsy_drone_racing.control.mppi.dynamics import (
     select_grid,
     thrust_gain,
 )
-from lsy_drone_racing.control.mppi.cost import track_path_step
 from lsy_drone_racing.control.mppi.feedback import (
     SubSteps,
     TrackingPath,
