@@ -21,6 +21,9 @@ from lsy_drone_racing.control.mppi.feedback import (
 )
 from lsy_drone_racing.control.mppi.multi_agent import (
     OtherPlan,
+    blocking_cost,
+    combine_costs,
+    hypotheses_cost,
     interaction_cost,
     plan_at,
     progress_on_path,
@@ -93,6 +96,17 @@ def test_joint_rollouts_match_separate_ones(params: dict, cfg):  # noqa: ANN001
         samples.append((D, jnp.ones(n).at[-1].set(0.0)))
 
     joint = joint_feedback_rollouts(x0s, samples, models, subs)
+    # With a passive rollout: the same two, plus the second drone without offsets at other speeds
+    speed = jnp.full_like(models[1].path.speed, 0.7)
+    *with_passive, passive = joint_feedback_rollouts(
+        x0s, samples, models, subs, passive_speed=speed
+    )
+    for a, b in zip(jax.tree.leaves(joint), jax.tree.leaves(with_passive)):
+        np.testing.assert_allclose(a, b, atol=1e-5)
+    slow = models[1]._replace(path=models[1].path._replace(speed=speed))
+    alone = feedback_rollout(x0s[1], (jnp.zeros((8, 4)), 1.0), sub=subs[1], **slow._asdict())
+    for a, b in zip(passive, alone):
+        np.testing.assert_allclose(a[0], b, atol=1e-5)
     for x0, sample, model, sub, r in zip(x0s, samples, models, subs, joint):
         alone = jax.vmap(
             lambda s, x0=x0, model=model, sub=sub: feedback_rollout(
@@ -162,3 +176,49 @@ def test_plan_is_interpolated_and_held():
         t=jnp.array([0.0, 1.0]), pos=jnp.array([[0.0, 0.0, 1.0], [2.0, 0.0, 1.0]]), valid=1.0
     )
     np.testing.assert_allclose(plan_at(plan, jnp.array([0.5, 3.0]))[:, 0], [1.0, 2.0])
+
+
+@pytest.mark.unit
+def test_combine_costs():
+    costs = jnp.array([1.0, 7.0, 4.0, 0.0])
+    assert float(combine_costs(costs, "mean", 0.5)) == pytest.approx(3.0)
+    assert float(combine_costs(costs, "max", 0.5)) == pytest.approx(7.0)
+    assert float(combine_costs(costs, "cvar", 0.5)) == pytest.approx(5.5)  # worst two
+    assert float(combine_costs(costs, "cvar", 1.0)) == pytest.approx(3.0)  # the mean
+    assert float(combine_costs(costs, "cvar", 0.25)) == pytest.approx(7.0)  # the max
+    # three hypotheses, half the probability: the worst one and half of the second
+    assert float(combine_costs(costs[:3], "cvar", 0.5)) == pytest.approx((7 + 0.5 * 4) / 1.5)
+    with pytest.raises(ValueError):
+        combine_costs(costs, "median", 0.5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("combine", ["mean", "max", "cvar"])
+def test_equal_hypotheses_cost_as_one_prediction(cfg, combine: str):  # noqa: ANN001
+    ct = check_times(jnp.full(4, 0.02), (1, 1, 1, 1))
+    geom = _path(0.0)
+    pos = jnp.tile(jnp.array([0.9, 0.0, 1.0]), (5, 1))
+    other = jnp.tile(jnp.array([1.0, 0.0, 1.0]), (4, 1))
+    s, other_s = progress_on_path(geom, pos[1:]), progress_on_path(geom, other)
+    ma = dataclasses.replace(
+        cfg.multi_agent, collision_weight=3.0, contact_weight=10.0, combine=combine
+    )
+    one = interaction_cost(pos, s, other, other_s, 1.0, ct, 0.02, cfg.costs, ma)
+    three = hypotheses_cost(
+        pos, s, jnp.stack([other] * 3), jnp.stack([other_s] * 3), 1.0, ct, 0.02, cfg.costs, ma
+    )
+    assert float(one) > 0
+    assert float(three) == pytest.approx(float(one), rel=1e-5)
+
+
+@pytest.mark.unit
+def test_blocking_cost_pulls_onto_the_line(cfg):  # noqa: ANN001
+    ct = check_times(jnp.full(4, 0.02), (1, 1, 1, 1))
+    line = jnp.column_stack([jnp.linspace(0, 2, 20), jnp.zeros(20), jnp.ones(20)])
+    ma = cfg.multi_agent
+    costs = [
+        float(blocking_cost(line[:5] + jnp.array([0.0, y, 0.0]), line, ct, 0.02, cfg.costs, ma))
+        for y in (0.0, 0.2, 0.6)
+    ]
+    assert costs[0] == pytest.approx(0.0, abs=1e-4)
+    assert costs[0] < costs[1] < costs[2]

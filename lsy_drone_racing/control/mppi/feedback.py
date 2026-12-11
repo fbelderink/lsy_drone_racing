@@ -364,6 +364,7 @@ def joint_feedback_rollouts(
     models: list[FeedbackModel],
     subs: list[SubSteps],
     unroll: int = 1,
+    passive_speed: Array | None = None,
 ) -> list[FeedbackRollout]:
     """The feedback rollouts of two drones' samples as one batch.
 
@@ -382,32 +383,49 @@ def joint_feedback_rollouts(
             points, and everything but the path and the disturbance is the same.
         subs: Sub-steps of every drone's grid, with the same `step` and `first`.
         unroll: Sub-steps per iteration of the scan, see `feedback_rollout`.
+        passive_speed: Target speeds (P,) along the second drone's path window. If given, one more
+            rollout joins the batch: the second drone following its path with the tracking
+            controller alone (no offsets) at these speeds.
 
     Returns:
         The batched rollouts of every drone, with a leading axis of N_a as `jax.vmap` of
-        `feedback_rollout` returns them.
+        `feedback_rollout` returns them. With `passive_speed`, followed by that rollout, with a
+        leading axis of 1.
     """
     if len(models) == 1:
+        assert passive_speed is None, "the passive rollout is the second drone's"
         rollout = partial(feedback_rollout, sub=subs[0], unroll=unroll, **models[0]._asdict())
         return [jax.vmap(rollout, in_axes=(None, 0))(x0s[0], samples[0])]
     assert len(models) == 2, "the per-sample selection is written for two drones"
     m0, m1 = models
     n_points = len(m0.path.speed)
-    path = jax.tree.map(lambda a, b: jnp.concatenate((a, b)) if a.ndim else a, m0.path, m1.path)
+    paths = [m0.path, m1.path]
     counts = [len(m) for _, m in samples]
-    agent = jnp.concatenate([jnp.full(n, k, dtype=jnp.int32) for k, n in enumerate(counts)])
+    drone = list(range(len(counts)))  # the drone of every group of samples
+    if passive_speed is not None:
+        # A third group: the second drone, on a copy of its window with the other speeds
+        paths.append(m1.path._replace(speed=passive_speed))
+        counts.append(1)
+        drone.append(1)
+        x0s = [*x0s, x0s[1]]
+        H = samples[1][0].shape[1:]
+        samples = [*samples, (jnp.zeros((1, *H), dtype=jnp.float32), jnp.ones(1))]
+    path = jax.tree.map(lambda *a: jnp.concatenate(a) if a[0].ndim else a[0], *paths)
+    # Per sample: whose dynamics and disturbance (agent), and which part of the window (segment)
+    agent = jnp.concatenate([jnp.full(n, k, dtype=jnp.int32) for k, n in zip(drone, counts)])
+    segment = jnp.concatenate([jnp.full(n, k, dtype=jnp.int32) for k, n in enumerate(counts)])
     x0 = jnp.concatenate([jnp.broadcast_to(x, (n, x.shape[0])) for x, n in zip(x0s, counts)])
     D = jnp.concatenate([d for d, _ in samples])
     m = jnp.concatenate([f for _, f in samples])
 
-    def one(x0: Array, D: Array, m: Array, a: Array) -> tuple:
-        first = a * n_points
+    def one(x0: Array, D: Array, m: Array, a: Array, g: Array) -> tuple:
+        first = g * n_points
         model = m0._replace(
             path=path,
             dist_acc=jnp.where(a == 0, m0.dist_acc, m1.dist_acc),
             bounds=(first, first + n_points - 1),
         )
-        start = jnp.where(a == 0, m0.path.geom.start, n_points + m1.path.geom.start)
+        start = first + jnp.where(a == 0, m0.path.geom.start, m1.path.geom.start)
 
         def step_fn(carry: tuple[Array, Array], inputs: tuple) -> tuple[tuple, tuple]:
             x, i = carry
@@ -420,7 +438,7 @@ def joint_feedback_rollouts(
         _, out = jax.lax.scan(step_fn, (x0, start), xs, unroll=unroll)
         return out
 
-    X, U, offsets, s, dist_sq = jax.vmap(one)(x0, D, m, agent)
+    X, U, offsets, s, dist_sq = jax.vmap(one)(x0, D, m, agent, segment)
     first = jnp.nonzero(subs[0].first, size=D.shape[1])[0]
     rollouts, begin = [], 0
     for x, n in zip(x0s, counts):

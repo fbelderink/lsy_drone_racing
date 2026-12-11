@@ -169,6 +169,21 @@ class MultiAgentConfig:
     contact_weight: float = 0.0
     contact_xy: float = 0.2
     contact_z: float = 0.1
+    # Several predictions of the other drone instead of one, empty for the single prediction above.
+    # The ego's rollouts are scored against each; the other drone's MPPI is unaffected. Names:
+    # "mppi" (its MPPI's plan), "passive" (the tracking controller along its path at its current
+    # speed), "blocking" (its MPPI's samples, reweighted towards the ego's line) and "cv"
+    # (constant velocity). All but "cv" need opponent_samples > 0
+    hypotheses: tuple[str, ...] = ()
+    # How the collision cost (barrier and contact) of the hypotheses is combined: "mean", "max"
+    # (worst case) or "cvar" (mean of the worst cvar_alpha share). The relative progress is always
+    # the mean
+    combine: str = "mean"
+    cvar_alpha: float = 0.5  # in (0, 1]; 1 is the mean, up to 1 / number of hypotheses the max
+    # "blocking": the other drone's cost for each control period away from the ego's predicted
+    # line, falling off as a Gaussian of this width in meters
+    block_weight: float = 20.0
+    block_radius: float = 0.3
 
 
 @dataclass

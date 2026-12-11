@@ -11,6 +11,11 @@ update): the ego against the opponent's predicted plan, the opponent against the
 start carries the back and forth over the steps; there is no iteration within a step. The costs on
 top of the racing cost are in `mppi/multi_agent.py`.
 
+With `multi_agent.hypotheses`, the ego does not trust one prediction but is scored against several:
+the opponent MPPI's plan, the opponent following its path at its current speed (one more rollout in
+the same batch), the opponent MPPI's samples reweighted towards the ego's line (blocking; it costs
+no rollouts, but has no warm start of its own) and constant velocity.
+
 The controller follows the multi-drone convention of `scripts/multi_sim.py`: it gets the
 observation of all drones with a leading drone axis and its own index in `info["rank"]`. With
 `multi_agent.enabled` false, a single-drone observation, or once the opponent is out of the race,
@@ -42,7 +47,9 @@ from lsy_drone_racing.control.mppi.feedback import (
 )
 from lsy_drone_racing.control.mppi.multi_agent import (
     OtherPlan,
+    blocking_cost,
     constant_velocity_plan,
+    hypotheses_cost,
     interaction_cost,
     mean_plan,
     plan_at,
@@ -61,6 +68,9 @@ if TYPE_CHECKING:
 
 # A drone that is out of the race is moved below the ground (`race_core._warp_disabled_drones`)
 OUT_OF_RACE_Z = -0.5
+
+HYPOTHESES = ("mppi", "passive", "blocking", "cv")
+COMBINE = ("mean", "max", "cvar")
 
 
 class AgentData(NamedTuple):
@@ -87,12 +97,14 @@ class AgentResult(NamedTuple):
     plan: OtherPlan  # predicted positions, with times relative to the next step
     ess: Array
     lam: Array
+    # The opponent's further hypotheses by name ("passive", "blocking"), as `plan`
+    extra: dict[str, OtherPlan]
 
 
 def multi_agent_step(
     key: Array,
     agents: tuple[AgentData, ...],
-    others: tuple[OtherPlan, ...],
+    others: tuple[OtherPlan | tuple[OtherPlan, ...], ...],
     *,
     sample_fns: tuple,
     params: dict,
@@ -121,7 +133,8 @@ def multi_agent_step(
         key: PRNG key of the step, split into one per drone.
         agents: The per-step data of every drone.
         others: For every drone, the other drone's plan to score its rollouts against, with times
-            relative to this step.
+            relative to this step. With `cfg.multi_agent.hypotheses`, the ego's entry is a tuple
+            with the plan of every hypothesis.
         sample_fns: Sampler of every drone, see `feedback_samples`; their sample counts may differ.
         params: Drone parameters of the prediction model, as for `mppi_step_feedback`.
         grids: The prepared time grids.
@@ -176,18 +189,35 @@ def multi_agent_step(
         fn(key=keys[k], U_nom=fs.U_nom, sigma=fs.sigma_steps)
         for k, (fn, fs) in enumerate(zip(sample_fns, prepared))
     ]
+    mc = cfg.multi_agent
+    hypotheses = mc.hypotheses
+    simulated = len(agents) > 1
+    passive = simulated and "passive" in hypotheses
+    blocking = simulated and "blocking" in hypotheses
     rollouts = joint_feedback_rollouts(
         [a.x0 for a in agents],
         samples,
         [fs.model for fs in prepared],
         [fs.sub for fs in prepared],
         unroll=unroll,
+        # The opponent keeps its current speed
+        passive_speed=jnp.full_like(speeds[1], v0[1]) if passive else None,
     )
+    if passive:
+        *rollouts, passive_rollout = rollouts
 
-    costs = []
-    for a, fs, r_all, other in zip(agents, prepared, rollouts, others):
-        other_pos = plan_at(other, fs.ct.t)
-        other_s = progress_on_path(fs.model.path.geom, other_pos)
+    costs, racing_costs = [], []
+    for k, (a, fs, r_all, other) in enumerate(zip(agents, prepared, rollouts, others)):
+        several = k == 0 and bool(hypotheses)
+        if several:
+            other = jax.tree.map(lambda *x: jnp.stack(x), *other)
+            other_pos = jax.vmap(plan_at, in_axes=(0, None))(other, fs.ct.t)
+            other_s = jax.vmap(progress_on_path, in_axes=(None, 0))(fs.model.path.geom, other_pos)
+            valid = other.valid[0]
+        else:
+            other_pos = plan_at(other, fs.ct.t)
+            other_s = progress_on_path(fs.model.path.geom, other_pos)
+            valid = other.valid
 
         def cost_fn(
             r: object,
@@ -195,8 +225,9 @@ def multi_agent_step(
             fs: object = fs,
             other_pos: Array = other_pos,
             other_s: Array = other_s,
-            valid: Array = other.valid,
-        ) -> Array:
+            valid: Array = valid,
+            interaction: object = hypotheses_cost if several else interaction_cost,
+        ) -> tuple[Array, Array]:
             pos, s, dist_sq = fs.checked(r)
             racing = tracked_cost(
                 pos,
@@ -214,15 +245,42 @@ def multi_agent_step(
                 ct=fs.ct,
                 dt_control=dt,
             )
-            return racing + interaction_cost(
-                pos, s, other_pos, other_s, valid, fs.ct, dt, cfg.costs, cfg.multi_agent
+            total = racing + interaction(
+                pos, s, other_pos, other_s, valid, fs.ct, dt, cfg.costs, mc
             )
+            return total, racing
 
-        costs.append(jax.vmap(cost_fn)(r_all))
+        total, racing = jax.vmap(cost_fn)(r_all)
+        costs.append(total)
+        racing_costs.append(racing)
 
-    updates = weighted_averages(rollouts, costs, [r.offsets for r in rollouts], target_ess)
+    weighted = list(rollouts)
+    if blocking:
+        # The opponent's samples once more, scored as a drone that races and moves into the ego's
+        # line instead of avoiding it
+        fs, r_opp = prepared[1], rollouts[1]
+        block = jax.vmap(
+            lambda r: blocking_cost(fs.checked(r)[0], others[1].pos, fs.ct, dt, cfg.costs, mc)
+        )(r_opp)
+        costs.append(racing_costs[1] + block)
+        weighted.append(r_opp)
+    updates = weighted_averages(weighted, costs, [r.offsets for r in weighted], target_ess)
+
+    def next_step_plan(X: Array, weights: Array, sub_dts: Array) -> OtherPlan:
+        plan = mean_plan(X, weights, sub_dts)
+        # The next step is dt later
+        return plan._replace(t=plan.t - dt)
+
+    extra = {}
+    if passive:
+        extra["passive"] = next_step_plan(passive_rollout.X, jnp.ones(1), prepared[1].sub.dts)
+    if blocking:
+        extra["blocking"] = next_step_plan(
+            rollouts[1].X, updates[2][1].weights, prepared[1].sub.dts
+        )
+
     results = []
-    for a, fs, r_all, (U_new, info) in zip(agents, prepared, rollouts, updates):
+    for k, (a, fs, r_all, (U_new, info)) in enumerate(zip(agents, prepared, rollouts, updates)):
         m = fs.model
         action = first_action(
             a.x0,
@@ -235,10 +293,10 @@ def multi_agent_step(
             dist_acc=m.dist_acc,
             n_lookahead=m.n_lookahead,
         )
-        plan = mean_plan(r_all.X, info.weights, fs.sub.dts)
-        # The next step is dt later
-        plan = plan._replace(t=plan.t - dt)
-        results.append(AgentResult(U_new, action, plan, info.ess, info.lam))
+        plan = next_step_plan(r_all.X, info.weights, fs.sub.dts)
+        results.append(
+            AgentResult(U_new, action, plan, info.ess, info.lam, extra if k == 1 else {})
+        )
     return tuple(results)
 
 
@@ -268,6 +326,14 @@ class MultiAgentMPPI(AttitudeMPPI):
             raise ValueError(f"multi_agent plans against one other drone, got {n_drones} drones")
         self._other = 1 - self._rank
         self._simulate_opponent = mc.opponent_samples > 0
+        if unknown := set(mc.hypotheses) - set(HYPOTHESES):
+            raise ValueError(f"Unknown hypotheses {sorted(unknown)}, use {HYPOTHESES}")
+        if not self._simulate_opponent and set(mc.hypotheses) - {"cv"}:
+            raise ValueError("every hypothesis but 'cv' needs multi_agent.opponent_samples > 0")
+        if mc.combine not in COMBINE:
+            raise ValueError(f"Unknown multi_agent.combine {mc.combine!r}, use {COMBINE}")
+        if not 0 < mc.cvar_alpha <= 1:
+            raise ValueError(f"multi_agent.cvar_alpha must be in (0, 1], got {mc.cvar_alpha}")
 
         kw = dict(self._feedback_kwargs)
         n_states = sum(kw["n_rollout_sub"]) + 1
@@ -338,6 +404,7 @@ class MultiAgentMPPI(AttitudeMPPI):
         self._opp_grid_prev = None
         self._plan_for_ego = None  # the opponent's predicted plan of the last step
         self._plan_for_opp = None  # the ego's predicted plan of the last step
+        self._hypothesis_plans = {}  # the opponent's further hypotheses of the last step
 
     def _run_step(self, key: Array, obs: ObservationDict) -> tuple[Array, Array, StepInfo]:
         """The joint step while the opponent is in the race, else the single-agent step."""
@@ -348,6 +415,19 @@ class MultiAgentMPPI(AttitudeMPPI):
     def _cv_plan(self, obs: dict) -> OtherPlan:
         pos, vel = (np.asarray(obs[k], dtype=np.float32) for k in ("pos", "vel"))
         return constant_velocity_plan(pos, vel, self._cv_times, np.float32(1.0))
+
+    def _ego_others(self, opp_obs: dict) -> OtherPlan | tuple[OtherPlan, ...]:
+        """What the ego is scored against: the single prediction, or one plan per hypothesis.
+
+        Before the first step there are only constant-velocity guesses.
+        """
+        cv = self._cv_plan(opp_obs)
+        if not self._mc.hypotheses:
+            return self._plan_for_ego or cv
+        plans = {**self._hypothesis_plans, "cv": cv}
+        if self._plan_for_ego is not None:
+            plans["mppi"] = self._plan_for_ego
+        return tuple(plans.get(name, cv) for name in self._mc.hypotheses)
 
     def _agent_data(
         self, obs: dict, thrust: float, tracker: PathTracker, **kw: object
@@ -387,7 +467,7 @@ class MultiAgentMPPI(AttitudeMPPI):
             grid_index_prev=self._grid_index_prev,
         )
         if not self._simulate_opponent:
-            (res,) = self._joint(key, (ego,), (self._cv_plan(opp_obs),))
+            (res,) = self._joint(key, (ego,), (self._ego_others(opp_obs),))
             return res.U_new, res.action, StepInfo(ess=res.ess, lam=res.lam, preview=None)
 
         self._opp_tracker.update(opp_obs, self._cfg.horizon, self._dt, self._path_reach_m)
@@ -403,7 +483,7 @@ class MultiAgentMPPI(AttitudeMPPI):
             grid_index=grid,
             grid_index_prev=grid_prev,
         )
-        plan_ego = self._plan_for_ego or self._cv_plan(opp_obs)
+        plan_ego = self._ego_others(opp_obs)
         plan_opp = self._plan_for_opp or self._cv_plan(obs)
         if not self._mc.opponent_avoids:
             plan_opp = plan_opp._replace(valid=np.float32(0.0))
@@ -417,6 +497,7 @@ class MultiAgentMPPI(AttitudeMPPI):
             self._opp_grid_prev = grid
             self._plan_for_ego = res_opp.plan
             self._plan_for_opp = res_ego.plan
+            self._hypothesis_plans = res_opp.extra
         return (
             res_ego.U_new,
             res_ego.action,
