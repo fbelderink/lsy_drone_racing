@@ -154,7 +154,7 @@ class RecurrentPPO(PPO):
         params = {
             "actor": self._actor.init(actor_key, obs[0], h),
             "critic": self._critic.init(critic_key, obs[0], h),
-            "lstm": self._lstm.init(lstm_key, zero_carry(), jnp.zeros(N_OPP_OBS)),
+            "lstm": self._lstm.init(lstm_key, zero_carry(width=width), jnp.zeros(N_OPP_OBS)),
             "log_std": jnp.full(4, self.config.init_log_std),
         }
         n_agents = self.env.n_agents
