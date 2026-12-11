@@ -1,0 +1,24 @@
+{
+  "mode": "mpc_lstm",
+  "horizon": 2,
+  "dt": 0.02,
+  "drone": "cf21B_500",
+  "config": "multi_real_track.toml",
+  "n_envs": 1000,
+  "seed": 0,
+  "hours": 5,
+  "init_from": "phase 1: 0.5 h with --opponent_mix 0,0,1 from lsy_drone_racing/control/assets/ac_mpc",
+  "opponent_mix": [
+    0.5,
+    0.3,
+    0.2
+  ],
+  "t2_policy": "lsy_drone_racing/control/assets/ac_mpc",
+  "freeze_minutes": 0.0,
+  "kept_lr_scale": 1.0,
+  "iteration": 406,
+  "env_steps": 101500000,
+  "eval_finish_rate": 0.8650000095367432,
+  "eval_lap_time": 16.168437957763672,
+  "eval_mean_gates": 20.674999237060547
+}
