@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from lsy_drone_racing.control.mppi.cost import discount_weights, progress_cost
 
@@ -148,28 +149,48 @@ def interaction_terms(
     )
 
 
-def combine_costs(costs: Array, mode: str, alpha: float) -> Array:
-    """Combine the costs (K,) of equally likely hypotheses into one.
+def combine_costs(costs: Array, mode: str, alpha: float, weights: Array | None = None) -> Array:
+    """Combine the costs (K,) of the hypotheses into one.
 
     Args:
         costs: The cost under every hypothesis.
         mode: "mean", "max" or "cvar", the mean over the worst `alpha` share of the probability. A
             hypothesis on the border of that share counts with the part inside it.
         alpha: Share of "cvar" in (0, 1].
+        weights: Probabilities (K,) of the hypotheses, equal if None. "max" ignores them.
 
     Returns:
         The scalar cost.
     """
+    if weights is None:
+        weights = jnp.full(costs.shape[0], 1.0 / costs.shape[0])
     if mode == "mean":
-        return jnp.mean(costs)
+        return jnp.sum(weights * costs)
     if mode == "max":
         return jnp.max(costs)
     if mode != "cvar":
         raise ValueError(f"Unknown way of combining the hypotheses {mode!r}")
-    k = costs.shape[0]
-    worst_first = jnp.sort(costs)[::-1]
-    share = jnp.clip(alpha - jnp.arange(k) / k, 0.0, 1.0 / k)
-    return jnp.sum(share * worst_first) / alpha
+    order = jnp.argsort(-costs)  # worst first
+    p = weights[order]
+    share = jnp.clip(alpha - (jnp.cumsum(p) - p), 0.0, p)
+    return jnp.sum(share * costs[order]) / alpha
+
+
+def hypothesis_weights(error_sq: np.ndarray, sigma: float, floor: float) -> np.ndarray:
+    """Probabilities of the hypotheses from their squared prediction errors in m^2.
+
+    Args:
+        error_sq: Squared error (K,) of every hypothesis.
+        sigma: Width in meters of the Gaussian likelihood of an error.
+        floor: Smallest probability of a hypothesis, at most 1 / K.
+
+    Returns:
+        The probabilities (K,), which sum to 1.
+    """
+    log_p = -np.asarray(error_sq, dtype=np.float64) / (2 * sigma**2)
+    p = np.exp(log_p - log_p.max())
+    p /= p.sum()
+    return (floor + (1 - len(p) * floor) * p).astype(np.float32)
 
 
 def hypotheses_cost(
@@ -182,6 +203,7 @@ def hypotheses_cost(
     dt_control: float,
     cc: CostConfig,
     mc: MultiAgentConfig,
+    weights: Array | None = None,
 ) -> Array:
     """`interaction_cost` of one rollout against K hypotheses of the other drone's plan.
 
@@ -195,14 +217,18 @@ def hypotheses_cost(
         dt_control: Control period in seconds.
         cc: The racing cost's parameters, for its discounts.
         mc: Parameters of the multi-agent terms.
+        weights: Probabilities (K,) of the hypotheses, equal if None.
 
     Returns:
         The scalar cost: mean relative progress plus the combined collision cost.
     """
+    if weights is None:
+        weights = jnp.full(other_pos.shape[0], 1.0 / other_pos.shape[0])
     rel, collision = jax.vmap(
         lambda p, s: interaction_terms(pos, path_s, p, s, ct, dt_control, cc, mc)
     )(other_pos, other_s)
-    return valid * (jnp.mean(rel) + combine_costs(collision, mc.combine, mc.cvar_alpha))
+    combined = combine_costs(collision, mc.combine, mc.cvar_alpha, weights)
+    return valid * (jnp.sum(weights * rel) + combined)
 
 
 def blocking_cost(

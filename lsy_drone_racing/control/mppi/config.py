@@ -184,6 +184,16 @@ class MultiAgentConfig:
     # line, falling off as a Gaussian of this width in meters
     block_weight: float = 20.0
     block_radius: float = 0.3
+    # Weight the hypotheses by how well each predicted the other drone: the squared distance
+    # between where it is now and where the hypothesis of `online_horizon` seconds ago put it,
+    # low-pass filtered with the gain `online_smoothing` per step. The weights are a Gaussian of
+    # that error with the width `online_sigma` in meters, and each is at least `online_floor`.
+    # They apply to "mean", "cvar" and the relative progress; "max" ignores them
+    online_weights: bool = False
+    online_horizon: float = 0.5
+    online_sigma: float = 0.15
+    online_smoothing: float = 0.1
+    online_floor: float = 0.05
 
 
 @dataclass

@@ -47,6 +47,12 @@ MULTI_AGENT_VARIANTS |= {
     "ma_h2_max": {**C1, "hypotheses": ["mppi", "passive"], "combine": "max"},
 }
 
+# The hypotheses weighted by how well each predicted the other drone's last 0.5 s
+MULTI_AGENT_VARIANTS |= {
+    f"{name}_online": {**MULTI_AGENT_VARIANTS[f"{name}_mean"], "online_weights": True}
+    for name in ("ma_h2", "ma_h3")
+}
+
 # The tuned racer: constant-velocity prediction of the other drone; with the opponent's MPPI
 # (`ma_c1`) the ego expects the slower sparring drones to pull away and runs into them
 MULTI_AGENT_VARIANTS["ma"] = MULTI_AGENT_VARIANTS["ma_cv"]

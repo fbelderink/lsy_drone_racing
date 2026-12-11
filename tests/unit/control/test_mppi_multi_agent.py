@@ -24,6 +24,7 @@ from lsy_drone_racing.control.mppi.multi_agent import (
     blocking_cost,
     combine_costs,
     hypotheses_cost,
+    hypothesis_weights,
     interaction_cost,
     plan_at,
     progress_on_path,
@@ -190,6 +191,21 @@ def test_combine_costs():
     assert float(combine_costs(costs[:3], "cvar", 0.5)) == pytest.approx((7 + 0.5 * 4) / 1.5)
     with pytest.raises(ValueError):
         combine_costs(costs, "median", 0.5)
+    weights = jnp.array([0.4, 0.1, 0.2, 0.3])
+    assert float(combine_costs(costs, "mean", 0.5, weights)) == pytest.approx(1.9)
+    assert float(combine_costs(costs, "max", 0.5, weights)) == pytest.approx(7.0)
+    # the worst half: all of 7 (0.1) and of 4 (0.2), and 0.2 of the 0.4 on 1
+    assert float(combine_costs(costs, "cvar", 0.5, weights)) == pytest.approx(3.4)
+
+
+@pytest.mark.unit
+def test_hypothesis_weights_favour_the_better_prediction():
+    equal = hypothesis_weights(np.array([0.04, 0.04]), 0.15, 0.05)
+    np.testing.assert_allclose(equal, [0.5, 0.5])
+    w = hypothesis_weights(np.array([0.01, 1.0, 0.04]), 0.15, 0.05)
+    assert w[0] > w[2] > w[1]
+    assert w[1] == pytest.approx(0.05, abs=1e-4)
+    assert w.sum() == pytest.approx(1.0)
 
 
 @pytest.mark.unit

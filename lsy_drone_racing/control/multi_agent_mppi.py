@@ -24,6 +24,7 @@ it flies exactly as `AttitudeMPPI`. Only feedback sampling is supported, and two
 
 from __future__ import annotations
 
+from collections import deque
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -50,6 +51,7 @@ from lsy_drone_racing.control.mppi.multi_agent import (
     blocking_cost,
     constant_velocity_plan,
     hypotheses_cost,
+    hypothesis_weights,
     interaction_cost,
     mean_plan,
     plan_at,
@@ -123,6 +125,7 @@ def multi_agent_step(
     hi: Array,
     unroll: int = 1,
     render: bool = False,
+    weights: Array | None = None,
 ) -> tuple[AgentResult, ...]:
     """One feedback MPPI step of several drones in one call, meant to be jitted as a whole.
 
@@ -152,6 +155,7 @@ def multi_agent_step(
         hi: Upper input limits with shape (4,).
         unroll: Sub-steps per iteration of the rollouts' scan.
         render: Ignored; no rollouts are drawn.
+        weights: Probabilities (K,) of the ego's hypotheses, equal if None.
 
     Returns:
         The result of every drone.
@@ -226,7 +230,9 @@ def multi_agent_step(
             other_pos: Array = other_pos,
             other_s: Array = other_s,
             valid: Array = valid,
-            interaction: object = hypotheses_cost if several else interaction_cost,
+            interaction: object = (
+                partial(hypotheses_cost, weights=weights) if several else interaction_cost
+            ),
         ) -> tuple[Array, Array]:
             pos, s, dist_sq = fs.checked(r)
             racing = tracked_cost(
@@ -334,6 +340,8 @@ class MultiAgentMPPI(AttitudeMPPI):
             raise ValueError(f"Unknown multi_agent.combine {mc.combine!r}, use {COMBINE}")
         if not 0 < mc.cvar_alpha <= 1:
             raise ValueError(f"multi_agent.cvar_alpha must be in (0, 1], got {mc.cvar_alpha}")
+        if mc.online_weights and mc.online_floor * len(mc.hypotheses) > 1:
+            raise ValueError("multi_agent.online_floor must be at most 1 / number of hypotheses")
 
         kw = dict(self._feedback_kwargs)
         n_states = sum(kw["n_rollout_sub"]) + 1
@@ -405,6 +413,10 @@ class MultiAgentMPPI(AttitudeMPPI):
         self._plan_for_ego = None  # the opponent's predicted plan of the last step
         self._plan_for_opp = None  # the ego's predicted plan of the last step
         self._hypothesis_plans = {}  # the opponent's further hypotheses of the last step
+        # The hypotheses of the last `online_horizon` seconds and their filtered squared errors
+        steps = max(1, round(self._mc.online_horizon / self._dt))
+        self._past_plans = deque(maxlen=steps + 1)
+        self._error_sq = None
 
     def _run_step(self, key: Array, obs: ObservationDict) -> tuple[Array, Array, StepInfo]:
         """The joint step while the opponent is in the race, else the single-agent step."""
@@ -428,6 +440,37 @@ class MultiAgentMPPI(AttitudeMPPI):
         if self._plan_for_ego is not None:
             plans["mppi"] = self._plan_for_ego
         return tuple(plans.get(name, cv) for name in self._mc.hypotheses)
+
+    def _weights(self, opp_obs: dict, plans: tuple[OtherPlan, ...], commit: bool) -> NDArray | None:
+        """Probabilities of this step's hypotheses, None for equal ones.
+
+        Args:
+            opp_obs: The other drone's observation.
+            plans: The hypotheses the ego plans against in this step.
+            commit: Whether to remember them (False for the warm-up call).
+        """
+        mc = self._mc
+        if not mc.hypotheses:
+            return None
+        k = len(mc.hypotheses)
+        weights = np.full(k, 1.0 / k, dtype=np.float32)
+        if not (mc.online_weights and commit):
+            return weights
+        self._past_plans.append(plans)
+        if len(self._past_plans) == self._past_plans.maxlen:
+            ahead = (self._past_plans.maxlen - 1) * self._dt
+            error_sq = np.empty(k)
+            for i, plan in enumerate(self._past_plans[0]):
+                t, pos = np.asarray(plan.t), np.asarray(plan.pos)
+                predicted = np.array([np.interp(ahead, t, pos[:, j]) for j in range(3)])
+                error_sq[i] = np.sum((predicted - opp_obs["pos"]) ** 2)
+            if self._error_sq is None:
+                self._error_sq = error_sq
+            else:
+                self._error_sq += mc.online_smoothing * (error_sq - self._error_sq)
+        if self._error_sq is not None:
+            weights = hypothesis_weights(self._error_sq, mc.online_sigma, mc.online_floor)
+        return weights
 
     def _agent_data(
         self, obs: dict, thrust: float, tracker: PathTracker, **kw: object
@@ -467,7 +510,9 @@ class MultiAgentMPPI(AttitudeMPPI):
             grid_index_prev=self._grid_index_prev,
         )
         if not self._simulate_opponent:
-            (res,) = self._joint(key, (ego,), (self._ego_others(opp_obs),))
+            others = self._ego_others(opp_obs)
+            weights = self._weights(opp_obs, others, commit)
+            (res,) = self._joint(key, (ego,), (others,), weights=weights)
             return res.U_new, res.action, StepInfo(ess=res.ess, lam=res.lam, preview=None)
 
         self._opp_tracker.update(opp_obs, self._cfg.horizon, self._dt, self._path_reach_m)
@@ -487,7 +532,8 @@ class MultiAgentMPPI(AttitudeMPPI):
         plan_opp = self._plan_for_opp or self._cv_plan(obs)
         if not self._mc.opponent_avoids:
             plan_opp = plan_opp._replace(valid=np.float32(0.0))
-        res_ego, res_opp = self._joint(key, (ego, opp), (plan_ego, plan_opp))
+        weights = self._weights(opp_obs, plan_ego, commit)
+        res_ego, res_opp = self._joint(key, (ego, opp), (plan_ego, plan_opp), weights=weights)
         if commit:
             self._opp_U = res_opp.U_new
             self._opp_u_prev = res_opp.action
