@@ -41,11 +41,18 @@ from gymnasium import spaces
 from scipy.spatial.transform import Rotation as R
 
 from lsy_drone_racing.envs.randomize import (
+    CONSTANT_FORCE,
+    ConstantForce,
     build_full_track_randomization_fn,
+    randomize_drone_drag_fn,
+    randomize_drone_force_fn,
+    randomize_drone_inertia_diag_fn,
     randomize_drone_inertia_fn,
     randomize_drone_mass_fn,
+    randomize_drone_motor_fn,
     randomize_drone_pos_fn,
     randomize_drone_quat_fn,
+    randomize_drone_thrust_fn,
     randomize_gate_pos_fn,
     randomize_gate_rpy_fn,
     randomize_obstacle_pos_fn,
@@ -665,11 +672,18 @@ class RaceCoreEnv:
         ang_vel = self.sim.data.states.ang_vel.at[...].set(drones["ang_vel"])
         states = self.sim.data.states.replace(pos=pos, quat=quat, vel=vel, ang_vel=ang_vel)
         self.sim.data = self.sim.data.replace(states=states)
+        constant_force = "drone_force" in randomizations
+        if constant_force:  # Sampled on reset, applied by the dynamics disturbance in every step
+            plugin = ConstantForce(force=jp.zeros_like(states.force))
+            plugins = self.sim.data.plugins | {CONSTANT_FORCE: plugin}
+            self.sim.data = self.sim.data.replace(plugins=plugins)
         self.sim.build_default_data()
+        self.data = self.data.replace(sim_data=self.sim.data)
         # Build the reset randomizations and disturbances into the sim itself
         append_fn(self.sim.reset_pipeline, build_reset_fn(randomizations))
         self.sim.build_reset_fn()
-        if dist := self.settings.disturbances.get("dynamics"):
+        dist = self.settings.disturbances.get("dynamics")
+        if dist is not None or constant_force:
             disturbance_fn = build_dynamics_disturbance_fn(dist)
             insert_fn_before(self.sim.step_pipeline, "integration", disturbance_fn)
             self.sim.build_step_fn()
@@ -894,6 +908,20 @@ def rng_spec2fn(fn_spec: dict) -> Callable:
     return random_fn
 
 
+DRONE_RANDOMIZATIONS = (
+    "drone_pos",
+    "drone_rpy",
+    "drone_mass",
+    "drone_inertia",
+    "drone_inertia_diag",
+    "drone_thrust",
+    "drone_drag",
+    "drone_motor",
+    "drone_force",
+)
+"""Randomization targets applied in the sim reset, see `build_reset_fn`."""
+
+
 def build_reset_fn(randomizations: dict) -> Callable[[SimData, Array], SimData]:
     """Build the reset hook for the simulation."""
     randomization_fns = ()
@@ -907,6 +935,16 @@ def build_reset_fn(randomizations: dict) -> Callable[[SimData, Array], SimData]:
                 randomization_fns += (randomize_drone_mass_fn(rng),)
             case "drone_inertia":
                 randomization_fns += (randomize_drone_inertia_fn(rng),)
+            case "drone_inertia_diag":
+                randomization_fns += (randomize_drone_inertia_diag_fn(rng),)
+            case "drone_thrust":
+                randomization_fns += (randomize_drone_thrust_fn(rng),)
+            case "drone_drag":
+                randomization_fns += (randomize_drone_drag_fn(rng),)
+            case "drone_motor":
+                randomization_fns += (randomize_drone_motor_fn(rng),)
+            case "drone_force":
+                randomization_fns += (randomize_drone_force_fn(rng),)
             case "gate_pos" | "gate_rpy" | "obstacle_pos":
                 pass
             case _:
@@ -943,7 +981,7 @@ def build_track_randomization_fn(
                 randomization_fns += (randomize_gate_rpy_fn(rng),)
             case "obstacle_pos":
                 randomization_fns += (randomize_obstacle_pos_fn(rng),)
-            case "drone_pos" | "drone_rpy" | "drone_mass" | "drone_inertia":
+            case target if target in DRONE_RANDOMIZATIONS:
                 pass
             case _:
                 raise ValueError(f"Invalid target: {target}")
@@ -966,14 +1004,23 @@ def build_track_randomization_fn(
 
 
 def build_dynamics_disturbance_fn(
-    fn: Callable[[jax.random.PRNGKey, tuple[int]], jax.Array],
+    fn: Callable[[jax.random.PRNGKey, tuple[int]], jax.Array] | None,
 ) -> Callable[[SimData], SimData]:
-    """Build the dynamics disturbance function for the simulation."""
+    """Build the dynamics disturbance function for the simulation.
+
+    The disturbance force is the constant force of the episode (if randomized, see
+    `randomize_drone_force_fn`) plus a white force drawn from `fn` in every step (if given).
+    """
 
     def dynamics_disturbance(data: SimData) -> SimData:
-        key, subkey = jax.random.split(data.core.rng_key)
         states = data.states
-        states = states.replace(force=fn(subkey, states.force.shape))  # World frame
-        return data.replace(states=states, core=data.core.replace(rng_key=key))
+        force = jp.zeros_like(states.force)  # World frame
+        if CONSTANT_FORCE in data.plugins:
+            force = force + data.plugins[CONSTANT_FORCE].force
+        if fn is not None:
+            key, subkey = jax.random.split(data.core.rng_key)
+            force = force + fn(subkey, states.force.shape)
+            data = data.replace(core=data.core.replace(rng_key=key))
+        return data.replace(states=states.replace(force=force))
 
     return dynamics_disturbance

@@ -1,33 +1,39 @@
 # CI evaluation scenario (half of the race track, faster): a heavier randomized drone
 # Overlay on config/real_track_shorter.toml: only the sections below differ from it, see
 # `load_scenario`.
-# The focus is the drone, where most of the sim-to-real gap is; the track is randomized only a bit
-# more than in the race (1.5x), as gates and obstacles are measured precisely in the lab.
+# Only the drone is randomized more heavily; the track keeps the base's randomization, as gates and
+# obstacles are measured precisely in the lab.
 base = "real_track_shorter.toml"
 
-# Mass of the race drone: 43.4 g nominal, randomized by +-15 % (base: +-5 g, ~12 %). Inertia stays
-# the base's: its randomization perturbs all entries of the matrix, larger values would make it
-# asymmetric.
+# Mass of the race drone: 43.4 g nominal, randomized by +-15 % (base: +-5 g, ~12 %)
 [env.randomizations.drone_mass.kwargs]
 maxval = 0.0065
 minval = -0.0065
 
-# Command noise, normal with this standard deviation on [roll, pitch, yaw] in rad and thrust in N
-# (base: 0.001): ~0.6 deg on the attitude and ~2 % of the hover thrust, of the order of real command
-# and estimation jitter. The start position stays the base's +-10 cm, more would mostly spread the
-# lap times.
-[env.disturbances.action]
-scale = 0.01
+# Inertia: the base's randomization perturbs all nine entries of the matrix, which makes it
+# asymmetric, so it is disabled here. Instead, the principal moments vary by +-10 % (relative).
+[env.randomizations.drone_inertia.kwargs]
+maxval = [0.0, 0.0, 0.0]
+minval = [0.0, 0.0, 0.0]
 
-# Track randomization scaled 1.5x from the base (gates, gate rotations, obstacles)
-[env.randomizations.gate_pos.kwargs]
-maxval = [0.075, 0.075, 0.075]
-minval = [-0.075, -0.075, -0.075]
+[env.randomizations.drone_inertia_diag]
+fn = "uniform"
+kwargs = { minval = [-0.1, -0.1, -0.1], maxval = [0.1, 0.1, 0.1] }
 
-[env.randomizations.gate_rpy.kwargs]
-maxval = [0.045, 0.12, 0.15]
-minval = [-0.045, -0.12, -0.15]
+# Thrust per rotor speed (relative), e.g. the battery voltage dropping over a pack. The controller
+# keeps the nominal thrust curve, so the drone gets more or less thrust than commanded.
+[env.randomizations.drone_thrust]
+fn = "uniform"
+kwargs = { minval = -0.15, maxval = 0.0 }
 
-[env.randomizations.obstacle_pos.kwargs]
-maxval = [0.225, 0.225, 0.075]
-minval = [-0.225, -0.225, -0.075]
+# Aerodynamic drag per body axis (relative)
+[env.randomizations.drone_drag]
+fn = "uniform"
+kwargs = { minval = [-0.1, -0.1, -0.1], maxval = [0.1, 0.1, 0.1] }
+
+# Constant force per episode in N in the world frame (drift, wind), ~12 % of the weight sideways.
+# Vertically smaller, as mass and thrust already vary the vertical balance. The base's white
+# disturbance (dynamics) is added on top in every step.
+[env.randomizations.drone_force]
+fn = "uniform"
+kwargs = { minval = [-0.05, -0.05, -0.01], maxval = [0.05, 0.05, 0.01] }
