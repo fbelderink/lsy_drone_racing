@@ -2,7 +2,8 @@
 
 The evaluation runs in a `TrainEnv` whose episodes all start at the track's start, so it counts
 crashes, leaving the safety limits and not taking off as failures, as the training does. Its
-reset is seeded, so every evaluation flies the same randomized tracks.
+reset is seeded, so every evaluation flies the same randomized tracks. A lap is won if it finishes
+and the other drone of the world (if any) had not finished before.
 """
 
 from __future__ import annotations
@@ -36,20 +37,27 @@ class EvalResult(NamedTuple):
     finish_rate: Array
     lap_time: Array  # Mean lap time of the finished episodes (s), NaN without finishes
     mean_gates: Array  # Mean gates passed
+    win_rate: Array  # Share of won laps; the finish rate without another racing drone
 
 
-def ranking_key(finish_rate: float, mean_gates: float, lap_time: float) -> tuple[float, ...]:
-    """Key to rank evaluations: the finish rate, then the gates, then the shorter lap.
+def ranking_key(
+    finish_rate: float, mean_gates: float, lap_time: float, win_rate: float
+) -> tuple[float, ...]:
+    """Key to rank evaluations: the win rate, the finish rate, then the gates, then the shorter lap.
+
+    Without another racing drone, every finish is a win, so the win rate adds nothing.
 
     Args:
         finish_rate: Share of finished laps.
         mean_gates: Mean gates passed.
         lap_time: Mean lap time of the finished laps (s), NaN without finishes.
+        win_rate: Share of won laps.
 
     Returns:
         A tuple that compares larger for better policies.
     """
-    return finish_rate, mean_gates, -lap_time if math.isfinite(lap_time) else -math.inf
+    lap_key = -lap_time if math.isfinite(lap_time) else -math.inf
+    return win_rate, finish_rate, mean_gates, lap_key
 
 
 class _Progress(NamedTuple):
@@ -57,6 +65,7 @@ class _Progress(NamedTuple):
 
     running: Array
     finished: Array
+    won: Array
     gates: Array
     steps: Array
 
@@ -80,7 +89,7 @@ def evaluate_from_start(
         obs_stats: Observation statistics of the training.
 
     Returns:
-        The finish rate, the mean lap time and the mean number of gates passed.
+        The finish rate, the mean lap time, the mean number of gates passed and the win rate.
     """
 
     def act(policy_state: None, state: EnvState) -> tuple[Array, None]:
@@ -112,7 +121,7 @@ def evaluate_recurrent_from_start(
         opp_stats: Opponent input statistics of the training.
 
     Returns:
-        The finish rate, the mean lap time and the mean number of gates passed.
+        The finish rate, the mean lap time, the mean number of gates passed and the win rate.
     """
 
     def act(carry: tuple[Array, Array], state: EnvState) -> tuple[Array, tuple[Array, Array]]:
@@ -125,7 +134,8 @@ def evaluate_recurrent_from_start(
         return mean, carry
 
     counted = jnp.arange(env.n_agents) % len(env.trained) == 0
-    return fly_laps(env, act, zero_carry((env.n_agents,)), model, counted)
+    carry = zero_carry((env.n_agents,), ppo.arch.lstm_width)
+    return fly_laps(env, act, carry, model, counted)
 
 
 def fly_laps(
@@ -145,7 +155,7 @@ def fly_laps(
         counted: Agents that count in the result with shape (n_agents,).
 
     Returns:
-        The finish rate, the mean lap time and the mean number of gates passed.
+        The finish rate, the mean lap time, the mean number of gates passed and the win rate.
     """
 
     def step(carry: tuple, _: None) -> tuple[tuple, None]:
@@ -156,6 +166,7 @@ def fly_laps(
         progress = _Progress(
             running=progress.running & ~info.done,
             finished=progress.finished | (ends & info.finished),
+            won=progress.won | (ends & info.won),
             gates=jnp.where(ends, info.gates_passed, progress.gates),
             steps=jnp.where(ends, info.steps, progress.steps),
         )
@@ -165,6 +176,7 @@ def fly_laps(
     start = _Progress(
         running=jnp.ones(n, dtype=bool),
         finished=jnp.zeros(n, dtype=bool),
+        won=jnp.zeros(n, dtype=bool),
         gates=jnp.zeros(n, dtype=jnp.int32),
         steps=jnp.zeros(n, dtype=jnp.int32),
     )
@@ -177,5 +189,8 @@ def fly_laps(
     lap_time = jnp.where(n_finished > 0, lap_steps / jnp.maximum(n_finished, 1), jnp.nan)
     mean_gates = jnp.where(counted, progress.gates, 0).sum() / counted.sum()
     return EvalResult(
-        finish_rate=n_finished / counted.sum(), lap_time=lap_time * env.dt, mean_gates=mean_gates
+        finish_rate=n_finished / counted.sum(),
+        lap_time=lap_time * env.dt,
+        mean_gates=mean_gates,
+        win_rate=(progress.won & counted).sum() / counted.sum(),
     )

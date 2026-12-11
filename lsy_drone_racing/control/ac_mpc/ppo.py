@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
     from jax import Array
 
-    from lsy_drone_racing.control.ac_mpc.env import EnvState, TrainEnv
+    from lsy_drone_racing.control.ac_mpc.env import EnvState, StepInfo, TrainEnv
     from lsy_drone_racing.control.ac_mpc.model import ModelParams
 
 OBS_CLIP = 10.0  # Normalized observations and rewards are clipped to this magnitude
@@ -373,7 +373,7 @@ class PPO:
 
     def _step_env(
         self, state: TrainState, action: Array, active: Array
-    ) -> tuple[TrainState, Array, Array, Episodes]:
+    ) -> tuple[TrainState, Array, Array, dict[str, Array]]:
         """Step the env with sampled actions and update the return statistics.
 
         Args:
@@ -383,7 +383,7 @@ class PPO:
 
         Returns:
             The state after the step, the (scaled) rewards, 1 for agents whose episode ended, and
-            the sums over the ended episodes.
+            the sums over the ended episodes (`_episode_sums`).
         """
         env_action = denormalize_action(action, self.model)
         env_state, reward, info = self.env.step(state.env_state, env_action)
@@ -394,9 +394,33 @@ class PPO:
         reward_stats = state.reward_stats.update(discounted_return[:, None], active)
         if self.config.normalize_rewards:
             reward = reward_stats.scale(reward[:, None])[:, 0]
+        episodes = self._episode_sums(info, ended, episode_return)
+        state = state.replace(
+            env_state=env_state,
+            obs=next_obs,
+            mpc_state=next_mpc_state,
+            episode_return=episode_return * (1.0 - ended),
+            reward_stats=reward_stats,
+            discounted_return=discounted_return * (1.0 - ended),
+        )
+        return state, reward, ended, episodes
+
+    def _episode_sums(
+        self, info: StepInfo, ended: Array, episode_return: Array
+    ) -> dict[str, Array]:
+        """Sums over the episodes that ended in a step, for logging (`Episodes`).
+
+        Args:
+            info: The agents' step outcome.
+            ended: 1 for agents whose episode ended in the step, else 0.
+            episode_return: Return of each agent's episode including the step.
+
+        Returns:
+            The sums by name.
+        """
         start_ended = ended * info.from_start
         start_finished = info.finished & info.from_start
-        episodes = Episodes(
+        return Episodes(
             count=ended.sum(),
             returns=(episode_return * ended).sum(),
             crashed=info.crashed.sum(),
@@ -408,16 +432,7 @@ class PPO:
             start_finished=start_finished.sum(),
             start_gates=(info.gates_passed * start_ended).sum(),
             start_finish_steps=(info.steps * start_finished).sum(),
-        )
-        state = state.replace(
-            env_state=env_state,
-            obs=next_obs,
-            mpc_state=next_mpc_state,
-            episode_return=episode_return * (1.0 - ended),
-            reward_stats=reward_stats,
-            discounted_return=discounted_return * (1.0 - ended),
-        )
-        return state, reward, ended, episodes
+        )._asdict()
 
     def _evaluate(self, params: dict, t: Transition) -> tuple[Array, Array]:
         """Policy means and values of the recorded steps of a minibatch."""
@@ -575,7 +590,7 @@ class PPO:
         metrics = jax.tree.map(jnp.mean, metrics)
         metrics["grad_steps"] = grad_steps
         metrics["step_scale"] = step_scale  # Mean scale of the accepted steps
-        metrics |= jax.tree.map(jnp.sum, episodes._asdict())
+        metrics |= jax.tree.map(jnp.sum, episodes)
         # Scaled if rewards are normalized
         metrics["mean_reward"] = weighted_mean(transitions.reward, transitions.active)
         metrics["reward_std"] = jnp.sqrt(state.reward_stats.var[0])

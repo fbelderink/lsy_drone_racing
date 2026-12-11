@@ -1,5 +1,8 @@
 """Racing reward of the paper (Eq. 10), with extra terms for gate misses, takeoff and climbing.
 
+For races against another drone, `race_bonus` adds rewards for passing gates before the other drone
+and for outlasting it; `RewardConfig` sets them and the crash penalty.
+
 All functions work on one drone (no batch axis); use `jax.vmap` for batches.
 """
 
@@ -24,6 +27,24 @@ CLIMB_REWARD = 1.0
 # center (m) and outside the opening. Farther crossings of the infinite plane are elsewhere on the
 # track. The gate frame reaches 0.36 m from the center, so a miss is in the air next to the gate.
 MISS_RADIUS = 1.0
+# Race against another drone: penalty of a crash, and bonuses for passing a gate before the other
+# drone and for the other drone's crash
+RACE_CRASH_REWARD = -20.0
+AHEAD_REWARD = 5.0
+OPPONENT_CRASH_REWARD = 10.0
+
+
+class RewardConfig(NamedTuple):
+    """Weights of the reward terms that differ between trainings (defaults: no race bonuses)."""
+
+    crash: float = CRASH_REWARD  # Crash and idle start
+    ahead: float = 0.0  # Passing a gate that the other drone, still racing, has not passed yet
+    opponent_crash: float = 0.0  # The other drone crashes while this one keeps racing
+
+    @staticmethod
+    def race() -> RewardConfig:
+        """The rewards for races against another drone."""
+        return RewardConfig(RACE_CRASH_REWARD, AHEAD_REWARD, OPPONENT_CRASH_REWARD)
 
 
 class Events(NamedTuple):
@@ -72,7 +93,13 @@ def new_milestones(max_height: Array, height: Array) -> Array:
 
 
 def step_reward(
-    prev_pos: Array, pos: Array, target_pos: Array, ang_vel: Array, climb: Array, events: Events
+    prev_pos: Array,
+    pos: Array,
+    target_pos: Array,
+    ang_vel: Array,
+    climb: Array,
+    events: Events,
+    crash_reward: float = CRASH_REWARD,
 ) -> Array:
     """Reward of one step.
 
@@ -88,6 +115,7 @@ def step_reward(
         ang_vel: Body angular velocity after the step with shape (3,).
         climb: Number of height milestones reached for the first time in the step, a scalar.
         events: What happened in the step.
+        crash_reward: Reward of a crash or an idle start.
 
     Returns:
         The reward, a scalar.
@@ -98,4 +126,37 @@ def step_reward(
     reward = jnp.where(events.passed, GATE_REWARD, reward)
     reward = jnp.where(events.finished, FINISH_REWARD, reward)
     reward = reward + CLIMB_REWARD * climb
-    return jnp.where(events.crashed | events.idle, CRASH_REWARD, reward)
+    return jnp.where(events.crashed | events.idle, crash_reward, reward)
+
+
+def race_bonus(
+    gates_after: Array,
+    passed: Array,
+    survived: Array,
+    opp_gates_after: Array,
+    opp_racing: Array,
+    opp_crashed: Array,
+    config: RewardConfig,
+) -> Array:
+    """Bonus of one step for beating the other drone, added to `step_reward`.
+
+    Both bonuses need this drone to come through the step: no crash, gate miss or idle start. The
+    ahead bonus comes for passing a gate that the other drone has not passed yet while it is still
+    racing after the step; a gate passed by both in the same step gives no bonus. The crash bonus
+    comes when the other drone crashes (a collision that takes both out gives none). The other
+    drone missing a gate or not taking off is no crash.
+
+    Args:
+        gates_after: Gates this drone has passed after the step, a scalar.
+        passed: Whether this drone passed a gate in the step.
+        survived: Whether this drone neither crashed, missed a gate nor stayed idle in the step.
+        opp_gates_after: Gates the other drone has passed after the step, a scalar.
+        opp_racing: Whether the other drone is still racing after the step.
+        opp_crashed: Whether the other drone crashed in the step.
+        config: Reward weights.
+
+    Returns:
+        The bonus, a scalar.
+    """
+    ahead = passed & opp_racing & (opp_gates_after < gates_after)
+    return survived * (config.ahead * ahead + config.opponent_crash * opp_crashed)

@@ -22,9 +22,16 @@ side.
 
 For the opponent LSTM (`networks.OpponentLSTM`), two-drone worlds can instead draw drone 1's role at
 every reset (`opponent_mix`): self-play (the policy flies it, so both drones are agents), the
-opponent (a fixed controller), or hover (`hover.py`: it holds a point between drone 0's start and
-its next gate and is out only when hit). Drone 1's agent rows are then inactive unless the world
-plays itself, and only drone 0 counts in the step outcomes of the other worlds.
+opponent (a fixed controller), hover (`hover.py`: it holds a point between drone 0's start and its
+next gate and is out only when hit), or a trained recurrent policy (`opponents.RecurrentOpponent`).
+Drone 1's agent rows are then inactive unless the world plays itself, and only drone 0 counts in the
+step outcomes of the other worlds. Also at every reset, the two drones swap their start positions
+with probability `swap_prob`, and with probability `thrust_scale_prob` one drone's thrust command is
+scaled by a factor drawn from `THRUST_SCALE_RANGE` for the episode (a drained battery): drone 1's
+against a fixed or recurrent opponent, a random drone's in self-play, none against a hovering one.
+
+In two-drone worlds, `RewardConfig` can add bonuses for beating the other drone (`race_bonus`),
+except against a hovering one, which does not race.
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ from crazyflow.dynamics import Dynamics, load_params
 
 from lsy_drone_racing.control.ac_mpc.hover import hover_action, hover_point
 from lsy_drone_racing.control.ac_mpc.model import load_model_params
+from lsy_drone_racing.control.ac_mpc.networks import zero_carry
 from lsy_drone_racing.control.ac_mpc.observation import (
     gate_pose,
     mpc_state,
@@ -48,8 +56,10 @@ from lsy_drone_racing.control.ac_mpc.opponent_obs import opponent_input
 from lsy_drone_racing.control.ac_mpc.reward import (
     MISS_RADIUS,
     Events,
+    RewardConfig,
     new_milestones,
     plane_crossing,
+    race_bonus,
     step_reward,
 )
 from lsy_drone_racing.envs.race_core import (
@@ -60,10 +70,11 @@ from lsy_drone_racing.envs.race_core import (
 )
 
 if TYPE_CHECKING:
+    from crazyflow.sim.data import SimState
     from jax import Array
     from ml_collections import ConfigDict
 
-    from lsy_drone_racing.control.ac_mpc.opponents import Opponent
+    from lsy_drone_racing.control.ac_mpc.opponents import Opponent, RecurrentOpponent
     from lsy_drone_racing.envs.race_core import EnvData
 
 MAX_EPISODE_STEPS = 1500  # The env's limit (30 s at 50 Hz)
@@ -81,7 +92,9 @@ START_LIMIT_MARGIN = 0.2
 TAKEOFF_STEPS = 50
 TAKEOFF_HEIGHT = 0.2  # m
 # Roles of drone 1 in worlds with an opponent mix, as indices into `opponent_mix`
-SELF_PLAY, FIXED_OPPONENT, HOVER = 0, 1, 2
+SELF_PLAY, FIXED_OPPONENT, HOVER, RECURRENT_OPPONENT = 0, 1, 2, 3
+ROLE_NAMES = ("self_play", "fixed", "hover", "recurrent")
+THRUST_SCALE_RANGE = (0.8, 1.0)  # Range [low, high) of a drained battery's thrust factor
 
 
 class EnvState(NamedTuple):
@@ -96,6 +109,18 @@ class EnvState(NamedTuple):
     # Per world (n_envs,), only used with an opponent mix: role of drone 1 and its hover point
     opponent_kind: Array
     hover_target: Array  # (n_envs, 3)
+    # LSTM states of the recurrent opponent, each (n_envs, width); reset with each episode
+    opponent_carry: tuple[Array, Array]
+    thrust_scale: Array  # Factor of each drone's thrust command in this episode (n_envs, n_drones)
+
+
+class RaceOutcome(NamedTuple):
+    """What a step means for the race of each drone against the other drone of its world."""
+
+    bonus: Array  # `race_bonus`
+    won: Array  # Finished, and the other drone had not finished before
+    collided: Array  # Crashed in the same step as the other drone
+    opponent_crashed: Array  # The other, racing drone crashed and this one kept racing
 
 
 class StepInfo(NamedTuple):
@@ -108,6 +133,11 @@ class StepInfo(NamedTuple):
     idle: Array
     outside: Array  # Left the safety limits (also counted in `crashed`)
     truncated: Array
+    # Finished, and the other drone of the world (if any) had not finished before
+    won: Array
+    collided: Array  # Crashed in the same step as the other drone of the world
+    opponent_crashed: Array  # The other, racing drone crashed and the agent kept racing
+    role: Array  # Role of drone 1 of the agent's world (0 without an opponent mix)
     gates_passed: Array  # Gates passed in the episode so far (before a reset)
     steps: Array  # Steps of the episode so far (before a reset)
     from_start: Array  # Whether the episode started at the track's start (before a reset)
@@ -214,6 +244,37 @@ def outside_limits(pos: Array, low: Array, high: Array) -> Array:
     return jnp.any(pos[:2] < low[:2]) | jnp.any(pos > high)
 
 
+def swap_drones(states: SimState, last_drone_pos: Array, swap: Array) -> tuple[SimState, Array]:
+    """Swap the states of the two drones of some worlds, e.g. their start positions.
+
+    Args:
+        states: The simulator's drone states, each with leading axes (n_envs, 2).
+        last_drone_pos: The env's last drone positions with shape (n_envs, 2, 3).
+        swap: Worlds whose drones swap with shape (n_envs,).
+
+    Returns:
+        The drone states and last drone positions.
+    """
+
+    def swapped(x: Array) -> Array:
+        mask = swap.reshape(-1, *([1] * (x.ndim - 1)))
+        return jnp.where(mask, x[:, ::-1], x)
+
+    return jax.tree.map(swapped, states), swapped(last_drone_pos)
+
+
+def other_drone(x: Array) -> Array:
+    """The value of the other drone of each world, for per-drone values of two-drone worlds.
+
+    Args:
+        x: Values with shape (n_envs * 2, ...), world-major.
+
+    Returns:
+        The other drone's values with the same shape.
+    """
+    return x.reshape(-1, 2, *x.shape[1:])[:, ::-1].reshape(x.shape)
+
+
 def hover_rotor_speed(drone: str) -> float:
     """Rotor speed (RPM) of the first-principles model at which the four rotors carry the weight.
 
@@ -240,7 +301,11 @@ class TrainEnv:
         device: Literal["cpu", "gpu"] = "gpu",
         track_start_prob: float = TRACK_START_PROB,
         opponent: Opponent | None = None,
-        opponent_mix: tuple[float, float, float] | None = None,
+        opponent_mix: tuple[float, float, float, float] | None = None,
+        recurrent_opponent: RecurrentOpponent | None = None,
+        swap_prob: float = 0.0,
+        thrust_scale_prob: float = 0.0,
+        rewards: RewardConfig = RewardConfig(),  # noqa: B008, immutable
     ):
         """Build the core env from a race config.
 
@@ -254,11 +319,17 @@ class TrainEnv:
                 evaluation), the others start mid-track.
             opponent: Optional controller of some of the drones; the others are trained.
             opponent_mix: Optional shares of the worlds in which drone 1 plays itself, is flown by
-                `opponent` (which must fly drone 1 only), or hovers; two-drone configs only.
+                `opponent` (which must fly drone 1 only), hovers, or is flown by
+                `recurrent_opponent`; two-drone configs only.
+            recurrent_opponent: Optional trained recurrent policy on drone 1, for the opponent mix.
+            swap_prob: Probability that the two drones of a world swap their start positions.
+            thrust_scale_prob: Probability of a world with a drained battery (opponent mix only).
+            rewards: Weights of the reward terms; race bonuses need two drones.
 
         Raises:
             ValueError: If the control mode is not "attitude", the opponent flies drones that
-                do not exist or all drones, or the opponent mix does not fit the config.
+                do not exist or all drones, the opponent mix does not fit the config, or start
+                swaps or thrust scaling are asked for without the drones they need.
         """
         freq, sensor_range, control_mode = race_settings(config)
         if control_mode != "attitude":
@@ -272,11 +343,19 @@ class TrainEnv:
         if not self.trained:
             raise ValueError("The opponent flies all drones, none is left to train")
         self.opponent_mix = None
+        self.recurrent_opponent = recurrent_opponent
         if opponent_mix is not None:
-            self._check_opponent_mix(opponent_mix, opponent)
+            self._check_opponent_mix(opponent_mix, opponent, recurrent_opponent)
             self.opponent_mix = jnp.asarray(opponent_mix, dtype=jnp.float32)
             self.trained = (0, 1)
             self._model = load_model_params(config.sim.drone)
+        if swap_prob > 0 and self.n_drones != 2:
+            raise ValueError(f"Start swaps need two drones, the config has {self.n_drones}")
+        if thrust_scale_prob > 0 and opponent_mix is None:
+            raise ValueError("Thrust scaling needs an opponent mix")
+        self.swap_prob = swap_prob
+        self.thrust_scale_prob = thrust_scale_prob
+        self.rewards = rewards
         self.core = RaceCoreEnv(
             n_envs=n_envs,
             n_drones=self.n_drones,
@@ -311,14 +390,21 @@ class TrainEnv:
             else None
         )
 
-    def _check_opponent_mix(self, mix: tuple[float, ...], opponent: Opponent | None) -> None:
-        """Raise a ValueError if the opponent mix does not fit the config and the opponent."""
+    def _check_opponent_mix(
+        self,
+        mix: tuple[float, ...],
+        opponent: Opponent | None,
+        recurrent_opponent: RecurrentOpponent | None,
+    ) -> None:
+        """Raise a ValueError if the opponent mix does not fit the config and the opponents."""
         if self.n_drones != 2:
             raise ValueError(f"An opponent mix needs two drones, the config has {self.n_drones}")
-        if len(mix) != 3 or min(mix) < 0 or abs(sum(mix) - 1) > 1e-6:
-            raise ValueError(f"Opponent mix {mix} needs three non-negative shares summing to 1")
+        if len(mix) != len(ROLE_NAMES) or min(mix) < 0 or abs(sum(mix) - 1) > 1e-6:
+            raise ValueError(f"Opponent mix {mix} needs four non-negative shares summing to 1")
         if opponent is None and mix[FIXED_OPPONENT] > 0:
             raise ValueError("The opponent mix has fixed-opponent worlds but no opponent")
+        if recurrent_opponent is None and mix[RECURRENT_OPPONENT] > 0:
+            raise ValueError("The opponent mix has recurrent-opponent worlds but no such opponent")
         if opponent is not None and tuple(opponent.drones) != (1,):
             raise ValueError(f"With an opponent mix, the opponent flies drone 1, not {opponent}")
 
@@ -348,14 +434,17 @@ class TrainEnv:
         """Move a random share of the masked, freshly reset worlds to a start before a random gate.
 
         All drones of a world start before the same gate with the same distance, offset and speed,
-        side by side `START_SPACING` apart along the gate's y-axis.
+        side by side `START_SPACING` apart along the gate's y-axis. Then the start positions of a
+        share of the worlds are swapped, and, with an opponent mix, drone 1's role, its hover point
+        and the thrust factors are drawn.
 
         Args:
             data: The env data, with the masked worlds just reset.
             mask: Freshly reset worlds with shape (n_envs,).
 
         Returns:
-            The state of all worlds, with all agents racing.
+            The state of all worlds, with all agents racing; the recurrent opponent's LSTM states
+            are zero (`step` resets them with each new episode).
         """
         n, n_drones = self.n_envs, self.n_drones
         key, key_share, key_gate, key_start = jax.random.split(data.sim_data.core.rng_key, 4)
@@ -390,17 +479,24 @@ class TrainEnv:
             rotor_vel=rotor_vel,
         )
         last_drone_pos = put(data.last_drone_pos, pos)
+        if self.swap_prob > 0:
+            key, key_swap = jax.random.split(key)
+            swap = mask & (jax.random.uniform(key_swap, (n,)) < self.swap_prob)
+            states, last_drone_pos = swap_drones(states, last_drone_pos, swap)
         kind = jnp.zeros(n, dtype=int)
         hover_target = jnp.zeros((n, 3))
+        thrust_scale = jnp.ones((n, n_drones))
         if self.opponent_mix is not None:
-            key, key_kind, key_hover = jax.random.split(key, 3)
-            kind = jax.random.choice(key_kind, 3, (n,), p=self.opponent_mix)
+            key, key_kind, key_hover, key_scale = jax.random.split(key, 4)
+            kind = jax.random.choice(key_kind, len(ROLE_NAMES), (n,), p=self.opponent_mix)
             first_gate = jnp.where(mid_track, seq_index, 0)
             hover_target = self._hover_targets(key_hover, states.pos[:, 0], world_gates, first_gate)
             hovering = mask & (kind == HOVER)
             states, last_drone_pos = self._place_hovering(
                 states, last_drone_pos, hovering, hover_target
             )
+            thrust_scale = self._thrust_scales(key_scale, kind)
+        width = 1 if self.recurrent_opponent is None else self.recurrent_opponent.width
         core = data.sim_data.core.replace(rng_key=key)
         data = data.replace(
             sim_data=data.sim_data.replace(states=states, core=core),
@@ -415,7 +511,33 @@ class TrainEnv:
             new_episode=mask,
             opponent_kind=kind,
             hover_target=hover_target,
+            opponent_carry=zero_carry((n,), width),
+            thrust_scale=thrust_scale,
         )
+
+    def _thrust_scales(self, key: Array, kind: Array) -> Array:
+        """Thrust factors of the drones of each world for its new episode.
+
+        With probability `thrust_scale_prob`, one drone gets a factor from `THRUST_SCALE_RANGE`:
+        drone 1 if a fixed or recurrent opponent flies it, a random drone in self-play, and none if
+        drone 1 hovers. All other drones keep their full thrust.
+
+        Args:
+            key: Random key.
+            kind: Role of drone 1 of each world with shape (n_envs,).
+
+        Returns:
+            The factors with shape (n_envs, 2).
+        """
+        key_on, key_drone, key_factor = jax.random.split(key, 3)
+        n = kind.shape[0]
+        scaled = (jax.random.uniform(key_on, (n,)) < self.thrust_scale_prob) & (kind != HOVER)
+        random_drone = jax.random.randint(key_drone, (n,), 0, 2)
+        drone = jnp.where(kind == SELF_PLAY, random_drone, 1)
+        low, high = THRUST_SCALE_RANGE
+        factor = jax.random.uniform(key_factor, (n,), minval=low, maxval=high)
+        hit = scaled[:, None] & (jnp.arange(2) == drone[:, None])
+        return jnp.where(hit, factor[:, None], 1.0)
 
     def _hover_targets(
         self, key: Array, start: Array, world_gates: dict[str, Array], seq_index: Array
@@ -525,7 +647,8 @@ class TrainEnv:
         """Step all worlds, compute the rewards and reset the worlds whose agents are all done.
 
         Agents that are no longer racing get no reward and no events; their actions are ignored.
-        The opponent's drones, if any, get the opponent's actions.
+        The opponent's drones, if any, get the opponent's actions. Thrust commands are scaled by
+        the episode's thrust factors.
 
         Args:
             state: The state of all worlds.
@@ -539,8 +662,10 @@ class TrainEnv:
         racing = state.racing
         trained = jnp.array(self.trained)
         actions = jnp.zeros((n, n_drones, 4)).at[:, trained].set(action.reshape(n, -1, 4))
+        opponent_carry = state.opponent_carry
         if self.opponent_mix is not None:
-            actions = self._mixed_actions(state, actions)
+            actions, opponent_carry = self._mixed_actions(state, actions)
+            actions = actions.at[..., 3].multiply(state.thrust_scale)
         elif self.opponent is not None:
             opponent_actions = self.opponent.actions(
                 obs(data), state.new_episode, racing.reshape(n, n_drones)
@@ -584,12 +709,13 @@ class TrainEnv:
         height = after["pos"][:, 2]
         climb = jax.vmap(new_milestones)(state.max_height, height)
         max_height = jnp.maximum(state.max_height, height)
-        reward = jax.vmap(step_reward)(
-            prev_pos, after["pos"], target_pos, after["ang_vel"], climb, events
+        reward = jax.vmap(step_reward, in_axes=(0, 0, 0, 0, 0, 0, None))(
+            prev_pos, after["pos"], target_pos, after["ang_vel"], climb, events, self.rewards.crash
         )
-        reward = jnp.where(racing, reward, 0.0)
         truncated = racing & (steps >= MAX_EPISODE_STEPS)
         done = crashed | finished | missed | idle | truncated
+        race = self._race_outcome(state, events, n_before, n_after, done)
+        reward = jnp.where(racing, reward + race.bonus, 0.0)
         rows = self._agent_rows
         counted = self._counted(state.opponent_kind)
         info = StepInfo(
@@ -600,6 +726,10 @@ class TrainEnv:
             idle=(idle & counted)[rows],
             outside=(outside & counted)[rows],
             truncated=(truncated & ~(crashed | finished | missed | idle) & counted)[rows],
+            won=(race.won & counted)[rows],
+            collided=(race.collided & counted)[rows],
+            opponent_crashed=(race.opponent_crashed & counted)[rows],
+            role=jnp.repeat(state.opponent_kind, n_drones)[rows],
             gates_passed=n_after[rows],
             steps=steps[rows],
             from_start=from_start[rows],
@@ -624,18 +754,64 @@ class TrainEnv:
             new_episode=world_done,
             opponent_kind=jnp.where(world_done, reset.opponent_kind, state.opponent_kind),
             hover_target=jnp.where(world_done[:, None], reset.hover_target, state.hover_target),
+            opponent_carry=opponent_carry,
+            thrust_scale=jnp.where(world_done[:, None], reset.thrust_scale, state.thrust_scale),
         )
         return new_state, reward[rows].astype(jnp.float32), info
 
-    def _mixed_actions(self, state: EnvState, actions: Array) -> Array:
-        """Drone 1's actions by its role in each world: policy, fixed opponent or hover.
+    def _race_outcome(
+        self, state: EnvState, events: Events, n_before: Array, n_after: Array, done: Array
+    ) -> RaceOutcome:
+        """Race bonuses and outcomes of every drone against the other drone of its world.
+
+        Without a second drone, a finish is a win and there are no bonuses. A hovering drone 1
+        does not race: drone 0 gets no bonuses against it.
+
+        Args:
+            state: The state of all worlds before the step.
+            events: What happened to each drone in the step, each (n_envs * n_drones,).
+            n_before: Gates each drone had passed before the step.
+            n_after: Gates each drone has passed after the step.
+            done: Whether each drone's episode ended in the step.
+
+        Returns:
+            The outcome, each with shape (n_envs * n_drones,).
+        """
+        if self.n_drones != 2:
+            no = jnp.zeros_like(events.finished)
+            return RaceOutcome(jnp.zeros(no.shape), events.finished, no, no)
+        rival = (
+            jnp.repeat(state.opponent_kind != HOVER, 2) if self.opponent_mix is not None else True
+        )
+        opp_crashed = other_drone(events.crashed) & rival
+        survived = state.racing & ~(events.crashed | events.missed | events.idle)
+        bonus = jax.vmap(race_bonus, in_axes=(0, 0, 0, 0, 0, 0, None))(
+            n_after,
+            events.passed,
+            survived,
+            other_drone(n_after),
+            other_drone(state.racing & ~done) & rival,
+            opp_crashed,
+            self.rewards,
+        )
+        opp_finished_before = other_drone(n_before >= self.n_gates)
+        return RaceOutcome(
+            bonus=bonus,
+            won=events.finished & ~opp_finished_before,
+            collided=events.crashed & other_drone(events.crashed),
+            opponent_crashed=opp_crashed & survived,
+        )
+
+    def _mixed_actions(self, state: EnvState, actions: Array) -> tuple[Array, tuple[Array, Array]]:
+        """Drone 1's actions by its role in each world: policy, fixed or recurrent opponent, hover.
 
         Args:
             state: The state of all worlds before the step.
             actions: Actions of all drones with shape (n_envs, 2, 4), drone 1's from the policy.
 
         Returns:
-            The actions with drone 1's replaced in fixed-opponent and hovering worlds.
+            The actions with drone 1's replaced in the worlds of the other roles, and the recurrent
+            opponent's LSTM states after the step.
         """
         world_obs = obs(state.data)
         drone_1 = actions[:, 1]
@@ -648,4 +824,12 @@ class TrainEnv:
             hover_obs, state.hover_target, self._model
         )
         drone_1 = jnp.where((state.opponent_kind == HOVER)[:, None], hover, drone_1)
-        return actions.at[:, 1].set(drone_1)
+        carry = state.opponent_carry
+        if self.recurrent_opponent is not None:
+            racing = state.racing.reshape(self.n_envs, self.n_drones)
+            recurrent, carry = self.recurrent_opponent.actions(
+                world_obs, state.new_episode, racing, carry
+            )
+            is_recurrent = (state.opponent_kind == RECURRENT_OPPONENT)[:, None]
+            drone_1 = jnp.where(is_recurrent, recurrent, drone_1)
+        return actions.at[:, 1].set(drone_1), carry

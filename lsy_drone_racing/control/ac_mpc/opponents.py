@@ -10,6 +10,10 @@ per step for all worlds:
   world and drone, run in Python through `jax.experimental.io_callback`. Each step calls all
   instances one after the other, so it is slow: train with few worlds.
 
+`RecurrentOpponent` flies drone 1 with a trained recurrent policy (`ppo_recurrent.py`) against drone
+0. Its LSTM states are part of the env state, so it has its own interface; `TrainEnv` uses it as one
+of the roles of an opponent mix.
+
 Opponent drones follow the same rules as the trained drones: a crash, a gate miss, leaving the
 safety limits or not taking off ends their race. A world resets once its trained drones are all out.
 """
@@ -73,6 +77,48 @@ class JaxOpponent:
         """Actions of the opponent's drones in all worlds, see `Opponent.actions`."""
         per_drone = [jax.vmap(self.policy, in_axes=(0, None))(obs, rank) for rank in self.drones]
         return jnp.stack(per_drone, axis=1)
+
+
+@dataclass(frozen=True)
+class RecurrentOpponent:
+    """Drone 1 flown by a trained recurrent policy, which sees drone 0 through its LSTM."""
+
+    # (own obs, other drone's obs, other drone racing, LSTM state) -> (action (4,), LSTM state),
+    # see `checkpoint.load_recurrent_policy`
+    act: Callable[..., tuple[Array, tuple[Array, Array]]]
+    width: int  # Size of the LSTM state
+
+    def actions(
+        self, obs: dict[str, Array], new_episode: Array, racing: Array, carry: tuple[Array, Array]
+    ) -> tuple[Array, tuple[Array, Array]]:
+        """Actions of drone 1 in all worlds; the LSTM steps once and restarts with each episode.
+
+        Args:
+            obs: The env observation with leading axes (n_envs, 2).
+            new_episode: Worlds whose episode starts with this observation with shape (n_envs,).
+            racing: Drones still racing with shape (n_envs, 2).
+            carry: LSTM states after the last step, each with shape (n_envs, width).
+
+        Returns:
+            Actions [roll, pitch, yaw, thrust] with shape (n_envs, 4) and the new LSTM states.
+        """
+        carry = jax.tree.map(lambda x: jnp.where(new_episode[:, None], 0.0, x), carry)
+        own = jax.tree.map(lambda v: v[:, 1], obs)
+        other = jax.tree.map(lambda v: v[:, 0], obs)
+        return jax.vmap(self.act)(own, other, racing[:, 0], carry)
+
+
+def recurrent_opponent(directory: Path) -> RecurrentOpponent:
+    """Opponent on drone 1 flown by a trained recurrent policy.
+
+    Args:
+        directory: Checkpoint directory of the policy.
+
+    Returns:
+        The opponent.
+    """
+    act, carry, _ = checkpoint.load_recurrent_policy(directory)
+    return RecurrentOpponent(act, carry[0].shape[-1])
 
 
 def policy_opponent(directory: Path, drones: tuple[int, ...]) -> JaxOpponent:

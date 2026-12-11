@@ -1,7 +1,7 @@
 """Save and load trained policies: network parameters, observation statistics and settings.
 
 Recurrent policies (meta `mode` "mpc_lstm", `ppo_recurrent.py`) also store the opponent input
-statistics and the LSTM's parameters.
+statistics and the LSTM's parameters; their layer sizes are in the meta (`networks.RecurrentArch`).
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from flax import serialization
 from lsy_drone_racing.control.ac_mpc.model import denormalize_action, load_model_params
 from lsy_drone_racing.control.ac_mpc.networks import (
     OpponentLSTM,
+    RecurrentArch,
     build_actor,
     build_recurrent_actor,
     zero_carry,
@@ -135,11 +136,12 @@ def load_recurrent_policy(
     if meta["mode"] != RECURRENT_MODE:
         raise ValueError(f"{directory} holds a {meta['mode']} policy, not {RECURRENT_MODE}")
     model = load_model_params(meta["drone"])
-    _, actor_mean = build_recurrent_actor(meta["horizon"], model, meta["dt"])
+    arch = RecurrentArch.from_meta(meta)
+    _, actor_mean = build_recurrent_actor(meta["horizon"], model, meta["dt"], arch.own_width)
     params = tree["params"]
     stats = RunningStats(jnp.asarray(tree["obs_mean"]), jnp.asarray(tree["obs_var"]), 1.0)
     opp_stats = RunningStats(jnp.asarray(tree["opp_mean"]), jnp.asarray(tree["opp_var"]), 1.0)
-    lstm = OpponentLSTM()
+    lstm = OpponentLSTM(arch.lstm_width)
 
     def act(
         own_obs: dict[str, Array],
@@ -154,4 +156,4 @@ def load_recurrent_policy(
         mean = actor_mean(params["actor"], features, h, mpc_state(own_obs))
         return denormalize_action(mean, model), carry
 
-    return act, zero_carry(), meta
+    return act, zero_carry(width=arch.lstm_width), meta

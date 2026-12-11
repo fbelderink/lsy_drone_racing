@@ -5,6 +5,9 @@ Every step, the LSTM reads what the agent sees of the other drone of its world
 enters the first hidden layer of the actor and the critic. The LSTM state starts at zero with every
 episode, and the LSTM steps on the first observation before the first action.
 
+The episode sums for logging add, per role of drone 1 (`env.ROLE_NAMES`), the episodes from the
+track's start, their wins and collisions, and the other drone's crashes that the agent outlasted.
+
 Unlike `ppo.PPO`, minibatches hold whole sequences: the rollout's 250 steps of a set of agents. The
 loss replays the LSTM over each sequence from its state at the start of the rollout (no gradient
 flows into that state) and backpropagates through all its steps.
@@ -18,9 +21,10 @@ import jax
 import jax.numpy as jnp
 from flax import struct
 
+from lsy_drone_racing.control.ac_mpc.env import ROLE_NAMES
 from lsy_drone_racing.control.ac_mpc.networks import (
-    LSTM_WIDTH,
     OpponentLSTM,
+    RecurrentArch,
     RecurrentCritic,
     zero_carry,
 )
@@ -32,11 +36,11 @@ if TYPE_CHECKING:
 
     from jax import Array
 
-    from lsy_drone_racing.control.ac_mpc.env import TrainEnv
+    from lsy_drone_racing.control.ac_mpc.env import StepInfo, TrainEnv
     from lsy_drone_racing.control.ac_mpc.model import ModelParams
     from lsy_drone_racing.control.ac_mpc.ppo import PPOConfig
 
-Carry = tuple["Array", "Array"]  # LSTM cell and hidden state (c, h), each (..., LSTM_WIDTH)
+Carry = tuple["Array", "Array"]  # LSTM cell and hidden state (c, h), each (..., lstm_width)
 
 
 class RecurrentTransition(NamedTuple):
@@ -59,7 +63,7 @@ class Sequences(NamedTuple):
     """Rollout sequences of a set of agents: the steps and the LSTM states at their start."""
 
     steps: RecurrentTransition  # Leading axes (n_steps, n_agents)
-    start_carry: Carry  # Each (n_agents, LSTM_WIDTH)
+    start_carry: Carry  # Each (n_agents, lstm_width)
 
     @property
     def action(self) -> Array:
@@ -81,7 +85,7 @@ class Sequences(NamedTuple):
 class RecurrentTrainState(TrainState):
     """`TrainState` with the agents' LSTM states and the opponent input statistics."""
 
-    lstm_carry: Carry  # LSTM state after the last step, each (n_agents, LSTM_WIDTH)
+    lstm_carry: Carry  # LSTM state after the last step, each (n_agents, lstm_width)
     opp_stats: RunningStats
 
 
@@ -89,7 +93,7 @@ def reset_carry(carry: Carry, episode_start: Array) -> Carry:
     """Set the LSTM state of agents whose episode starts to zero.
 
     Args:
-        carry: LSTM state, each with shape (n, LSTM_WIDTH).
+        carry: LSTM state, each with shape (n, lstm_width).
         episode_start: Whether each agent's episode starts with shape (n,).
 
     Returns:
@@ -109,16 +113,18 @@ class RecurrentPPO(PPO):
         model: ModelParams,
         config: PPOConfig,
         groups: tuple[dict, dict] | None = None,
+        arch: RecurrentArch = RecurrentArch(),  # noqa: B008, immutable
     ):
         """Set up the networks, the optimizer and the jitted update.
 
         Args:
             env: Training environment with two drones per world.
-            actor: The actor's flax module (`networks.RecurrentCostMap`).
+            actor: The actor's flax module (`networks.RecurrentCostMap`, built with `arch`).
             actor_mean: `mean(params, obs, h, mpc_state)`, see `networks.build_recurrent_actor`.
             model: Model parameters (action limits).
             config: PPO settings; the minibatch size must be a multiple of the rollout length.
             groups: Optional parameter groups for separate learning rates (see `ppo.PPO`).
+            arch: Sizes of the LSTM and of the critic's own layer.
 
         Raises:
             ValueError: If the minibatch size is no multiple of the rollout length (or `ppo.PPO`'s
@@ -127,8 +133,9 @@ class RecurrentPPO(PPO):
         super().__init__(env, actor, actor_mean, model, config, groups)
         if config.minibatch_size % config.n_steps:
             raise ValueError(f"Minibatch size {config.minibatch_size} holds no whole sequences")
-        self._critic = RecurrentCritic()
-        self._lstm = OpponentLSTM()
+        self.arch = arch
+        self._critic = RecurrentCritic(arch.own_width)
+        self._lstm = OpponentLSTM(arch.lstm_width)
 
     def init(self, key: Array) -> RecurrentTrainState:
         """Initialize the networks and reset the env.
@@ -142,7 +149,8 @@ class RecurrentPPO(PPO):
         env_state = self.env.reset()
         obs, mpc_state = self.env.observe(env_state)
         key, actor_key, critic_key, lstm_key = jax.random.split(key, 4)
-        h = jnp.zeros(LSTM_WIDTH)
+        width = self.arch.lstm_width
+        h = jnp.zeros(width)
         params = {
             "actor": self._actor.init(actor_key, obs[0], h),
             "critic": self._critic.init(critic_key, obs[0], h),
@@ -161,7 +169,7 @@ class RecurrentPPO(PPO):
             reward_stats=RunningStats.create(1),
             discounted_return=jnp.zeros(n_agents),
             key=key,
-            lstm_carry=zero_carry((n_agents,)),
+            lstm_carry=zero_carry((n_agents,), width),
             opp_stats=RunningStats.create(N_OPP_OBS),
         )
 
@@ -172,13 +180,13 @@ class RecurrentPPO(PPO):
 
         Args:
             params: Network parameters.
-            carry: LSTM state after the previous step, each with shape (n, LSTM_WIDTH).
+            carry: LSTM state after the previous step, each with shape (n, lstm_width).
             episode_start: Whether each agent's episode starts with this step with shape (n,).
             opp_obs: Normalized opponent inputs with shape (n, N_OPP_OBS).
             opp_active: 1 where the other drone is racing, else 0, with shape (n,).
 
         Returns:
-            The new LSTM state and the masked output h with shape (n, LSTM_WIDTH).
+            The new LSTM state and the masked output h with shape (n, lstm_width).
         """
         carry, h = self._lstm.apply(params["lstm"], reset_carry(carry, episode_start), opp_obs)
         return carry, h * opp_active[:, None]
@@ -191,7 +199,7 @@ class RecurrentPPO(PPO):
         Args:
             params: Network parameters.
             obs: Normalized observations with shape (n, n_obs).
-            h: Masked LSTM outputs with shape (n, LSTM_WIDTH).
+            h: Masked LSTM outputs with shape (n, lstm_width).
             mpc_state: MPC states with shape (n, 12).
 
         Returns:
@@ -243,6 +251,19 @@ class RecurrentPPO(PPO):
         state = state.replace(obs_stats=stats, opp_stats=opp_stats, lstm_carry=carry, key=key)
         state, reward, ended, episodes = self._step_env(state, action, active)
         return state, (transition._replace(reward=reward, done=ended), episodes)
+
+    def _episode_sums(
+        self, info: StepInfo, ended: Array, episode_return: Array
+    ) -> dict[str, Array]:
+        """`ppo.PPO`'s sums, and per role of drone 1 those of the races from the track's start."""
+        sums = super()._episode_sums(info, ended, episode_return)
+        for role, name in enumerate(ROLE_NAMES):
+            in_role = info.from_start & (info.role == role)
+            sums[f"{name}_count"] = (ended * in_role).sum()
+            sums[f"{name}_won"] = (info.won & in_role).sum()
+            sums[f"{name}_collided"] = (info.collided & in_role).sum()
+            sums[f"{name}_opponent_crashed"] = (info.opponent_crashed & in_role).sum()
+        return sums
 
     def _evaluate(self, params: dict, seqs: Sequences) -> tuple[Array, Array]:
         """Replay the LSTM over the sequences; policy means and values of all their steps.

@@ -8,7 +8,9 @@ actions, `fit_output_layer` then fits the output layer to them on states the tra
 
 A recurrent policy (`ppo_recurrent.py`) with the same horizon starts from a trained AC-MPC policy
 with `recurrent_params_from`: actor, critic and exploration noise are copied, the opponent LSTM and
-its layers into the actor and critic keep their random initialization.
+its layers into the actor and critic keep their random initialization. If the recurrent policy has
+a layer for the own observation ("own"), it starts as a pass-through of the observation, so that
+the recurrent policy without an opponent still flies exactly like the trained one.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import optax
 
 from lsy_drone_racing.control.ac_mpc.model import denormalize_action
 from lsy_drone_racing.control.ac_mpc.networks import HIDDEN, TAU_DIM
+from lsy_drone_racing.control.ac_mpc.ppo import OBS_CLIP
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,6 +33,8 @@ if TYPE_CHECKING:
     from lsy_drone_racing.control.ac_mpc.env import EnvState, TrainEnv
     from lsy_drone_racing.control.ac_mpc.model import ModelParams
     from lsy_drone_racing.control.ac_mpc.ppo import RunningStats
+
+FIRST_LAYER = "Dense_0"  # Name of the MLP's first hidden layer in flax's parameter tree
 
 OUTPUT_LAYER = f"Dense_{len(HIDDEN)}"  # Name of the MLP's output layer in flax's parameter tree
 
@@ -186,14 +191,47 @@ def recurrent_params_from(saved: dict, fresh: dict) -> dict:
         fresh: Initialized recurrent parameters {"actor", "critic", "lstm", "log_std"}.
 
     Returns:
-        The fresh parameters with the trained actor and critic MLPs and log standard deviation.
+        The fresh parameters with the trained actor and critic MLPs and log standard deviation,
+        and the own layers (if any) set up by `pass_through`.
     """
     params = jax.tree.map(lambda x: x, fresh)  # Copy of the tree structure
     for net in ("actor", "critic"):
         layers = params[net]["params"]
-        layers["MLP_0"] = jax.tree.map(jnp.asarray, saved[net]["params"]["MLP_0"])
+        mlp = jax.tree.map(jnp.asarray, saved[net]["params"]["MLP_0"])
+        if "own" in layers:
+            layers["own"], first = pass_through(layers["own"], mlp[FIRST_LAYER])
+            mlp = mlp | {FIRST_LAYER: first}
+        layers["MLP_0"] = mlp
     params["log_std"] = jnp.asarray(saved["log_std"])
     return params
+
+
+def pass_through(own: dict, first: dict) -> tuple[dict, dict]:
+    """Own layer and first hidden layer that together compute the trained first layer exactly.
+
+    The first n_obs units of the own layer copy one observation each, shifted by `OBS_CLIP` so that
+    the ReLU never cuts (normalized observations are clipped to +-OBS_CLIP); the first hidden layer
+    takes the trained weights for them and subtracts the shift in its bias. The other units of the
+    own layer keep their random weights, but start with zero weights into the first hidden layer.
+
+    Args:
+        own: Fresh parameters of the own layer {"kernel" (n_obs, width), "bias" (width,)}.
+        first: Trained parameters of the first hidden layer {"kernel" (n_obs, n_hidden), "bias"}.
+
+    Returns:
+        The own layer's and the first hidden layer's parameters.
+
+    Raises:
+        ValueError: If the own layer is narrower than the observation.
+    """
+    n_obs, width = own["kernel"].shape
+    if width < n_obs:
+        raise ValueError(f"An own layer of {width} units cannot pass {n_obs} observations through")
+    kernel = own["kernel"].at[:, :n_obs].set(jnp.eye(n_obs))
+    bias = own["bias"].at[:n_obs].set(OBS_CLIP)
+    weights = jnp.zeros((width, first["kernel"].shape[1])).at[:n_obs].set(first["kernel"])
+    first_bias = first["bias"] - OBS_CLIP * first["kernel"].sum(axis=0)
+    return {"kernel": kernel, "bias": bias}, {"kernel": weights, "bias": first_bias}
 
 
 def recurrent_param_groups(params: dict) -> tuple[dict, dict]:
@@ -201,7 +239,7 @@ def recurrent_param_groups(params: dict) -> tuple[dict, dict]:
 
     For `ppo.Schedule`: no parameter belongs to the actor group, and the copied ones (actor and
     critic MLPs, log standard deviation) to the kept group, whose learning rate `kept_scale`
-    scales; the opponent LSTM and its layers into actor and critic always train.
+    scales; the opponent LSTM, its layers into actor and critic, and the own layers always train.
 
     Args:
         params: Recurrent parameters {"actor", "critic", "lstm", "log_std"}.

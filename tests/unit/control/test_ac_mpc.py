@@ -536,11 +536,12 @@ def test_schedule_interpolates_linearly() -> None:
 
 
 @pytest.mark.unit
-def test_ranking_prefers_finishes_then_gates_then_speed() -> None:
-    assert ranking_key(0.5, 10.0, 25.0) > ranking_key(0.4, 20.0, 18.0)
-    assert ranking_key(0.0, 3.0, float("nan")) > ranking_key(0.0, 2.0, float("nan"))
-    assert ranking_key(0.5, 20.0, 18.0) > ranking_key(0.5, 20.0, 19.0)
-    assert ranking_key(0.1, 5.0, 30.0) > ranking_key(0.1, 5.0, float("nan"))
+def test_ranking_prefers_wins_then_finishes_then_gates_then_speed() -> None:
+    assert ranking_key(0.5, 10.0, 25.0, 0.5) > ranking_key(0.4, 20.0, 18.0, 0.4)
+    assert ranking_key(0.0, 3.0, float("nan"), 0.0) > ranking_key(0.0, 2.0, float("nan"), 0.0)
+    assert ranking_key(0.5, 20.0, 18.0, 0.5) > ranking_key(0.5, 20.0, 19.0, 0.5)
+    assert ranking_key(0.1, 5.0, 30.0, 0.1) > ranking_key(0.1, 5.0, float("nan"), 0.1)
+    assert ranking_key(0.5, 10.0, 25.0, 0.4) > ranking_key(0.9, 20.0, 18.0, 0.3)
 
 
 # region Warm start
