@@ -18,11 +18,14 @@ from lsy_drone_racing.control.ac_mpc.env import (
     HOVER,
     RECURRENT_OPPONENT,
     SELF_PLAY,
+    STAGGER,
+    STAGGER_GATE_MARGIN,
     TAKEOFF_STEPS,
     THRUST_SCALE_RANGE,
     TrainEnv,
     other_drone,
     swap_drones,
+    true_gates_obs,
 )
 from lsy_drone_racing.control.ac_mpc.hover import (
     MIN_DISTANCE,
@@ -37,26 +40,37 @@ from lsy_drone_racing.control.ac_mpc.model import (
 )
 from lsy_drone_racing.control.ac_mpc.networks import (
     LSTM_WIDTH,
+    OPPONENT_KINDS,
     Critic,
-    OpponentLSTM,
+    OpponentNet,
     RecurrentArch,
     RecurrentCritic,
     build_actor,
     build_recurrent_actor,
-    zero_carry,
+    initial_carry,
 )
-from lsy_drone_racing.control.ac_mpc.observation import N_OBS, pass_frame
+from lsy_drone_racing.control.ac_mpc.observation import N_OBS, gate_pose, pass_frame
 from lsy_drone_racing.control.ac_mpc.opponent_obs import N_OPP_OBS, opponent_input, opponent_out
-from lsy_drone_racing.control.ac_mpc.opponents import policy_opponent, recurrent_opponent
+from lsy_drone_racing.control.ac_mpc.opponents import (
+    JaxOpponent,
+    policy_opponent,
+    recurrent_opponent,
+)
 from lsy_drone_racing.control.ac_mpc.ppo import OBS_CLIP, PPOConfig, schedule_at
 from lsy_drone_racing.control.ac_mpc.ppo_recurrent import RecurrentPPO, Sequences, reset_carry
 from lsy_drone_racing.control.ac_mpc.reward import (
     AHEAD_REWARD,
+    BEHIND_REWARD,
+    CRASH_REWARD,
+    FINISH_REWARD,
+    GATE_REWARD,
     OPPONENT_CRASH_REWARD,
+    OVERTAKE_REWARD,
     RACE_CRASH_REWARD,
     Events,
     RewardConfig,
     race_bonus,
+    race_gate_reward,
     step_reward,
 )
 from lsy_drone_racing.control.ac_mpc.warm_start import (
@@ -68,18 +82,19 @@ from lsy_drone_racing.envs.race_core import obs
 from lsy_drone_racing.utils import load_config
 
 if TYPE_CHECKING:
+    from lsy_drone_racing.control.ac_mpc.env import EnvState
     from lsy_drone_racing.control.ac_mpc.model import ModelParams
-    from lsy_drone_racing.control.ac_mpc.opponents import JaxOpponent
 
 REPO = Path(__file__).parents[3]
 CONFIG_DIR = REPO / "config"
 POLICY_DIR = REPO / "lsy_drone_racing/control/assets/ac_mpc"
 LSTM_POLICY_DIR = REPO / "lsy_drone_racing/control/assets/ac_mpc_lstm"
+INPUT64_DIR = REPO / "lsy_drone_racing/control/assets/ac_mpc_input64"
 DRONE = "cf21B_500"
 DT = 0.02
 HORIZON = 2
 N_ENVS = 2
-WIDE = RecurrentArch(lstm_width=32, own_width=64)
+WIDE = RecurrentArch("lstm", 32, 64)
 
 
 @pytest.fixture(scope="module")
@@ -92,13 +107,17 @@ def recurrent_params(
 ) -> dict:
     """Fresh recurrent parameters, as `RecurrentPPO.init` builds them."""
     actor, _ = build_recurrent_actor(HORIZON, model, DT, arch.own_width)
-    keys = jax.random.split(key, 3)
-    obs_, h = jnp.zeros(N_OBS), jnp.zeros(arch.lstm_width)
-    lstm = OpponentLSTM(arch.lstm_width)
+    keys = jax.random.split(key, 4)
+    obs_, h = jnp.zeros(N_OBS), jnp.zeros(arch.width)
+    net = OpponentNet(arch.kind, arch.width)
+    start = initial_carry(arch)
     return {
         "actor": actor.init(keys[0], obs_, h),
         "critic": RecurrentCritic(arch.own_width).init(keys[1], obs_, h),
-        "lstm": lstm.init(keys[2], zero_carry(width=arch.lstm_width), jnp.zeros(N_OPP_OBS)),
+        "opponent": {
+            "actor": net.init(keys[2], start, jnp.zeros(N_OPP_OBS)),
+            "critic": net.init(keys[3], start, jnp.zeros(N_OPP_OBS)),
+        },
         "log_std": jnp.zeros(4),
     }
 
@@ -146,30 +165,42 @@ def test_opponent_out(airborne: bool, height: float, gates: int, out: bool) -> N
 # region Networks
 
 
+def assert_flies_like(
+    model: ModelParams, params: dict, arch: RecurrentArch, saved: dict, own_width: int, seed: int
+) -> None:
+    """The recurrent policy's actions and values equal the trained policy's, with any opponent."""
+    _, mean = build_recurrent_actor(HORIZON, model, DT, arch.own_width)
+    _, old_mean = build_actor("mpc", HORIZON, model, DT, own_width)
+    rng = np.random.default_rng(seed)
+    # Includes observations at the clip bounds, where a pass-through is tightest
+    for obs_ in (
+        jnp.asarray(rng.normal(size=N_OBS), dtype=jnp.float32),
+        jnp.full(N_OBS, -OBS_CLIP),
+        jnp.full(N_OBS, OBS_CLIP),
+    ):
+        x0 = jnp.asarray(rng.normal(scale=0.3, size=12), dtype=jnp.float32)
+        expected = old_mean(saved["actor"], obs_, x0)
+        expected_value = Critic(own_width).apply(saved["critic"], obs_)
+        for h in (jnp.zeros(arch.width), jnp.asarray(rng.normal(size=arch.width), jnp.float32)):
+            np.testing.assert_allclose(
+                mean(params["actor"], obs_, h, x0), expected, rtol=1e-4, atol=1e-5
+            )
+            np.testing.assert_allclose(
+                RecurrentCritic(arch.own_width).apply(params["critic"], obs_, h),
+                expected_value,
+                rtol=1e-4,
+                atol=1e-4,
+            )
+
+
 @pytest.mark.unit
-def test_without_opponent_the_taken_over_policy_is_unchanged(model: ModelParams) -> None:
+def test_taken_over_policy_flies_unchanged_with_any_opponent(model: ModelParams) -> None:
     saved, _ = checkpoint.load(POLICY_DIR)
     params = recurrent_params_from(saved["params"], recurrent_params(model, jax.random.key(0)))
-    _, mean = build_recurrent_actor(HORIZON, model, DT)
-    _, old_mean = build_actor("mpc", HORIZON, model, DT)
-    rng = np.random.default_rng(0)
-    obs_ = jnp.asarray(rng.normal(size=N_OBS), dtype=jnp.float32)
-    x0 = jnp.asarray(rng.normal(scale=0.3, size=12), dtype=jnp.float32)
-    zero_h = jnp.zeros(LSTM_WIDTH)
-    np.testing.assert_allclose(
-        mean(params["actor"], obs_, zero_h, x0), old_mean(saved["params"]["actor"], obs_, x0)
-    )
-    np.testing.assert_allclose(
-        RecurrentCritic().apply(params["critic"], obs_, zero_h),
-        Critic().apply(saved["params"]["critic"], obs_),
-        rtol=1e-6,
-    )
+    assert_flies_like(model, params, RecurrentArch(), saved["params"], 0, seed=0)
     np.testing.assert_array_equal(params["log_std"], saved["params"]["log_std"])
-    # The new layers start random, so an opponent changes the policy from the start
-    h = jnp.full(LSTM_WIDTH, 0.5)
-    assert not np.allclose(
-        mean(params["actor"], obs_, h, x0), mean(params["actor"], obs_, zero_h, x0)
-    )
+    for net in ("actor", "critic"):
+        np.testing.assert_array_equal(params[net]["params"]["opponent"]["kernel"], 0.0)
 
 
 @pytest.mark.unit
@@ -178,29 +209,7 @@ def test_own_layer_starts_as_an_exact_copy_of_the_taken_over_policy(model: Model
     params = recurrent_params_from(
         saved["params"], recurrent_params(model, jax.random.key(0), WIDE)
     )
-    _, mean = build_recurrent_actor(HORIZON, model, DT, WIDE.own_width)
-    _, old_mean = build_actor("mpc", HORIZON, model, DT)
-    rng = np.random.default_rng(1)
-    zero_h = jnp.zeros(WIDE.lstm_width)
-    # Includes observations at the clip bounds, where the pass-through is tightest
-    for obs_ in (
-        jnp.asarray(rng.normal(size=N_OBS), dtype=jnp.float32),
-        jnp.full(N_OBS, -OBS_CLIP),
-        jnp.full(N_OBS, OBS_CLIP),
-    ):
-        x0 = jnp.asarray(rng.normal(scale=0.3, size=12), dtype=jnp.float32)
-        np.testing.assert_allclose(
-            mean(params["actor"], obs_, zero_h, x0),
-            old_mean(saved["params"]["actor"], obs_, x0),
-            rtol=1e-4,
-            atol=1e-5,
-        )
-        np.testing.assert_allclose(
-            RecurrentCritic(WIDE.own_width).apply(params["critic"], obs_, zero_h),
-            Critic().apply(saved["params"]["critic"], obs_),
-            rtol=1e-4,
-            atol=1e-4,
-        )
+    assert_flies_like(model, params, WIDE, saved["params"], 0, seed=1)
     # The own layer's extra units start random, but without effect
     own = params["actor"]["params"]["own"]
     assert own["kernel"].shape == (N_OBS, WIDE.own_width)
@@ -208,6 +217,30 @@ def test_own_layer_starts_as_an_exact_copy_of_the_taken_over_policy(model: Model
     np.testing.assert_array_equal(
         params["actor"]["params"]["MLP_0"]["Dense_0"]["kernel"][N_OBS:], 0
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", OPPONENT_KINDS)
+def test_trained_own_layer_is_copied(model: ModelParams, kind: str) -> None:
+    saved, meta = checkpoint.load(INPUT64_DIR)
+    arch = RecurrentArch(kind, 32, meta["own_width"])
+    params = recurrent_params_from(
+        saved["params"], recurrent_params(model, jax.random.key(2), arch)
+    )
+    assert_flies_like(model, params, arch, saved["params"], meta["own_width"], seed=2)
+    for net in ("actor", "critic"):
+        np.testing.assert_array_equal(
+            params[net]["params"]["own"]["kernel"], saved["params"][net]["params"]["own"]["kernel"]
+        )
+
+
+@pytest.mark.unit
+def test_trained_own_layer_needs_its_place(model: ModelParams) -> None:
+    saved, _ = checkpoint.load(INPUT64_DIR)
+    for arch in (RecurrentArch(), RecurrentArch("gru", 32, 128)):
+        fresh = recurrent_params(model, jax.random.key(3), arch)
+        with pytest.raises(ValueError, match="own layer"):
+            recurrent_params_from(saved["params"], fresh)
 
 
 @pytest.mark.unit
@@ -220,33 +253,73 @@ def test_pass_through_needs_room_for_the_observation() -> None:
 
 @pytest.mark.unit
 def test_arch_from_meta_defaults_to_the_first_lstm_policy() -> None:
-    assert RecurrentArch.from_meta({}) == RecurrentArch(LSTM_WIDTH, 0)
-    assert RecurrentArch.from_meta(WIDE.to_meta()) == WIDE
+    assert RecurrentArch.from_meta({}) == RecurrentArch("lstm", LSTM_WIDTH, 0)
+    assert RecurrentArch.from_meta({"lstm_width": 32, "own_width": 64}) == WIDE  # LSTM-32 run
+    gru = RecurrentArch("gru", 32, 64)
+    assert RecurrentArch.from_meta(gru.to_meta()) == gru
     _, meta = checkpoint.load(LSTM_POLICY_DIR)
-    assert RecurrentArch.from_meta(meta) == RecurrentArch(16, 0)
+    assert RecurrentArch.from_meta(meta) == RecurrentArch("lstm", 16, 0)
+    with pytest.raises(ValueError, match="Unknown opponent network"):
+        RecurrentArch("transformer")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", OPPONENT_KINDS)
+def test_opponent_net_steps(kind: str) -> None:
+    arch = RecurrentArch(kind, 32)
+    net = OpponentNet(kind, 32)
+    start = initial_carry(arch)
+    params = net.init(jax.random.key(4), start, jnp.zeros(N_OPP_OBS))
+    x1, x2 = jnp.ones(N_OPP_OBS), -jnp.ones(N_OPP_OBS)
+    after_x1, h = net.apply(params, start, x1)
+    assert h.shape == (32,)
+    assert jax.tree.map(jnp.shape, after_x1) == jax.tree.map(jnp.shape, start)
+    # The same input after different histories: only the recurrent networks remember
+    _, h_after_x1 = net.apply(params, after_x1, x2)
+    _, h_after_x2 = net.apply(params, net.apply(params, start, x2)[0], x2)
+    assert np.allclose(h_after_x1, h_after_x2) == (kind == "mlp")
+    batch = initial_carry(arch, (5,))
+    assert all(x.shape[0] == 5 for x in jax.tree.leaves(batch))
+
+
+@pytest.mark.unit
+def test_old_shared_lstm_goes_to_actor_and_critic() -> None:
+    tree, _ = checkpoint.load(LSTM_POLICY_DIR)
+    assert "lstm" not in tree["params"]
+    nets = tree["params"]["opponent"]
+    for a, c in zip(jax.tree.leaves(nets["actor"]), jax.tree.leaves(nets["critic"]), strict=True):
+        np.testing.assert_array_equal(a, c)
 
 
 @pytest.mark.unit
 def test_reset_carry_zeroes_only_new_episodes() -> None:
-    carry = (jnp.ones((3, LSTM_WIDTH)), 2 * jnp.ones((3, LSTM_WIDTH)))
-    c, h = reset_carry(carry, jnp.array([False, True, False]))
+    carry = {
+        "actor": (jnp.ones((3, LSTM_WIDTH)), 2 * jnp.ones((3, LSTM_WIDTH))),
+        "critic": jnp.ones((3, 0)),
+    }
+    reset = reset_carry(carry, jnp.array([False, True, False]))
+    c, h = reset["actor"]
     np.testing.assert_array_equal(c[1], 0.0)
     np.testing.assert_array_equal(h[1], 0.0)
     np.testing.assert_array_equal(c[jnp.array([0, 2])], 1.0)
     np.testing.assert_array_equal(h[jnp.array([0, 2])], 2.0)
-    assert all(np.all(x == 0) for x in zero_carry((5,)))
+    assert reset["critic"].shape == (3, 0)
 
 
 @pytest.mark.unit
-def test_param_groups_keep_only_the_taken_over_parameters(model: ModelParams) -> None:
+@pytest.mark.parametrize("own_copied", [False, True])
+def test_param_groups_keep_only_the_taken_over_parameters(
+    model: ModelParams, own_copied: bool
+) -> None:
     params = recurrent_params(model, jax.random.key(1), WIDE)
-    is_actor, is_kept = recurrent_param_groups(params)
+    is_actor, is_kept = recurrent_param_groups(params, own_copied)
     assert all(v == 0.0 for v in jax.tree.leaves(is_actor))
+    own = 1.0 if own_copied else 0.0
     for net in ("actor", "critic"):
         assert all(v == 1.0 for v in jax.tree.leaves(is_kept[net]["params"]["MLP_0"]))
         assert all(v == 0.0 for v in jax.tree.leaves(is_kept[net]["params"]["opponent"]))
-        assert all(v == 0.0 for v in jax.tree.leaves(is_kept[net]["params"]["own"]))
-    assert all(v == 0.0 for v in jax.tree.leaves(is_kept["lstm"]))
+        assert all(v == own for v in jax.tree.leaves(is_kept[net]["params"]["own"]))
+    assert all(v == 0.0 for v in jax.tree.leaves(is_kept["opponent"]))
     np.testing.assert_array_equal(is_kept["log_std"], 1.0)
 
 
@@ -254,41 +327,73 @@ def test_param_groups_keep_only_the_taken_over_parameters(model: ModelParams) ->
 
 
 @pytest.mark.unit
-def test_race_rewards_double_the_crash_penalty() -> None:
+def test_race_rewards_raise_the_crash_penalty() -> None:
     no, yes = jnp.asarray(False), jnp.asarray(True)
     pos, ang_vel, zero = jnp.zeros(3), jnp.zeros(3), jnp.asarray(0)
     config = RewardConfig.race()
-    assert config.crash == RACE_CRASH_REWARD == 2 * RewardConfig().crash
+    assert config.crash == RACE_CRASH_REWARD < RewardConfig().crash
     for events in (Events(no, no, yes, no, no), Events(no, no, no, no, yes)):  # Crash, idle
         assert step_reward(pos, pos, pos, ang_vel, zero, events, config.crash) == RACE_CRASH_REWARD
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("gates", "passed", "survived", "opp_gates", "opp_racing", "opp_crashed", "bonus"),
+    ("lead_before", "lead_after", "opp_in_race", "finished", "reward"),
     [
-        (3, True, True, 2, True, False, AHEAD_REWARD),  # First through gate 3
-        (3, True, True, 3, True, False, 0.0),  # The other drone passed it before or with it
-        (3, True, True, 2, False, False, 0.0),  # The other drone is out: no bonus for gates
-        (3, True, False, 2, True, False, 0.0),  # Passed, but crashed in the same step
-        (3, False, True, 2, False, True, OPPONENT_CRASH_REWARD),  # Outlasted the other drone
-        (3, False, False, 2, False, True, 0.0),  # Collision: both out
-        (3, True, True, 2, False, True, OPPONENT_CRASH_REWARD),  # Crash bonus, not ahead
+        (0, 1, True, False, OVERTAKE_REWARD),  # Level, then first through the gate
+        (-1, 0, True, False, BEHIND_REWARD),  # Draws level
+        (-2, -1, True, False, BEHIND_REWARD),  # Stays behind
+        (1, 2, True, False, AHEAD_REWARD),  # Stays ahead
+        (0, 0, True, False, BEHIND_REWARD),  # Both through the same gate in one step
+        (0, 1, True, True, OVERTAKE_REWARD),  # The finish follows the same rule
+        (1, 2, True, True, AHEAD_REWARD),
+        (-1, 0, False, False, GATE_REWARD),  # The other drone is out (or hovers): alone
+        (-1, 0, False, True, FINISH_REWARD),
     ],
 )
-def test_race_bonus(
-    gates: int,
-    passed: bool,
-    survived: bool,
-    opp_gates: int,
-    opp_racing: bool,
-    opp_crashed: bool,
-    bonus: float,
+def test_race_gate_reward(
+    lead_before: int, lead_after: int, opp_in_race: bool, finished: bool, reward: float
 ) -> None:
-    args = (gates, passed, survived, opp_gates, opp_racing, opp_crashed)
-    args = tuple(jnp.asarray(a) for a in args)
+    args = tuple(jnp.asarray(a) for a in (lead_before, lead_after, opp_in_race, finished))
+    assert race_gate_reward(*args, RewardConfig.race()) == reward
+
+
+@pytest.mark.unit
+def test_default_rewards_ignore_the_other_drone() -> None:
+    for lead_before, lead_after in ((0, 1), (1, 2), (-1, 0)):
+        for finished in (False, True):
+            args = (lead_before, lead_after, True, finished)
+            reward = race_gate_reward(*(jnp.asarray(a) for a in args), RewardConfig())
+            assert reward == (FINISH_REWARD if finished else GATE_REWARD)
+    assert race_bonus(jnp.asarray(True), jnp.asarray(True), RewardConfig()) == 0.0
+
+
+@pytest.mark.unit
+def test_pass_reward_replaces_the_gate_reward() -> None:
+    no, yes = jnp.asarray(False), jnp.asarray(True)
+    pos, ang_vel, zero = jnp.zeros(3), jnp.zeros(3), jnp.asarray(0)
+    passed = Events(yes, no, no, no, no)
+    finished = Events(yes, yes, no, no, no)
+    assert step_reward(pos, pos, pos, ang_vel, zero, passed) == GATE_REWARD
+    assert step_reward(pos, pos, pos, ang_vel, zero, finished) == FINISH_REWARD
+    pass_reward = jnp.asarray(OVERTAKE_REWARD)
+    for events in (passed, finished):
+        reward = step_reward(pos, pos, pos, ang_vel, zero, events, CRASH_REWARD, pass_reward)
+        assert reward == OVERTAKE_REWARD
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("survived", "opp_crashed", "bonus"),
+    [
+        (True, True, OPPONENT_CRASH_REWARD),  # Outlasted the other drone
+        (False, True, 0.0),  # Collision: both out
+        (True, False, 0.0),
+    ],
+)
+def test_race_bonus(survived: bool, opp_crashed: bool, bonus: float) -> None:
+    args = (jnp.asarray(survived), jnp.asarray(opp_crashed))
     assert race_bonus(*args, RewardConfig.race()) == bonus
-    assert race_bonus(*args, RewardConfig()) == 0.0
 
 
 # region Swaps and thrust factors
@@ -468,6 +573,56 @@ def test_fixed_opponent_flies_drone_1_in_its_worlds() -> None:
     np.testing.assert_allclose(actions[:, 1], expected, atol=1e-6)
 
 
+def constant_opponent(value: float) -> JaxOpponent:
+    """Opponent on drone 1 that always commands `value` on every input."""
+    return JaxOpponent((1,), lambda world_obs, rank: jnp.full(4, value))
+
+
+@pytest.mark.integration
+def test_each_world_flies_the_fixed_opponent_it_drew() -> None:
+    env = mixed_env((0.0, 1.0, 0.0, 0.0), opponent=(constant_opponent(1.0), constant_opponent(2.0)))
+    state = env.reset()
+    assert set(np.asarray(state.fixed_index)) <= {0, 1}
+    state = state._replace(fixed_index=jnp.array([1, 0]))
+    actions, _ = env._mixed_actions(state, jnp.zeros((N_ENVS, 2, 4)))
+    np.testing.assert_array_equal(actions[:, 1], [[2.0] * 4, [1.0] * 4])
+
+
+@pytest.mark.unit
+def test_several_opponents_need_an_opponent_mix() -> None:
+    config = load_config(CONFIG_DIR / "multi_real_track.toml")
+    opponents = (constant_opponent(1.0), constant_opponent(2.0))
+    with pytest.raises(ValueError, match="need an opponent mix"):
+        TrainEnv(config, N_ENVS, 0, "cpu", opponent=opponents)
+
+
+def distances_before_gate(state: EnvState) -> np.ndarray:
+    """Distance of each drone before its start gate's plane with shape (n_envs, 2)."""
+    agents = true_gates_obs(state.data)
+    pos = state.data.sim_data.states.pos
+    distances = np.zeros((N_ENVS, 2))
+    for world in range(N_ENVS):
+        own = jax.tree.map(lambda v: v[2 * world], agents)
+        gate_pos, rot = gate_pose(own, own["n_gates_passed"])
+        distances[world] = -np.asarray((pos[world] - gate_pos) @ rot[:, 0])
+    return distances
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("swap_prob", [0.0, 1.0])
+def test_fixed_opponent_starts_mid_track_ahead_of_drone_0(swap_prob: float) -> None:
+    opponent = constant_opponent(0.0)
+    env = mixed_env((0.0, 1.0, 0.0, 0.0), 0.0, opponent=opponent, swap_prob=swap_prob)
+    distances = distances_before_gate(env.reset())
+    lead = distances[:, 0] - distances[:, 1]
+    clipped = np.isclose(distances[:, 1], STAGGER_GATE_MARGIN, atol=1e-4)
+    assert np.all((lead >= STAGGER[0] - 1e-5) | clipped)
+    assert np.all(lead <= STAGGER[1] + 1e-5)
+    assert np.all(distances[:, 1] >= STAGGER_GATE_MARGIN - 1e-4)
+    self_play = distances_before_gate(mixed_env((1.0, 0.0, 0.0, 0.0), 0.0).reset())
+    np.testing.assert_allclose(self_play[:, 0], self_play[:, 1], atol=1e-5)
+
+
 @pytest.mark.integration
 def test_self_play_makes_both_drones_agents() -> None:
     env = mixed_env((1.0, 0.0, 0.0, 0.0))
@@ -482,7 +637,7 @@ def test_self_play_makes_both_drones_agents() -> None:
 @pytest.mark.integration
 def test_recurrent_opponent_flies_drone_1_and_restarts_its_lstm() -> None:
     opponent = recurrent_opponent(LSTM_POLICY_DIR)
-    assert opponent.width == LSTM_WIDTH
+    assert opponent.start_carry[1].shape == (LSTM_WIDTH,)
     env = mixed_env((0.0, 0.0, 0.0, 1.0), 0.0, recurrent_opponent=opponent)
     state = env.reset()
     assert (state.opponent_kind == RECURRENT_OPPONENT).all()
@@ -546,33 +701,49 @@ def test_race_outcome_rewards_beating_the_other_drone() -> None:
     state = env.reset()  # Two worlds, both self-play
     no = jnp.zeros(2 * N_ENVS, dtype=bool)
     n_gates = env.n_gates
-    # World 0: drone 0 passes gate 3 while drone 1 crashes alone (no ahead bonus: drone 1 is out).
+    # World 0: drone 0 passes gate 3 while drone 1 crashes alone.
     # World 1: drone 0 finishes after drone 1 had finished, and drone 1 is no longer racing.
     racing = jnp.array([True, True, True, False])
     passed = jnp.array([True, False, True, False])
     crashed = jnp.array([False, True, False, False])
     finished = jnp.array([False, False, True, False])
     n_before = jnp.array([2, 2, n_gates - 1, n_gates])
-    n_after = jnp.array([3, 2, n_gates, n_gates])
     events = Events(passed=passed, finished=finished, crashed=crashed, missed=no, idle=no)
-    done = crashed | finished
-    outcome = env._race_outcome(state._replace(racing=racing), events, n_before, n_after, done)
+    outcome = env._race_outcome(state._replace(racing=racing), events, n_before)
     np.testing.assert_allclose(outcome.bonus, [OPPONENT_CRASH_REWARD, 0, 0, 0])
     np.testing.assert_array_equal(outcome.won, [False, False, False, False])
     np.testing.assert_array_equal(outcome.opponent_crashed, [True, False, False, False])
     # Collision: both crash in the same step, no bonus
     both = jnp.array([True, True, False, False])
     events = Events(passed=no, finished=no, crashed=both, missed=no, idle=no)
-    outcome = env._race_outcome(state, events, n_before, n_before, both)
+    outcome = env._race_outcome(state, events, n_before)
     np.testing.assert_array_equal(outcome.collided, [True, True, False, False])
     np.testing.assert_allclose(outcome.bonus, 0.0)
     # A finish before the other drone is a win; against a hovering drone there are no bonuses
     events = Events(passed=finished, finished=finished, crashed=crashed, missed=no, idle=no)
     hover = state._replace(opponent_kind=jnp.full(N_ENVS, HOVER))
     first = jnp.array([2, 2, n_gates - 1, n_gates - 1])
-    outcome = env._race_outcome(hover, events, first, first + finished, crashed | finished)
+    outcome = env._race_outcome(hover, events, first)
     np.testing.assert_array_equal(outcome.won, [False, False, True, False])
     np.testing.assert_allclose(outcome.bonus, 0.0)
+
+
+@pytest.mark.integration
+def test_pass_rewards_follow_the_lead() -> None:
+    env = mixed_env((1.0, 0.0, 0.0, 0.0), rewards=RewardConfig.race())
+    state = env.reset()  # Two worlds, both self-play
+    no = jnp.zeros(2 * N_ENVS, dtype=bool)
+    # World 0: drone 0 takes the lead, drone 1 passes nothing. World 1: drone 1 has finished
+    # (out of the race), drone 0 passes a gate behind it.
+    n_before = jnp.array([2, 2, 4, env.n_gates])
+    n_after = jnp.array([3, 2, 5, env.n_gates])
+    racing = jnp.array([True, True, True, False])
+    events = Events(passed=n_after > n_before, finished=no, crashed=no, missed=no, idle=no)
+    rewards = env._pass_rewards(state._replace(racing=racing), events, n_before, n_after)
+    np.testing.assert_allclose(rewards[jnp.array([0, 2])], [OVERTAKE_REWARD, GATE_REWARD])
+    hover = state._replace(opponent_kind=jnp.full(N_ENVS, HOVER))
+    rewards = env._pass_rewards(hover, events, n_before, n_after)
+    np.testing.assert_allclose(rewards[0], GATE_REWARD)
 
 
 # region Recurrent PPO
@@ -580,20 +751,26 @@ def test_race_outcome_rewards_beating_the_other_drone() -> None:
 
 @pytest.fixture(scope="module")
 def ppo(model: ModelParams) -> RecurrentPPO:
+    return recurrent_ppo(model, WIDE)
+
+
+def recurrent_ppo(model: ModelParams, arch: RecurrentArch) -> RecurrentPPO:
+    fixed = policy_opponent(POLICY_DIR, (1,))
     env = mixed_env(
-        (0.5, 0.0, 0.25, 0.25),
+        (0.4, 0.2, 0.2, 0.2),
         0.5,
+        opponent=(fixed, fixed),
         recurrent_opponent=recurrent_opponent(LSTM_POLICY_DIR),
         swap_prob=0.5,
         thrust_scale_prob=0.5,
         rewards=RewardConfig.race(),
     )
-    actor, actor_mean = build_recurrent_actor(HORIZON, model, DT, WIDE.own_width)
+    actor, actor_mean = build_recurrent_actor(HORIZON, model, DT, arch.own_width)
     config = PPOConfig(n_steps=20, minibatch_size=40, n_epochs=2)
-    groups_ppo = RecurrentPPO(env, actor, actor_mean, model, config, arch=WIDE)
+    groups_ppo = RecurrentPPO(env, actor, actor_mean, model, config, arch=arch)
     params = groups_ppo.init(jax.random.key(0)).params
     groups = recurrent_param_groups(params)
-    return RecurrentPPO(env, actor, actor_mean, model, config, groups, WIDE)
+    return RecurrentPPO(env, actor, actor_mean, model, config, groups, arch)
 
 
 @pytest.mark.integration
@@ -607,7 +784,17 @@ def test_minibatches_must_hold_whole_sequences(model: ModelParams) -> None:
 
 @pytest.mark.integration
 def test_replaying_the_rollout_reproduces_its_policy(ppo: RecurrentPPO) -> None:
-    """The loss's replay of the LSTM over the sequences gives the rollout's actions and values."""
+    """The loss's replay of the opponent networks gives the rollout's actions and values."""
+    check_replay(ppo)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["mlp", "rnn", "gru"])
+def test_replay_works_for_every_opponent_net(model: ModelParams, kind: str) -> None:
+    check_replay(recurrent_ppo(model, RecurrentArch(kind, 32, 64)))
+
+
+def check_replay(ppo: RecurrentPPO) -> None:
     state = ppo.init(jax.random.key(1))
     start = state
     schedule = schedule_at(0.0, ppo.config)
@@ -652,13 +839,11 @@ def test_frozen_update_trains_only_the_new_layers(ppo: RecurrentPPO) -> None:
             ]
             assert any(changed)
     np.testing.assert_array_equal(state.params["log_std"], new_state.params["log_std"])
-    lstm_changed = [
-        not np.array_equal(a, b)
-        for a, b in zip(
-            jax.tree.leaves(state.params["lstm"]), jax.tree.leaves(new_state.params["lstm"])
+    for net in ("actor", "critic"):
+        old, new = state.params["opponent"][net], new_state.params["opponent"][net]
+        assert any(
+            not np.array_equal(a, b) for a, b in zip(jax.tree.leaves(old), jax.tree.leaves(new))
         )
-    ]
-    assert any(lstm_changed)
 
 
 # region Controller
@@ -683,9 +868,9 @@ def test_controller_flies_like_the_training_policy(
     config.env.freq = 50
 
     opp_obs, opp_racing, episode_start = ppo.env.observe_opponents(state.env_state)
-    carry, h = ppo.lstm_step(
+    carry, h = ppo.opponent_step(
         state.params,
-        zero_carry((ppo.env.n_agents,), ppo.arch.lstm_width),
+        ppo.initial_carry(ppo.env.n_agents),
         episode_start,
         opp_stats.normalize(opp_obs),
         opp_racing.astype(jnp.float32),
@@ -699,7 +884,7 @@ def test_controller_flies_like_the_training_policy(
         controller = AttitudeACMPCLSTMMulti(world_obs, {"rank": rank}, config)
         action = controller.compute_control(world_obs)
         np.testing.assert_allclose(action, expected[rank], rtol=1e-4, atol=1e-4)
-        assert not np.array_equal(controller._carry[1], 0.0)  # The LSTM stepped
+        assert not np.array_equal(controller._carry[1], 0.0)  # The opponent network stepped
 
     # A disabled opponent ([-1, -1, -1] in the simulator) is out for the rest of the episode
     controller = AttitudeACMPCLSTMMulti(world_obs, {"rank": 0}, config)

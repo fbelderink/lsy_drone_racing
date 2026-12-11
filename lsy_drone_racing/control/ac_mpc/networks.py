@@ -4,12 +4,13 @@ AC-MPC's actor is the cost map followed by the differentiable MPC; AC-MLP's acto
 normalized action directly. Both return the mean of the Gaussian exploration policy in normalized
 action space ([-1, 1] by the env's action limits).
 
-The recurrent variant for races against another drone adds an LSTM (`OpponentLSTM`) that reads the
-other drone's state every step. Its output h is added through a linear layer (one for the actor,
-one for the critic) to the first hidden layer's pre-activation of the single-drone networks, whose
-parameter names stay those of `CostMap` and `Critic`, so trained weights carry over. Optionally
-(`RecurrentArch.own_width`), the own observation first passes through a hidden layer of its own
-("own") before that first hidden layer.
+The recurrent variant for races against another drone adds an opponent network (`OpponentNet`: an
+MLP layer, or a plain RNN, GRU or LSTM cell) that reads the other drone's state every step. The
+actor and the critic each have their own. Its output h is added through a linear layer to the first
+hidden layer's pre-activation of the single-drone networks, whose parameter names stay those of
+`CostMap` and `Critic`, so trained weights carry over. Optionally (`RecurrentArch.own_width`), the
+own observation first passes through a hidden layer of its own ("own") before that first hidden
+layer.
 """
 
 from __future__ import annotations
@@ -34,9 +35,11 @@ from lsy_drone_racing.control.ac_mpc.model import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+Carry = Any  # State of an opponent network (a pytree of arrays), see `initial_carry`
+
 HIDDEN = (256, 256)
 HIDDEN_INIT = nn.initializers.orthogonal(jnp.sqrt(2.0))
-LSTM_WIDTH = 16  # Size of the opponent LSTM's hidden and cell state of checkpoints without one
+LSTM_WIDTH = 16  # Opponent network width of checkpoints that do not store one
 # Bounds of the cost map (paper, Sec. III-G, and the public AC-MPC code): Q in [Q_MIN, Q_MIN +
 # Q_RANGE], linear terms in [-P_RANGE / 2, P_RANGE / 2]. The thrust's linear term is negative and
 # scaled with the hover thrust, so that the network's initial output (sigmoid 0.5) asks for hover.
@@ -47,6 +50,8 @@ THRUST_INDEX = N_STATE + 3  # Index of the thrust command in tau = [x, u]
 TAU_DIM = N_STATE + N_INPUT
 
 Mode = Literal["mpc", "mlp"]
+OpponentKind = Literal["mlp", "rnn", "gru", "lstm"]
+OPPONENT_KINDS = ("mlp", "rnn", "gru", "lstm")
 
 
 class MLP(nn.Module):
@@ -204,73 +209,100 @@ class Critic(nn.Module):
 
 @dataclass(frozen=True)
 class RecurrentArch:
-    """Sizes of the recurrent policy's layers that differ between trained policies.
+    """Layers of the recurrent policy that differ between trained policies.
 
     Attributes:
-        lstm_width: Size of the opponent LSTM's hidden and cell state.
+        kind: Opponent network, see `OpponentNet`.
+        width: Size of the opponent network's output (and state).
         own_width: Size of the hidden layer between the own observation and the first hidden
             layer of actor and critic; 0 for none (the observation enters that layer directly).
     """
 
-    lstm_width: int = LSTM_WIDTH
+    kind: OpponentKind = "lstm"
+    width: int = LSTM_WIDTH
     own_width: int = 0
+
+    def __post_init__(self):
+        """Check the opponent network's kind.
+
+        Raises:
+            ValueError: If the kind is unknown.
+        """
+        if self.kind not in OPPONENT_KINDS:
+            raise ValueError(f"Unknown opponent network {self.kind}, use one of {OPPONENT_KINDS}")
 
     @staticmethod
     def from_meta(meta: dict[str, Any]) -> RecurrentArch:
-        """The sizes stored in a checkpoint's settings; checkpoints without them have the defaults.
+        """The layers stored in a checkpoint's settings; the first policies had an LSTM-16.
 
         Args:
             meta: The checkpoint's settings.
 
         Returns:
-            The sizes.
+            The layers.
         """
-        return RecurrentArch(meta.get("lstm_width", LSTM_WIDTH), meta.get("own_width", 0))
+        width = meta.get("opponent_width", meta.get("lstm_width", LSTM_WIDTH))
+        return RecurrentArch(meta.get("opponent_net", "lstm"), width, meta.get("own_width", 0))
 
-    def to_meta(self) -> dict[str, int]:
-        """The sizes as checkpoint settings."""
-        return {"lstm_width": self.lstm_width, "own_width": self.own_width}
+    def to_meta(self) -> dict[str, Any]:
+        """The layers as checkpoint settings."""
+        return {
+            "opponent_net": self.kind,
+            "opponent_width": self.width,
+            "own_width": self.own_width,
+        }
 
 
-class OpponentLSTM(nn.Module):
-    """LSTM cell over the other drone's state, shared by the recurrent actor and critic.
+class OpponentNet(nn.Module):
+    """Network over the other drone's state, one step at a time.
+
+    "mlp" is one ReLU layer without memory (its carry is empty); "rnn" (tanh), "gru" and "lstm"
+    are recurrent cells whose output is their hidden state.
 
     Attributes:
-        width: Size of the hidden and cell state.
+        kind: The network.
+        width: Size of the output (and of the hidden and cell state).
     """
 
+    kind: OpponentKind = "lstm"
     width: int = LSTM_WIDTH
 
     @nn.compact
-    def __call__(self, carry: tuple[Array, Array], x: Array) -> tuple[tuple[Array, Array], Array]:
-        """Advance the LSTM by one step.
+    def __call__(self, carry: Carry, x: Array) -> tuple[Carry, Array]:
+        """Advance the network by one step.
 
         Args:
-            carry: Cell and hidden state (c, h), each with shape (..., width).
+            carry: State after the previous step, see `initial_carry`.
             x: Normalized opponent input with shape (..., N_OPP_OBS).
 
         Returns:
             The new carry and the output h with shape (..., width).
         """
-        return nn.OptimizedLSTMCell(self.width)(carry, x)
+        if self.kind == "mlp":
+            return carry, nn.relu(nn.Dense(self.width, kernel_init=HIDDEN_INIT)(x))
+        cell = {"rnn": nn.SimpleCell, "gru": nn.GRUCell, "lstm": nn.OptimizedLSTMCell}[self.kind]
+        return cell(self.width)(carry, x)
 
 
-def zero_carry(batch_shape: tuple[int, ...] = (), width: int = LSTM_WIDTH) -> tuple[Array, Array]:
-    """The LSTM state at the start of an episode: cell and hidden state all zero.
+def initial_carry(arch: RecurrentArch, batch_shape: tuple[int, ...] = ()) -> Carry:
+    """The opponent network's state at the start of an episode: all zero.
 
     Args:
+        arch: The layers.
         batch_shape: Leading shape of the carry.
-        width: Size of the LSTM's state.
 
     Returns:
-        The carry (c, h), each with shape (*batch_shape, width).
+        An empty array (n, 0) for "mlp", the hidden state for "rnn" and "gru", and the cell and
+        hidden state (c, h) for "lstm", each with shape (*batch_shape, width).
     """
-    zeros = jnp.zeros((*batch_shape, width))
-    return zeros, zeros
+    if arch.kind == "mlp":
+        return jnp.zeros((*batch_shape, 0))
+    zeros = jnp.zeros((*batch_shape, arch.width))
+    return (zeros, zeros) if arch.kind == "lstm" else zeros
 
 
 def opponent_layer() -> nn.Dense:
-    """Linear layer from the LSTM output to the first hidden layer of an actor or critic."""
+    """Linear layer from the opponent network's output to the first hidden layer."""
     return nn.Dense(HIDDEN[0], use_bias=False, kernel_init=HIDDEN_INIT, name="opponent")
 
 
@@ -292,7 +324,7 @@ def own_features(obs: Array, width: int) -> Array:
 
 
 class RecurrentCostMap(nn.Module):
-    """`CostMap` whose first hidden layer also gets the opponent LSTM's output.
+    """`CostMap` whose first hidden layer also gets the opponent network's output.
 
     Attributes:
         horizon: Number of MPC stages T.
@@ -310,7 +342,7 @@ class RecurrentCostMap(nn.Module):
 
         Args:
             obs: Normalized observation with shape (n_obs,).
-            h: Masked LSTM output with shape (lstm_width,); zero without an opponent.
+            h: Masked opponent network output with shape (width,); zero without an opponent.
 
         Returns:
             Cost Hessian diagonal and linear term, each with shape (T, 16).
@@ -321,7 +353,7 @@ class RecurrentCostMap(nn.Module):
 
 
 class RecurrentCritic(nn.Module):
-    """`Critic` whose first hidden layer also gets the opponent LSTM's output.
+    """`Critic` whose first hidden layer also gets the opponent network's output.
 
     Attributes:
         own_width: Size of the own observation's layer, see `RecurrentArch`.
@@ -335,7 +367,7 @@ class RecurrentCritic(nn.Module):
 
         Args:
             obs: Normalized observation with shape (n_obs,).
-            h: Masked LSTM output with shape (lstm_width,); zero without an opponent.
+            h: Masked opponent network output with shape (width,); zero without an opponent.
 
         Returns:
             The value, a scalar.
@@ -356,9 +388,10 @@ def build_recurrent_actor(
         own_width: Size of the own observation's layer, see `RecurrentArch`.
 
     Returns:
-        The flax module (initialized with an observation and an LSTM output) and
+        The flax module (initialized with an observation and an opponent network output) and
         `mean(params, obs, h, mpc_state)`, which returns the policy mean in normalized action
-        space for one observation (n_obs,), masked LSTM output (lstm_width,) and MPC state (12,).
+        space for one observation (n_obs,), masked opponent network output (width,) and MPC
+        state (12,).
     """
     net = RecurrentCostMap(horizon=horizon, hover=hover_thrust(model), own_width=own_width)
 

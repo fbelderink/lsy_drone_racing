@@ -1,8 +1,9 @@
 """Recurrent AC-MPC policy for two-drone races (`scripts/train_ac_mpc_lstm.py`).
 
-The policy sees its own drone like `attitude_ac_mpc.py` and, through an LSTM, the other drone
-(`1 - rank`). Once the other drone has crashed or finished (`opponent_obs.opponent_out`), the LSTM's
-output is zero and the policy races as if alone. The checkpoint directory is read from the
+The policy sees its own drone like `attitude_ac_mpc.py` and, through its opponent network (an MLP
+layer, or an RNN, GRU or LSTM cell), the other drone (`1 - rank`). Once the other drone has crashed
+or finished (`opponent_obs.opponent_out`), the network's output is zero and the policy races as if
+alone. The checkpoint directory is read from the
 environment variable `AC_MPC_LSTM_CHECKPOINT`, else from `checkpoint` in
 `config/controllers/attitude_ac_mpc_lstm.toml` (relative to the repository root).
 """
@@ -61,7 +62,7 @@ class AttitudeACMPCLSTMMulti(Controller):
             raise ValueError(f"Policy trained at dt={meta['dt']}, env runs at {config.env.freq} Hz")
         self._n_gates = len(obs["gate_sequence"][self.rank])
         self._act = jax.jit(act)
-        self._carry = carry  # Zero: the LSTM steps on the first observation before the first action
+        self._carry = carry  # Zero: the network steps on the first observation before the action
         self._opponent_airborne = False
         self._opponent_out = False
         own, other = self._jax_obs(obs)
@@ -91,7 +92,7 @@ class AttitudeACMPCLSTMMulti(Controller):
     def compute_control(
         self, obs: dict[str, NDArray[np.floating]], info: dict | None = None
     ) -> NDArray[np.floating]:
-        """Compute the attitude command of this drone and advance the LSTM by one step.
+        """Compute the attitude command of this drone and advance its opponent network one step.
 
         Args:
             obs: The current observations of both drones.

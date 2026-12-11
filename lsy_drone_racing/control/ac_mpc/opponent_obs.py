@@ -1,8 +1,8 @@
 """What the policy sees of the other drone, and when that drone counts as out of the race.
 
-The opponent LSTM (`networks.OpponentLSTM`) reads one vector per step: the other drone's position
+The opponent network (`networks.OpponentNet`) reads one vector per step: the other drone's position
 relative to the own drone, its velocity, its rotation matrix and its body angular velocity. Once the
-other drone has crashed or finished, the LSTM's output is masked to zero for the rest of the
+other drone has crashed or finished, the network's output is masked to zero for the rest of the
 episode, and the policy races as if it were alone.
 """
 
@@ -21,7 +21,7 @@ WARPED_HEIGHT = -0.5
 
 
 def opponent_input(own_obs: dict[str, Array], opp_obs: dict[str, Array]) -> Array:
-    """The LSTM's input vector of one step (not normalized).
+    """The opponent network's input vector of one step (not normalized).
 
     Args:
         own_obs: The own drone's env observation (no drone axis).

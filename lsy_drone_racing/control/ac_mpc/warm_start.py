@@ -7,10 +7,11 @@ trained horizon repeat its last stage. Since that alone does not reproduce the t
 actions, `fit_output_layer` then fits the output layer to them on states the trained policy flies.
 
 A recurrent policy (`ppo_recurrent.py`) with the same horizon starts from a trained AC-MPC policy
-with `recurrent_params_from`: actor, critic and exploration noise are copied, the opponent LSTM and
-its layers into the actor and critic keep their random initialization. If the recurrent policy has
-a layer for the own observation ("own"), it starts as a pass-through of the observation, so that
-the recurrent policy without an opponent still flies exactly like the trained one.
+with `recurrent_params_from`: actor, critic and exploration noise are copied, the opponent networks
+keep their random initialization, and their layers into the actor and critic start at zero, so that
+the recurrent policy flies exactly like the trained one. If the recurrent policy has a layer for the
+own observation ("own"), it is copied from a trained policy that has one, else it starts as a
+pass-through of the observation.
 """
 
 from __future__ import annotations
@@ -188,20 +189,32 @@ def recurrent_params_from(saved: dict, fresh: dict) -> dict:
     Args:
         saved: Trained parameters {"actor", "critic", "log_std"} of an AC-MPC policy with the
             recurrent policy's horizon.
-        fresh: Initialized recurrent parameters {"actor", "critic", "lstm", "log_std"}.
+        fresh: Initialized recurrent parameters {"actor", "critic", "opponent", "log_std"}.
 
     Returns:
         The fresh parameters with the trained actor and critic MLPs and log standard deviation,
-        and the own layers (if any) set up by `pass_through`.
+        the own layers (if any) copied or set up by `pass_through`, and zero weights from the
+        opponent networks into the actor and critic.
+
+    Raises:
+        ValueError: If the trained policy has an own layer of another size, or one the recurrent
+            policy lacks.
     """
     params = jax.tree.map(lambda x: x, fresh)  # Copy of the tree structure
     for net in ("actor", "critic"):
         layers = params[net]["params"]
-        mlp = jax.tree.map(jnp.asarray, saved[net]["params"]["MLP_0"])
-        if "own" in layers:
+        trained = saved[net]["params"]
+        mlp = jax.tree.map(jnp.asarray, trained["MLP_0"])
+        if "own" in trained:
+            own = jax.tree.map(jnp.asarray, trained["own"])
+            if "own" not in layers or own["kernel"].shape != layers["own"]["kernel"].shape:
+                raise ValueError("The recurrent policy needs the trained policy's own layer")
+            layers["own"] = own
+        elif "own" in layers:
             layers["own"], first = pass_through(layers["own"], mlp[FIRST_LAYER])
             mlp = mlp | {FIRST_LAYER: first}
         layers["MLP_0"] = mlp
+        layers["opponent"] = jax.tree.map(jnp.zeros_like, layers["opponent"])
     params["log_std"] = jnp.asarray(saved["log_std"])
     return params
 
@@ -234,23 +247,28 @@ def pass_through(own: dict, first: dict) -> tuple[dict, dict]:
     return {"kernel": kernel, "bias": bias}, {"kernel": weights, "bias": first_bias}
 
 
-def recurrent_param_groups(params: dict) -> tuple[dict, dict]:
+def recurrent_param_groups(params: dict, own_copied: bool = False) -> tuple[dict, dict]:
     """Parameter groups that hold the parameters taken over from a trained policy fixed.
 
     For `ppo.Schedule`: no parameter belongs to the actor group, and the copied ones (actor and
-    critic MLPs, log standard deviation) to the kept group, whose learning rate `kept_scale`
-    scales; the opponent LSTM, its layers into actor and critic, and the own layers always train.
+    critic MLPs, log standard deviation, and the own layers if copied) to the kept group, whose
+    learning rate `kept_scale` scales; the opponent networks, their layers into actor and critic,
+    and own layers set up as a pass-through always train.
 
     Args:
-        params: Recurrent parameters {"actor", "critic", "lstm", "log_std"}.
+        params: Recurrent parameters {"actor", "critic", "opponent", "log_std"}.
+        own_copied: Whether the own layers were copied from the trained policy.
 
     Returns:
         Trees with the structure of params: all 0.0, and 1.0 for the copied parameters.
     """
     is_actor = jax.tree.map(lambda _: 0.0, params)
     is_kept = jax.tree.map(lambda _: 0.0, params)
+    kept = ("MLP_0", "own") if own_copied else ("MLP_0",)
     for net in ("actor", "critic"):
         layers = is_kept[net]["params"]
-        layers["MLP_0"] = jax.tree.map(lambda _: 1.0, layers["MLP_0"])
+        for name in kept:
+            if name in layers:
+                layers[name] = jax.tree.map(lambda _: 1.0, layers[name])
     is_kept["log_std"] = jnp.ones_like(params["log_std"])
     return is_actor, is_kept

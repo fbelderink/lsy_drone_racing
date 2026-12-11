@@ -11,8 +11,8 @@ per step for all worlds:
   instances one after the other, so it is slow: train with few worlds.
 
 `RecurrentOpponent` flies drone 1 with a trained recurrent policy (`ppo_recurrent.py`) against drone
-0. Its LSTM states are part of the env state, so it has its own interface; `TrainEnv` uses it as one
-of the roles of an opponent mix.
+0. Its network states are part of the env state, so it has its own interface; `TrainEnv` uses it as
+one of the roles of an opponent mix.
 
 Opponent drones follow the same rules as the trained drones: a crash, a gate miss, leaving the
 safety limits or not taking off ends their race. A world resets once its trained drones are all out.
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from lsy_drone_racing.control import Controller
+    from lsy_drone_racing.control.ac_mpc.networks import Carry
 
 logger = logging.getLogger(__name__)
 CONTROL_DIR = Path(__file__).parents[1]
@@ -81,26 +82,26 @@ class JaxOpponent:
 
 @dataclass(frozen=True)
 class RecurrentOpponent:
-    """Drone 1 flown by a trained recurrent policy, which sees drone 0 through its LSTM."""
+    """Drone 1 flown by a trained recurrent policy, which sees drone 0 through its network."""
 
-    # (own obs, other drone's obs, other drone racing, LSTM state) -> (action (4,), LSTM state),
+    # (own obs, other drone's obs, other drone racing, network state) -> (action (4,), state),
     # see `checkpoint.load_recurrent_policy`
-    act: Callable[..., tuple[Array, tuple[Array, Array]]]
-    width: int  # Size of the LSTM state
+    act: Callable[..., tuple[Array, Carry]]
+    start_carry: Carry  # Its opponent network's state at the start of an episode (no world axis)
 
     def actions(
-        self, obs: dict[str, Array], new_episode: Array, racing: Array, carry: tuple[Array, Array]
-    ) -> tuple[Array, tuple[Array, Array]]:
-        """Actions of drone 1 in all worlds; the LSTM steps once and restarts with each episode.
+        self, obs: dict[str, Array], new_episode: Array, racing: Array, carry: Carry
+    ) -> tuple[Array, Carry]:
+        """Actions of drone 1 in all worlds; the network steps once and restarts with episodes.
 
         Args:
             obs: The env observation with leading axes (n_envs, 2).
             new_episode: Worlds whose episode starts with this observation with shape (n_envs,).
             racing: Drones still racing with shape (n_envs, 2).
-            carry: LSTM states after the last step, each with shape (n_envs, width).
+            carry: Network states after the last step, with a leading axis n_envs.
 
         Returns:
-            Actions [roll, pitch, yaw, thrust] with shape (n_envs, 4) and the new LSTM states.
+            Actions [roll, pitch, yaw, thrust] with shape (n_envs, 4) and the new network states.
         """
         carry = jax.tree.map(lambda x: jnp.where(new_episode[:, None], 0.0, x), carry)
         own = jax.tree.map(lambda v: v[:, 1], obs)
@@ -118,7 +119,7 @@ def recurrent_opponent(directory: Path) -> RecurrentOpponent:
         The opponent.
     """
     act, carry, _ = checkpoint.load_recurrent_policy(directory)
-    return RecurrentOpponent(act, carry[0].shape[-1])
+    return RecurrentOpponent(act, carry)
 
 
 def policy_opponent(directory: Path, drones: tuple[int, ...]) -> JaxOpponent:

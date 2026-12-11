@@ -16,7 +16,6 @@ import jax.numpy as jnp
 
 from lsy_drone_racing.control.ac_mpc.env import MAX_EPISODE_STEPS
 from lsy_drone_racing.control.ac_mpc.model import denormalize_action
-from lsy_drone_racing.control.ac_mpc.networks import zero_carry
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -28,7 +27,7 @@ if TYPE_CHECKING:
     from lsy_drone_racing.control.ac_mpc.ppo import RunningStats
     from lsy_drone_racing.control.ac_mpc.ppo_recurrent import RecurrentPPO
 
-PolicyState = Any  # A policy's state between steps (a pytree), e.g. LSTM states
+PolicyState = Any  # A policy's state between steps (a pytree), e.g. opponent network states
 
 
 class EvalResult(NamedTuple):
@@ -114,7 +113,7 @@ def evaluate_recurrent_from_start(
 
     Args:
         env: Evaluation env with `track_start_prob` = 1 and two drones per world.
-        ppo: The recurrent PPO, for its LSTM step and policy.
+        ppo: The recurrent PPO, for its opponent network step and policy.
         model: Model parameters (action limits).
         params: Network parameters.
         obs_stats: Observation statistics of the training.
@@ -124,18 +123,17 @@ def evaluate_recurrent_from_start(
         The finish rate, the mean lap time, the mean number of gates passed and the win rate.
     """
 
-    def act(carry: tuple[Array, Array], state: EnvState) -> tuple[Array, tuple[Array, Array]]:
+    def act(carry: dict, state: EnvState) -> tuple[Array, dict]:
         obs, mpc_state = env.observe(state)
         opp_obs, opp_racing, episode_start = env.observe_opponents(state)
         opp_obs = opp_stats.normalize(opp_obs)
         opp_active = opp_racing.astype(jnp.float32)
-        carry, h = ppo.lstm_step(params, carry, episode_start, opp_obs, opp_active)
+        carry, h = ppo.opponent_step(params, carry, episode_start, opp_obs, opp_active)
         mean, _ = ppo.recurrent_policy(params, obs_stats.normalize(obs), h, mpc_state)
         return mean, carry
 
     counted = jnp.arange(env.n_agents) % len(env.trained) == 0
-    carry = zero_carry((env.n_agents,), ppo.arch.lstm_width)
-    return fly_laps(env, act, carry, model, counted)
+    return fly_laps(env, act, ppo.initial_carry(env.n_agents), model, counted)
 
 
 def fly_laps(
@@ -150,7 +148,7 @@ def fly_laps(
     Args:
         env: Evaluation env with `track_start_prob` = 1.
         act: `act(policy_state, env_state) -> (normalized actions (n_agents, 4), policy_state)`.
-        policy_state: Initial state of the policy (e.g. LSTM states), or None.
+        policy_state: Initial state of the policy (e.g. opponent network states), or None.
         model: Model parameters (action limits).
         counted: Agents that count in the result with shape (n_agents,).
 
