@@ -40,6 +40,13 @@ MULTI_AGENT_VARIANTS |= {
     for combine in ("mean", "max", "cvar")
 }
 
+# Ablations: the passive hypothesis alone (the closest to `pd` and `rl`), and without blocking
+MULTI_AGENT_VARIANTS |= {
+    "ma_passive": {**C1, "hypotheses": ["passive"]},
+    "ma_h2_mean": {**C1, "hypotheses": ["mppi", "passive"]},
+    "ma_h2_max": {**C1, "hypotheses": ["mppi", "passive"], "combine": "max"},
+}
+
 # The tuned racer: constant-velocity prediction of the other drone; with the opponent's MPPI
 # (`ma_c1`) the ego expects the slower sparring drones to pull away and runs into them
 MULTI_AGENT_VARIANTS["ma"] = MULTI_AGENT_VARIANTS["ma_cv"]
