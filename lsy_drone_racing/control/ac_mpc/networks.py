@@ -130,7 +130,12 @@ class CostMap(nn.Module):
 
 
 def build_actor(
-    mode: Mode, horizon: int, model: ModelParams, dt: float, own_width: int = 0
+    mode: Mode,
+    horizon: int,
+    model: ModelParams,
+    dt: float,
+    own_width: int = 0,
+    thrust_cap: float | None = None,
 ) -> tuple[nn.Module, Callable[[dict, Array, Array], Array]]:
     """Build the actor network and its mean function.
 
@@ -140,23 +145,32 @@ def build_actor(
         model: Model parameters (dynamics and action limits).
         dt: MPC step length in s.
         own_width: Size of the cost map's layer before its MLP ("mpc" only; 0 for none).
+        thrust_cap: Fraction of the thrust limit that bounds the MPC's first input ("mpc" only;
+            None for no bound), for a drone that cannot reach the full thrust.
 
     Returns:
         The flax module (initialized with an observation) and `mean(params, obs, mpc_state)`,
         which returns the policy mean in normalized action space for one observation (n_obs,)
         and MPC state (12,).
+
+    Raises:
+        ValueError: For an unknown mode, or an AC-MLP actor with an own layer or a thrust cap.
     """
     if mode == "mpc":
         net = CostMap(horizon=horizon, hover=hover_thrust(model), own_width=own_width)
+        cap = None if thrust_cap is None else thrust_cap * float(model.action_high[3])
 
         def mean(params: dict, obs: Array, mpc_state: Array) -> Array:
             cost_diag, cost_lin = net.apply(params, obs)
-            return normalize_action(solve(mpc_state, cost_diag, cost_lin, model, dt), model)
+            u = solve(mpc_state, cost_diag, cost_lin, model, dt, cap)
+            return normalize_action(u, model)
 
         return net, mean
     if mode == "mlp":
         if own_width:
             raise ValueError("AC-MLP has no layer before its MLP")
+        if thrust_cap is not None:
+            raise ValueError("AC-MLP has no MPC to bound the thrust in")
         net = MLP(N_INPUT, out_scale=0.01)
 
         def mean(params: dict, obs: Array, mpc_state: Array) -> Array:

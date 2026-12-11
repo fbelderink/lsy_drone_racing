@@ -23,6 +23,13 @@ MLP) first learns to imitate a trained AC-MPC policy (`imitation.py`, `--imitate
 most `--imitate_minutes`), and then all its parameters train with PPO at the full learning rate.
 The imitated policy is saved to `--out/imitated` and evaluated before the first update.
 
+`--thrust_cap k` trains a drone with less maximal thrust: its thrust commands are clipped at k times
+the limit, and the MPC's first input is bounded there (`ilqr.solve`). The cap is stored in the
+checkpoint, and `checkpoint.load_policy` applies it, e.g. to slow opponents fine-tuned from T2:
+    XLA_PYTHON_CLIENT_PREALLOCATE=false pixi run -e gpu python scripts/train_ac_mpc.py \
+        --out ~/ac_mpc_runs/slow/cap0.8 --init_from lsy_drone_racing/control/assets/ac_mpc \
+        --thrust_cap 0.8 --hours 1
+
 With a multi-drone config (e.g. `multi_real_track.toml`), every world flies all its drones. An
 opponent can fly some of them (`--opponent_drones`, default drone 1) and the policy the others:
 `--opponent_policy <checkpoint dir>` (a trained policy, fast) or `--opponent_controller <file>`
@@ -214,6 +221,7 @@ def main(
     imitate_from: str | None = None,
     imitate: imitation.ImitationMode = "front",
     imitate_minutes: float = 20.0,
+    thrust_cap: float | None = None,
 ):
     """Train a policy until the time budget is used up.
 
@@ -246,6 +254,8 @@ def main(
         imitate: "full" (all layers start random) or "front" (only the layers up to the first
             hidden layer start random, the later ones are copied), see `imitation.py`.
         imitate_minutes: Time budget of the imitation.
+        thrust_cap: Fraction of the thrust limit at which the trained drones' thrust is clipped
+            (a drone with less maximal thrust); the AC-MPC's MPC also bounds its thrust there.
 
     Raises:
         ValueError: If a warm start and an imitation are both asked for, or the policy to start
@@ -298,11 +308,11 @@ def main(
         policy=opponent_policy,
         drones=opponent_drones,
     )
-    env = TrainEnv(cfg, n_envs, seed, device, opponent=opponent(n_envs))
-    actor, actor_mean = build_actor(mode, horizon, model, dt, own_width)
+    env = TrainEnv(cfg, n_envs, seed, device, opponent=opponent(n_envs), thrust_cap=thrust_cap)
+    actor, actor_mean = build_actor(mode, horizon, model, dt, own_width, thrust_cap)
     groups = None
     if warm is not None:
-        old_mean = build_actor(mode, warm_meta["horizon"], model, dt)[1]
+        old_mean = build_actor(mode, warm_meta["horizon"], model, dt, thrust_cap=thrust_cap)[1]
         obs_stats = RunningStats(
             jnp.asarray(warm["obs_mean"]), jnp.asarray(warm["obs_var"]), jnp.asarray(FROZEN_COUNT)
         )
@@ -335,6 +345,7 @@ def main(
         "own_width": own_width,
         "imitate_from": imitate_from,
         "imitate": imitate if imitate_from is not None else None,
+        "thrust_cap": thrust_cap,
     }
 
     eval_env = TrainEnv(
@@ -344,6 +355,7 @@ def main(
         device,
         track_start_prob=1.0,
         opponent=opponent(eval_worlds),
+        thrust_cap=thrust_cap,
     )
     evaluate = jax.jit(
         partial(evaluate_from_start, eval_env, lambda p, o, m: ppo.policy(p, o, m)[0], model)

@@ -306,6 +306,7 @@ class TrainEnv:
         swap_prob: float = 0.0,
         thrust_scale_prob: float = 0.0,
         rewards: RewardConfig = RewardConfig(),  # noqa: B008, immutable
+        thrust_cap: float | None = None,
     ):
         """Build the core env from a race config.
 
@@ -325,6 +326,8 @@ class TrainEnv:
             swap_prob: Probability that the two drones of a world swap their start positions.
             thrust_scale_prob: Probability of a world with a drained battery (opponent mix only).
             rewards: Weights of the reward terms; race bonuses need two drones.
+            thrust_cap: Optional fraction of the thrust limit at which the trained drones' thrust
+                commands are clipped in every world (a drone with less maximal thrust).
 
         Raises:
             ValueError: If the control mode is not "attitude", the opponent flies drones that
@@ -356,6 +359,8 @@ class TrainEnv:
         self.swap_prob = swap_prob
         self.thrust_scale_prob = thrust_scale_prob
         self.rewards = rewards
+        self.thrust_cap = thrust_cap
+        self._thrust_limit = float(load_model_params(config.sim.drone).action_high[3])
         self.core = RaceCoreEnv(
             n_envs=n_envs,
             n_drones=self.n_drones,
@@ -647,8 +652,9 @@ class TrainEnv:
         """Step all worlds, compute the rewards and reset the worlds whose agents are all done.
 
         Agents that are no longer racing get no reward and no events; their actions are ignored.
-        The opponent's drones, if any, get the opponent's actions. Thrust commands are scaled by
-        the episode's thrust factors.
+        The opponent's drones, if any, get the opponent's actions. The trained drones' thrust
+        commands are clipped at `thrust_cap`, if set, and all thrust commands are scaled by the
+        episode's thrust factors.
 
         Args:
             state: The state of all worlds.
@@ -662,6 +668,8 @@ class TrainEnv:
         racing = state.racing
         trained = jnp.array(self.trained)
         actions = jnp.zeros((n, n_drones, 4)).at[:, trained].set(action.reshape(n, -1, 4))
+        if self.thrust_cap is not None:
+            actions = actions.at[:, trained, 3].min(self.thrust_cap * self._thrust_limit)
         opponent_carry = state.opponent_carry
         if self.opponent_mix is not None:
             actions, opponent_carry = self._mixed_actions(state, actions)

@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import serialization
 
-from lsy_drone_racing.control.ac_mpc.model import denormalize_action, load_model_params
+from lsy_drone_racing.control.ac_mpc.model import cap_thrust, denormalize_action, load_model_params
 from lsy_drone_racing.control.ac_mpc.networks import (
     OpponentLSTM,
     RecurrentArch,
@@ -99,18 +99,23 @@ def load_policy(directory: Path) -> tuple[Callable[[dict[str, Array]], Array], d
     Returns:
         `act(drone_obs)`, which maps one drone's observation (no drone axis) to the action
         [roll, pitch, yaw, thrust] clipped to the action limits, and the checkpoint's settings.
+        A policy trained with a thrust cap (meta `thrust_cap`) keeps it: its MPC bounds the
+        thrust, and the action's thrust is clipped at the cap.
     """
     tree, meta = load(directory)
     model = load_model_params(meta["drone"])
     own_width = meta.get("own_width", 0)
-    _, actor_mean = build_actor(meta["mode"], meta["horizon"], model, meta["dt"], own_width)
+    thrust_cap = meta.get("thrust_cap")
+    _, actor_mean = build_actor(
+        meta["mode"], meta["horizon"], model, meta["dt"], own_width, thrust_cap
+    )
     actor_params = tree["params"]["actor"]
     stats = RunningStats(jnp.asarray(tree["obs_mean"]), jnp.asarray(tree["obs_var"]), 1.0)
 
     def act(drone_obs: dict[str, Array]) -> Array:
         features = stats.normalize(policy_observation(drone_obs))
         mean = actor_mean(actor_params, features, mpc_state(drone_obs))
-        return denormalize_action(mean, model)
+        return cap_thrust(denormalize_action(mean, model), model, thrust_cap)
 
     return act, meta
 

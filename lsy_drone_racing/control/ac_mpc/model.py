@@ -152,3 +152,20 @@ def denormalize_action(a: Array, params: ModelParams) -> Array:
     center = 0.5 * (params.action_high + params.action_low)
     half_range = 0.5 * (params.action_high - params.action_low)
     return center + half_range * jnp.clip(a, -1.0, 1.0)
+
+
+def cap_thrust(u: Array, params: ModelParams, thrust_cap: float | None) -> Array:
+    """Clip the thrust command of an action at a fraction of its upper limit.
+
+    Args:
+        u: Action [roll, pitch, yaw, thrust] with shape (..., 4).
+        params: Model parameters with the action limits.
+        thrust_cap: Fraction of the thrust limit, e.g. 0.8 for a drone with 80 % of the maximal
+            thrust; None leaves the action unchanged.
+
+    Returns:
+        The action with shape (..., 4).
+    """
+    if thrust_cap is None:
+        return u
+    return u.at[..., 3].min(thrust_cap * params.action_high[3])

@@ -11,6 +11,11 @@ hover rollout and solves the resulting LQR problem exactly (Riccati recursion), 
 search. Only the first input is applied, and since x_0 is fixed it is u_0 = u_nom_0 + k_0. The
 action is a closed-form function of the cost, so `jax.grad` through `solve` gives the exact
 gradient of the applied action with respect to the cost.
+
+Optionally, the first input's thrust is bounded from above (`thrust_cap`): if the unconstrained
+thrust exceeds the bound, the thrust is fixed at it and roll, pitch and yaw minimize the first
+stage's quadratic model (its cost plus the cost-to-go of the later stages) for that thrust. This
+is the exact solution of the bounded first-stage problem; the later stages stay unconstrained.
 """
 
 from __future__ import annotations
@@ -77,7 +82,7 @@ def rollout(x0: Array, us: Array, params: ModelParams, dt: float) -> Array:
     return xs
 
 
-def lqr_gains(F: Array, cost_diag: Array, cost_grad: Array) -> tuple[Array, Array]:
+def lqr_gains(F: Array, cost_diag: Array, cost_grad: Array) -> tuple[Array, Array, Array, Array]:
     """Riccati recursion of the LQR problem in the deviations from the nominal trajectory.
 
     Args:
@@ -87,7 +92,9 @@ def lqr_gains(F: Array, cost_diag: Array, cost_grad: Array) -> tuple[Array, Arra
         cost_grad: Stage cost gradients at the nominal trajectory with shape (T, 16).
 
     Returns:
-        Feedforward terms k with shape (T, 4) and feedback gains K with shape (T, 4, 12).
+        Feedforward terms k with shape (T, 4), feedback gains K with shape (T, 4, 12), and the
+        input Hessians Q_uu with shape (T, 4, 4) and gradients q_u with shape (T, 4) of each
+        stage's quadratic model (stage cost plus cost-to-go).
     """
     n = N_STATE
     F = F.at[-1].set(0.0)  # x_T is not part of the problem
@@ -105,14 +112,44 @@ def lqr_gains(F: Array, cost_diag: Array, cost_grad: Array) -> tuple[Array, Arra
         V = Q_xx + Q_xu @ K + K.T @ Q_ux + K.T @ Q_uu @ K
         V = 0.5 * (V + V.T)
         v = q_x + Q_xu @ k + K.T @ q_u + K.T @ Q_uu @ k
-        return (V, v), (k, K)
+        return (V, v), (k, K, Q_uu, q_u)
 
     init = (jnp.zeros((n, n)), jnp.zeros(n))
-    _, (k, K) = jax.lax.scan(backward, init, (F, cost_diag, cost_grad), reverse=True)
-    return k, K
+    _, (k, K, Q_uu, q_u) = jax.lax.scan(backward, init, (F, cost_diag, cost_grad), reverse=True)
+    return k, K, Q_uu, q_u
 
 
-def solve(x0: Array, cost_diag: Array, cost_lin: Array, params: ModelParams, dt: float) -> Array:
+def capped_step(du: Array, u_nom: Array, Q_uu: Array, q_u: Array, thrust_cap: float) -> Array:
+    """Input step of one stage with the thrust bounded from above.
+
+    Minimizes 1/2 du' Q_uu du + q_u' du subject to u_nom[3] + du[3] <= thrust_cap. With Q_uu
+    positive definite, the bound is either inactive (the unconstrained step du) or the thrust lies
+    on it and the other inputs minimize the quadratic for that thrust step.
+
+    Args:
+        du: Unconstrained step -Q_uu^-1 q_u with shape (4,).
+        u_nom: Nominal input with shape (4,).
+        Q_uu: Input Hessian of the stage's quadratic model with shape (4, 4).
+        q_u: Input gradient of the stage's quadratic model with shape (4,).
+        thrust_cap: Upper bound of the thrust command in N, above the nominal thrust.
+
+    Returns:
+        The bounded step with shape (4,).
+    """
+    thrust_step = thrust_cap - u_nom[3]
+    angles_step = -jnp.linalg.solve(Q_uu[:3, :3], q_u[:3] + Q_uu[:3, 3] * thrust_step)
+    capped = jnp.append(angles_step, thrust_step)
+    return jnp.where(u_nom[3] + du[3] > thrust_cap, capped, du)
+
+
+def solve(
+    x0: Array,
+    cost_diag: Array,
+    cost_lin: Array,
+    params: ModelParams,
+    dt: float,
+    thrust_cap: float | None = None,
+) -> Array:
     """First input of one iLQR iteration from a hover rollout.
 
     Args:
@@ -121,9 +158,11 @@ def solve(x0: Array, cost_diag: Array, cost_lin: Array, params: ModelParams, dt:
         cost_lin: Linear terms p_t of the stage costs with shape (T, 16).
         params: Model parameters.
         dt: Step length in s.
+        thrust_cap: Optional upper bound of the first input's thrust command in N.
 
     Returns:
-        The input u_0 = [roll, pitch, yaw, thrust] with shape (4,), not clipped.
+        The input u_0 = [roll, pitch, yaw, thrust] with shape (4,), not clipped to the action
+        limits; with `thrust_cap`, its thrust is at most the cap.
     """
     horizon = cost_diag.shape[0]
     us = nominal_inputs(x0, horizon, params)
@@ -131,5 +170,7 @@ def solve(x0: Array, cost_diag: Array, cost_lin: Array, params: ModelParams, dt:
     taus = jnp.concatenate((xs, us), axis=-1)
     F = linearize(xs, us, params, dt)
     cost_grad = cost_diag * taus + cost_lin
-    k, _ = lqr_gains(F, cost_diag, cost_grad)
-    return us[0] + k[0]
+    k, _, Q_uu, q_u = lqr_gains(F, cost_diag, cost_grad)
+    if thrust_cap is None:
+        return us[0] + k[0]
+    return us[0] + capped_step(k[0], us[0], Q_uu[0], q_u[0], thrust_cap)

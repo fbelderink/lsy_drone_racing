@@ -23,6 +23,7 @@ from lsy_drone_racing.control.ac_mpc.evaluation import ranking_key
 from lsy_drone_racing.control.ac_mpc.ilqr import linearize, nominal_inputs, rollout, solve
 from lsy_drone_racing.control.ac_mpc.model import (
     body_z_axis,
+    cap_thrust,
     denormalize_action,
     hover_thrust,
     load_model_params,
@@ -170,9 +171,16 @@ def test_action_normalization_round_trip(model: ModelParams) -> None:
 
 
 def brute_force_first_input(
-    x0: jnp.ndarray, cost_diag: jnp.ndarray, cost_lin: jnp.ndarray, model: ModelParams
+    x0: jnp.ndarray,
+    cost_diag: jnp.ndarray,
+    cost_lin: jnp.ndarray,
+    model: ModelParams,
+    fixed_thrust: float | None = None,
 ) -> np.ndarray:
-    """Minimize the linearized problem over all inputs at once with a dense quadratic program."""
+    """Minimize the linearized problem over all inputs at once with a dense quadratic program.
+
+    With `fixed_thrust`, the first input's thrust is held at that value.
+    """
     T = cost_diag.shape[0]
     us = nominal_inputs(x0, T, model)
     xs = rollout(x0, us, model, DT)
@@ -189,7 +197,14 @@ def brute_force_first_input(
         dx = F[t] @ M[t]
     H = sum(M[t].T @ np.diag(cost_diag[t]) @ M[t] for t in range(T))
     g = sum(M[t].T @ (np.asarray(cost_diag[t]) * taus[t] + cost_lin[t]) for t in range(T))
-    du = -np.linalg.solve(H, g)
+    if fixed_thrust is None:
+        du = -np.linalg.solve(H, g)
+        return np.asarray(us[0]) + du[:4]
+    thrust_step = fixed_thrust - float(us[0, 3])
+    free = np.delete(np.arange(n_du), 3)
+    du = np.zeros(n_du)
+    du[3] = thrust_step
+    du[free] = -np.linalg.solve(H[np.ix_(free, free)], g[free] + H[free, 3] * thrust_step)
     return np.asarray(us[0]) + du[:4]
 
 
@@ -233,6 +248,80 @@ def test_ilqr_gradient_matches_finite_differences(model: ModelParams) -> None:
             np.testing.assert_allclose(grad_diag[t, i], fd_diag, rtol=1e-5, atol=1e-8)
     finally:
         jax.config.update("jax_enable_x64", False)
+
+
+def thrust_demanding_costs(
+    rng: np.random.Generator, horizon: int
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Random stage costs whose linear term on the first thrust asks for much more than hover."""
+    cost_diag = jnp.asarray(rng.uniform(0.5, 5.0, (horizon, TAU_DIM)))
+    cost_lin = jnp.asarray(rng.uniform(-1.0, 1.0, (horizon, TAU_DIM)))
+    return cost_diag, cost_lin.at[0, THRUST_INDEX].set(-20.0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("horizon", [2, 5])
+def test_thrust_cap_fixes_the_thrust_and_reoptimizes_the_angles(
+    model: ModelParams, horizon: int
+) -> None:
+    rng = np.random.default_rng(3)
+    x0 = random_state(rng).at[:3].set(0.0)
+    jax.config.update("jax_enable_x64", True)
+    try:
+        x0 = jnp.float64(x0)
+        cost_diag, cost_lin = map(jnp.float64, thrust_demanding_costs(rng, horizon))
+        free = solve(x0, cost_diag, cost_lin, model, DT)
+        cap = 0.5 * (float(free[3]) + hover_thrust(model))
+        assert hover_thrust(model) < cap < float(free[3])
+        capped = solve(x0, cost_diag, cost_lin, model, DT, cap)
+        expected = brute_force_first_input(x0, cost_diag, cost_lin, model, fixed_thrust=cap)
+    finally:
+        jax.config.update("jax_enable_x64", False)
+    np.testing.assert_allclose(capped[3], cap)
+    np.testing.assert_allclose(capped, expected, rtol=1e-6, atol=1e-8)
+    assert not np.allclose(capped[:3], free[:3])  # The angles adapt to the missing thrust
+
+
+@pytest.mark.unit
+def test_inactive_thrust_cap_changes_nothing(model: ModelParams) -> None:
+    rng = np.random.default_rng(4)
+    x0 = random_state(rng).at[:3].set(0.0)
+    cost_diag, cost_lin = thrust_demanding_costs(rng, 2)
+    free = solve(x0, cost_diag, cost_lin, model, DT)
+    np.testing.assert_array_equal(
+        solve(x0, cost_diag, cost_lin, model, DT, float(free[3]) + 0.1), free
+    )
+
+
+@pytest.mark.unit
+def test_thrust_capped_solve_is_differentiable(model: ModelParams) -> None:
+    rng = np.random.default_rng(5)
+    x0 = random_state(rng).at[:3].set(0.0)
+    cost_diag, cost_lin = thrust_demanding_costs(rng, 2)
+    cap = 0.5 * (float(solve(x0, cost_diag, cost_lin, model, DT)[3]) + hover_thrust(model))
+
+    def f(lin: jnp.ndarray) -> jnp.ndarray:
+        return jnp.sum(solve(x0, cost_diag, lin, model, DT, cap))
+
+    grad = jax.grad(f)(cost_lin)
+    assert np.all(np.isfinite(grad))
+    assert np.any(grad != 0.0)
+
+
+@pytest.mark.unit
+def test_cap_thrust_clips_only_above_the_cap(model: ModelParams) -> None:
+    limit = float(model.action_high[3])
+    u = jnp.array([[0.1, 0.2, 0.3, 0.9 * limit], [0.1, 0.2, 0.3, 0.5 * limit]])
+    capped = cap_thrust(u, model, 0.8)
+    np.testing.assert_allclose(capped[:, 3], [0.8 * limit, 0.5 * limit], rtol=1e-6)
+    np.testing.assert_array_equal(capped[:, :3], u[:, :3])
+    np.testing.assert_array_equal(cap_thrust(u, model, None), u)
+
+
+@pytest.mark.unit
+def test_thrust_cap_needs_an_mpc(model: ModelParams) -> None:
+    with pytest.raises(ValueError, match="AC-MLP"):
+        build_actor("mlp", 2, model, DT, thrust_cap=0.8)
 
 
 @pytest.mark.unit
