@@ -275,6 +275,7 @@ class PPO:
         model: ModelParams,
         config: PPOConfig,
         groups: tuple[dict, dict] | None = None,
+        own_width: int = 0,
     ):
         """Set up the networks, the optimizer and the jitted update.
 
@@ -287,6 +288,7 @@ class PPO:
             groups: Optional parameter groups (`warm_start.param_groups`): trees with the
                 structure of the parameters, 1 for actor parameters and 1 for copied hidden
                 layers, whose learning rates `Schedule.actor_scale` and `kept_scale` scale.
+            own_width: Size of the critic's layer before its MLP (as the actor's; 0 for none).
         """
         batch = config.n_steps * env.n_agents
         if batch % config.minibatch_size:
@@ -296,7 +298,7 @@ class PPO:
         self.model = model
         self._actor = actor
         self._actor_mean = actor_mean
-        self._critic = Critic()
+        self._critic = Critic(own_width)
         self._groups = groups
         # The learning rate is applied by hand, so that it can follow the wall-clock budget
         self.tx = optax.chain(

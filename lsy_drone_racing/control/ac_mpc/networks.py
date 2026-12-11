@@ -107,10 +107,12 @@ class CostMap(nn.Module):
     Attributes:
         horizon: Number of MPC stages T.
         hover: Hover thrust command in N.
+        own_width: Size of a ReLU layer ("own") before the MLP; 0 for none.
     """
 
     horizon: int
     hover: float
+    own_width: int = 0
 
     @nn.compact
     def __call__(self, obs: Array) -> tuple[Array, Array]:
@@ -122,12 +124,13 @@ class CostMap(nn.Module):
         Returns:
             Cost Hessian diagonal and linear term, each with shape (T, 16).
         """
-        z = MLP(2 * TAU_DIM * self.horizon, out_scale=0.01)(obs)
+        mlp = MLP(2 * TAU_DIM * self.horizon, out_scale=0.01, name="MLP_0")
+        z = mlp(own_features(obs, self.own_width))
         return cost_from_outputs(z.reshape(self.horizon, 2 * TAU_DIM), self.hover)
 
 
 def build_actor(
-    mode: Mode, horizon: int, model: ModelParams, dt: float
+    mode: Mode, horizon: int, model: ModelParams, dt: float, own_width: int = 0
 ) -> tuple[nn.Module, Callable[[dict, Array, Array], Array]]:
     """Build the actor network and its mean function.
 
@@ -136,6 +139,7 @@ def build_actor(
         horizon: Number of MPC stages T (unused for "mlp").
         model: Model parameters (dynamics and action limits).
         dt: MPC step length in s.
+        own_width: Size of the cost map's layer before its MLP ("mpc" only; 0 for none).
 
     Returns:
         The flax module (initialized with an observation) and `mean(params, obs, mpc_state)`,
@@ -143,7 +147,7 @@ def build_actor(
         and MPC state (12,).
     """
     if mode == "mpc":
-        net = CostMap(horizon=horizon, hover=hover_thrust(model))
+        net = CostMap(horizon=horizon, hover=hover_thrust(model), own_width=own_width)
 
         def mean(params: dict, obs: Array, mpc_state: Array) -> Array:
             cost_diag, cost_lin = net.apply(params, obs)
@@ -151,6 +155,8 @@ def build_actor(
 
         return net, mean
     if mode == "mlp":
+        if own_width:
+            raise ValueError("AC-MLP has no layer before its MLP")
         net = MLP(N_INPUT, out_scale=0.01)
 
         def mean(params: dict, obs: Array, mpc_state: Array) -> Array:
@@ -161,7 +167,13 @@ def build_actor(
 
 
 class Critic(nn.Module):
-    """State-value function V(obs)."""
+    """State-value function V(obs).
+
+    Attributes:
+        own_width: Size of a ReLU layer ("own") before the MLP; 0 for none.
+    """
+
+    own_width: int = 0
 
     @nn.compact
     def __call__(self, obs: Array) -> Array:
@@ -173,7 +185,7 @@ class Critic(nn.Module):
         Returns:
             The value, a scalar.
         """
-        return MLP(1, out_scale=1.0)(obs)[0]
+        return MLP(1, out_scale=1.0, name="MLP_0")(own_features(obs, self.own_width))[0]
 
 
 @dataclass(frozen=True)

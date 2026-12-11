@@ -102,7 +102,8 @@ def load_policy(directory: Path) -> tuple[Callable[[dict[str, Array]], Array], d
     """
     tree, meta = load(directory)
     model = load_model_params(meta["drone"])
-    _, actor_mean = build_actor(meta["mode"], meta["horizon"], model, meta["dt"])
+    own_width = meta.get("own_width", 0)
+    _, actor_mean = build_actor(meta["mode"], meta["horizon"], model, meta["dt"], own_width)
     actor_params = tree["params"]["actor"]
     stats = RunningStats(jnp.asarray(tree["obs_mean"]), jnp.asarray(tree["obs_var"]), 1.0)
 

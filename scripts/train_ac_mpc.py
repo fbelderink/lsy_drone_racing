@@ -18,6 +18,11 @@ also the output layer and the exploration noise, and afterwards the hidden layer
 `kept_lr_scale` times the learning rate. The exploration noise floor stays at its end value and
 the observation statistics are kept fixed.
 
+With `--imitate_from`, a policy of another shape (e.g. `--own_width 64`, a ReLU layer before the
+MLP) first learns to imitate a trained AC-MPC policy (`imitation.py`, `--imitate full|front`, at
+most `--imitate_minutes`), and then all its parameters train with PPO at the full learning rate.
+The imitated policy is saved to `--out/imitated` and evaluated before the first update.
+
 With a multi-drone config (e.g. `multi_real_track.toml`), every world flies all its drones. An
 opponent can fly some of them (`--opponent_drones`, default drone 1) and the policy the others:
 `--opponent_policy <checkpoint dir>` (a trained policy, fast) or `--opponent_controller <file>`
@@ -41,11 +46,11 @@ import jax
 import jax.numpy as jnp
 
 import lsy_drone_racing  # noqa: F401, sets SCIPY_ARRAY_API before crazyflow imports scipy
-from lsy_drone_racing.control.ac_mpc import checkpoint
+from lsy_drone_racing.control.ac_mpc import checkpoint, imitation
 from lsy_drone_racing.control.ac_mpc.env import TrainEnv, race_settings
 from lsy_drone_racing.control.ac_mpc.evaluation import evaluate_from_start, ranking_key
 from lsy_drone_racing.control.ac_mpc.model import load_model_params
-from lsy_drone_racing.control.ac_mpc.networks import build_actor
+from lsy_drone_racing.control.ac_mpc.networks import Critic, build_actor
 from lsy_drone_racing.control.ac_mpc.opponents import ControllerOpponent, policy_opponent
 from lsy_drone_racing.control.ac_mpc.ppo import PPO, PPOConfig, RunningStats, schedule_at
 from lsy_drone_racing.control.ac_mpc.warm_start import (
@@ -57,9 +62,13 @@ from lsy_drone_racing.control.ac_mpc.warm_start import (
 from lsy_drone_racing.utils import load_config
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ml_collections import ConfigDict
 
+    from lsy_drone_racing.control.ac_mpc.model import ModelParams
     from lsy_drone_racing.control.ac_mpc.opponents import Opponent
+    from lsy_drone_racing.control.ac_mpc.ppo import TrainState
 
 logger = logging.getLogger(__name__)
 REPO = Path(__file__).parents[1]
@@ -96,6 +105,58 @@ def episode_summary(metrics: dict[str, float], freq: int) -> dict[str, float]:
         "finish_rate": finished / n_start if n_start else math.nan,
         "lap_time": metrics["start_finish_steps"] / finished / freq if finished else math.nan,
     }
+
+
+def imitated_state(
+    state: TrainState,
+    teacher: dict,
+    env: TrainEnv,
+    actor_mean: Callable,
+    ppo: PPO,
+    model: ModelParams,
+    horizon: int,
+    own_width: int,
+    mode: imitation.ImitationMode,
+    minutes: float,
+    seed: int,
+) -> TrainState:
+    """The training state after the new network has imitated the teacher.
+
+    Args:
+        state: Freshly initialized training state.
+        teacher: The teacher's checkpoint tree.
+        env: Training environment, in which the teacher flies.
+        actor_mean: `mean(actor_params, obs, mpc_state)` of the new network for one observation.
+        ppo: The PPO of the new network (for its optimizer).
+        model: Model parameters.
+        horizon: MPC stages T of teacher and new network.
+        own_width: Size of the new network's layer before its MLP.
+        mode: "full" or "front".
+        minutes: Time budget of the imitation.
+        seed: Seed of the action noise and the minibatches.
+
+    Returns:
+        The state with the imitated parameters, the teacher's (fixed) observation statistics and
+        its reward statistics, if saved.
+    """
+    obs_stats = RunningStats(
+        jnp.asarray(teacher["obs_mean"]), jnp.asarray(teacher["obs_var"]), jnp.asarray(FROZEN_COUNT)
+    )
+    teacher_params = jax.tree.map(jnp.asarray, teacher["params"])
+    teacher_mean = build_actor("mpc", horizon, model, env.dt)[1]
+    record = partial(imitation.record_demonstrations, env, teacher_mean, model)
+    key_record, key_fit = jax.random.split(jax.random.key(seed))
+    data = jax.jit(record)(teacher_params, obs_stats, key_record)
+    params, fitted = imitation.start_params(state.params, teacher_params, mode)
+    critic = Critic(own_width)
+    params = imitation.fit(params, fitted, actor_mean, critic, data, key_fit, minutes)
+    state = state.replace(params=params, opt_state=ppo.tx.init(params), obs_stats=obs_stats)
+    if "reward_var" in teacher:
+        reward_stats = RunningStats(
+            jnp.zeros(1), jnp.asarray(teacher["reward_var"]), jnp.asarray(teacher["reward_count"])
+        )
+        state = state.replace(reward_stats=reward_stats)
+    return state
 
 
 def make_opponent(
@@ -149,6 +210,10 @@ def main(
     opponent_drones: tuple[int, ...] = (1,),
     minibatch_size: int = 25_000,
     eval_worlds: int = EVAL_WORLDS,
+    own_width: int = 0,
+    imitate_from: str | None = None,
+    imitate: imitation.ImitationMode = "front",
+    imitate_minutes: float = 20.0,
 ):
     """Train a policy until the time budget is used up.
 
@@ -174,6 +239,17 @@ def main(
         opponent_drones: Indices of the drones the opponent flies.
         minibatch_size: PPO minibatch size.
         eval_worlds: Worlds of the evaluation.
+        own_width: Size of a ReLU layer between the observation and the MLP of actor and critic
+            (AC-MPC only; 0 for none).
+        imitate_from: Checkpoint directory of a trained AC-MPC policy (same horizon, no own
+            layer) to imitate before PPO.
+        imitate: "full" (all layers start random) or "front" (only the layers up to the first
+            hidden layer start random, the later ones are copied), see `imitation.py`.
+        imitate_minutes: Time budget of the imitation.
+
+    Raises:
+        ValueError: If a warm start and an imitation are both asked for, or the policy to start
+            from or imitate does not fit.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     out_dir = Path(out).expanduser()
@@ -183,7 +259,27 @@ def main(
     freq = race_settings(cfg)[0]
     dt = 1.0 / freq
     ppo_config = PPOConfig(init_log_std=INIT_LOG_STD[mode], minibatch_size=minibatch_size)
+    if init_from is not None and imitate_from is not None:
+        raise ValueError("Give either a policy to start from or one to imitate, not both")
+    if init_from is not None and own_width:
+        raise ValueError("A warm start keeps the trained policy's shape: imitate it instead")
     warm = None
+    teacher = None
+    if imitate_from is not None:
+        teacher, teacher_meta = checkpoint.load(Path(imitate_from).expanduser())
+        teacher_shape = (
+            teacher_meta["mode"],
+            teacher_meta["horizon"],
+            teacher_meta.get("own_width", 0),
+        )
+        if teacher_shape != ("mpc", horizon, 0) or mode != "mpc":
+            raise ValueError(f"Imitation needs an AC-MPC teacher with horizon {horizon}")
+        min_log_std = ppo_config.min_log_std_end
+        ppo_config = PPOConfig(
+            min_log_std_start=min_log_std,
+            min_log_std_end=min_log_std,
+            minibatch_size=minibatch_size,
+        )
     if init_from is not None:
         warm, warm_meta = checkpoint.load(Path(init_from).expanduser())
         if mode != "mpc" or warm_meta["mode"] != "mpc":
@@ -203,7 +299,7 @@ def main(
         drones=opponent_drones,
     )
     env = TrainEnv(cfg, n_envs, seed, device, opponent=opponent(n_envs))
-    actor, actor_mean = build_actor(mode, horizon, model, dt)
+    actor, actor_mean = build_actor(mode, horizon, model, dt, own_width)
     groups = None
     if warm is not None:
         old_mean = build_actor(mode, warm_meta["horizon"], model, dt)[1]
@@ -222,7 +318,7 @@ def main(
         params, losses = fit(params, data, jax.random.key(seed))
         logger.info("Output layer fit: loss %.2e -> %.2e", float(losses[0]), float(losses[-1]))
         groups = param_groups(params)
-    ppo = PPO(env, actor, actor_mean, model, ppo_config, groups)
+    ppo = PPO(env, actor, actor_mean, model, ppo_config, groups, own_width)
     meta = {
         "mode": mode,
         "horizon": horizon,
@@ -236,6 +332,9 @@ def main(
         "opponent_controller": opponent_controller,
         "opponent_policy": opponent_policy,
         "opponent_drones": list(opponent_drones),
+        "own_width": own_width,
+        "imitate_from": imitate_from,
+        "imitate": imitate if imitate_from is not None else None,
     }
 
     eval_env = TrainEnv(
@@ -260,6 +359,31 @@ def main(
                 jnp.zeros(1), jnp.asarray(warm["reward_var"]), jnp.asarray(warm["reward_count"])
             )
             state = state.replace(reward_stats=reward_stats)
+    if teacher is not None:
+        state = imitated_state(
+            state,
+            teacher,
+            env,
+            actor_mean,
+            ppo,
+            model,
+            horizon,
+            own_width,
+            imitate,
+            imitate_minutes,
+            seed,
+        )
+        checkpoint.save(out_dir / "imitated", state.params, state.obs_stats, meta)
+        result = evaluate(state.params, state.obs_stats)
+        result = {k: float(v) for k, v in jax.device_get(result._asdict()).items()}
+        with (out_dir / "eval.jsonl").open("a") as evals:
+            evals.write(json.dumps({"iteration": 0, "env_steps": 0} | result) + "\n")
+        logger.info(
+            "eval imitated  finish %.3f  lap %.2f s  gates %.2f",
+            result["finish_rate"],
+            result["lap_time"],
+            result["mean_gates"],
+        )
     last_checkpoint = start
     last_eval = start - 60 * eval_minutes  # Evaluate the starting policy after the first update
     iteration = 0
