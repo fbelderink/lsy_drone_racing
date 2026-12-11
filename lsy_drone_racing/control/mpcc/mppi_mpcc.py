@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import dataclasses
 from functools import partial
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -31,6 +31,7 @@ from crazyflow.dynamics.utils.rotation import ang_vel2rpy_rates
 from scipy.spatial.transform import Rotation as R
 
 from lsy_drone_racing.control.mpcc.config import weights_dict
+from lsy_drone_racing.control.mpcc.cooling import CoolingSchedule, cooling_factor
 from lsy_drone_racing.control.mpcc.cost import ProgressLimits, mpcc_cost, progress_step
 from lsy_drone_racing.control.mpcc.path import (
     carry_progress,
@@ -320,6 +321,30 @@ def progress_rollout(
     return theta, v_theta, jnp.diff(v_theta) / dt
 
 
+class IterationResult(NamedTuple):
+    """Outcome of one MPPI iteration within a control step.
+
+    Attributes:
+        U: Updated command sequence with shape (H, 4).
+        dv_theta: Updated progress acceleration sequence with shape (H,).
+        weights: Softmin weights of the samples with shape (n_samples,).
+        lam: Softmin temperature of the iteration.
+        noise_var_scale: Factor of the noise variance the iteration sampled with, relative to
+            the configured sigmas.
+        vis_pos: Positions of the visualized rollouts with shape (N_VIS_BEST + N_VIS_RANDOM,
+            H + 1, 3).
+        vis_weights: Softmin weights of the visualized rollouts.
+    """
+
+    U: Array
+    dv_theta: Array
+    weights: Array
+    lam: Array
+    noise_var_scale: Array
+    vis_pos: Array
+    vis_weights: Array
+
+
 def mppi_mpcc_update(
     key: Array,
     x0: Array,
@@ -352,12 +377,14 @@ def mppi_mpcc_update(
     next_gates: Array,
     next_gates_active: Array,
     gate_crossings: bool = False,
+    cooling: CoolingSchedule = CoolingSchedule(),
 ) -> tuple[Array, ...]:
-    """Perform one MPPI iteration on the MPCC cost.
+    """Perform the MPPI iterations of one control step on the MPCC cost.
 
-    Samples `n_samples` perturbed command and progress acceleration sequences around the nominal
-    ones, simulates the drone and the progress states, and returns the nominal sequences updated
-    with the softmin-weighted samples.
+    Each iteration samples `n_samples` perturbed command and progress acceleration sequences
+    around the nominal ones, simulates the drone and the progress states, and updates the nominal
+    sequences with the softmin-weighted samples. The next iteration samples around the updated
+    ones, with the temperature and noise that the cooling schedule sets.
 
     Args:
         key: JAX PRNG key.
@@ -396,6 +423,8 @@ def mppi_mpcc_update(
         gate_crossings: Whether missing one of next_gates counts as a crash and passing one
             earns collision_weights["w_gate_pass"], see `gate_crossing_events`. A compile-time
             constant, so the update of controllers without the check is unchanged.
+        cooling: Number of iterations and the temperature schedule between them, see
+            `mpcc/cooling.py`. A compile-time constant; the default is one iteration.
 
     Returns:
         - U_new: The updated command sequence with shape (H, 4).
@@ -403,31 +432,18 @@ def mppi_mpcc_update(
         - theta_plan: Progress of the updated plan with shape (H + 1,).
         - v_theta_plan: Progress speed of the updated plan with shape (H + 1,).
         - plan_path: Path positions at the plan's progress with shape (H + 1, 3).
-        - ess: Effective sample size for debugging and logging.
-        - lam: The chosen softmin temperature for debugging and logging.
+        - ess: Effective sample size of the last iteration for debugging and logging.
+        - lam: The softmin temperature of the last iteration for debugging and logging.
         - vis_pos: Positions of the visualized rollouts with shape (N_VIS_BEST + N_VIS_RANDOM,
           H + 1, 3).
-        - vis_weights: Softmin weights of the visualized rollouts.
+        - vis_weights: Softmin weights of the visualized rollouts (last iteration).
         - mean_path: Positions of the rollout of `U_new` with shape (H + 1, 3).
     """
     horizon = len(U_nom)
-    key_u, key_dv = jax.random.split(key)
-    sampled_actions = U_nom + sigma * jax.random.normal(key_u, (n_samples, horizon, 4))
-    sampled_actions = jnp.clip(sampled_actions, *action_limits(params))
-    sampled_dv_theta = dv_theta_nom + sigma_dv_theta * jax.random.normal(
-        key_dv, (n_samples, horizon)
-    )
-    sampled_dv_theta = jnp.clip(sampled_dv_theta, -limits.dv_max, limits.dv_max)
-
     dts = jnp.full(horizon, dt)
 
     def simulate(U: Array) -> Array:
         return rollout(x0, U, params, dts, disc)
-
-    rollouts = jax.vmap(simulate)(sampled_actions)
-    theta, v_theta, dv_theta = jax.vmap(
-        progress_rollout, in_axes=(None, None, 0, None, None, None, None, None, None)
-    )(theta0, v_theta0, sampled_dv_theta, path, speed_limit, gates, gates_revealed, dt, limits)
 
     def rollout_cost(X: Array, U: Array, theta: Array, v_theta: Array, dv_theta: Array) -> Array:
         radius = drone_radius + obstacle_radius
@@ -453,22 +469,69 @@ def mppi_mpcc_update(
             )
         return cost
 
-    costs = jax.vmap(rollout_cost)(rollouts, sampled_actions, theta, v_theta, dv_theta)
+    def iteration(
+        key: Array, U_nom: Array, dv_theta_nom: Array, lam: Array | None, noise_scale: Array | None
+    ) -> IterationResult:
+        """One MPPI iteration around the nominal sequences.
 
-    lam = adaptive_lambda(costs, target_ess)
-    sample_weights = jax.nn.softmax(-costs / lam)
-    ess = 1 / jnp.sum(sample_weights**2)
+        lam None finds the temperature with `adaptive_lambda`; noise_scale None samples with the
+        given sigmas, otherwise with the sigmas times noise_scale.
+        """
+        sigma_u, sigma_dv = sigma, sigma_dv_theta
+        if noise_scale is not None:
+            sigma_u, sigma_dv = sigma * noise_scale, sigma_dv_theta * noise_scale
+        key_u, key_dv = jax.random.split(key)
+        sampled_actions = U_nom + sigma_u * jax.random.normal(key_u, (n_samples, horizon, 4))
+        sampled_actions = jnp.clip(sampled_actions, *action_limits(params))
+        sampled_dv_theta = dv_theta_nom + sigma_dv * jax.random.normal(key_dv, (n_samples, horizon))
+        sampled_dv_theta = jnp.clip(sampled_dv_theta, -limits.dv_max, limits.dv_max)
 
-    U_new = jnp.sum(sample_weights[:, None, None] * sampled_actions, axis=0)
-    # Average the effective accelerations, so the plan matches what the progress states did
-    dv_theta_new = jnp.sum(sample_weights[:, None] * dv_theta, axis=0)
+        rollouts = jax.vmap(simulate)(sampled_actions)
+        theta, v_theta, dv_theta = jax.vmap(
+            progress_rollout, in_axes=(None, None, 0, None, None, None, None, None, None)
+        )(theta0, v_theta0, sampled_dv_theta, path, speed_limit, gates, gates_revealed, dt, limits)
+        costs = jax.vmap(rollout_cost)(rollouts, sampled_actions, theta, v_theta, dv_theta)
+
+        if lam is None:
+            lam = adaptive_lambda(costs, target_ess)
+        sample_weights = jax.nn.softmax(-costs / lam)
+
+        best = jax.lax.top_k(-costs, N_VIS_BEST)[1]
+        strided = jnp.arange(N_VIS_RANDOM) * (n_samples // N_VIS_RANDOM)
+        vis_idx = jnp.concatenate((best, strided))
+        return IterationResult(
+            U=jnp.sum(sample_weights[:, None, None] * sampled_actions, axis=0),
+            # Average the effective accelerations, so the plan matches what the progress states did
+            dv_theta=jnp.sum(sample_weights[:, None] * dv_theta, axis=0),
+            weights=sample_weights,
+            lam=lam,
+            noise_var_scale=jnp.float32(1.0),
+            vis_pos=rollouts[vis_idx, :, :3],
+            vis_weights=sample_weights[vis_idx],
+        )
+
+    if cooling.n_iterations == 1:
+        result = iteration(key, U_nom, dv_theta_nom, None, None)
+    else:
+        keys = jax.random.split(key, cooling.n_iterations)
+        result = iteration(keys[0], U_nom, dv_theta_nom, None, None)
+
+        def next_iteration(previous: IterationResult, key_j: Array) -> tuple[IterationResult, None]:
+            gamma = cooling_factor(previous.weights, cooling)
+            var_scale = previous.noise_var_scale * gamma
+            lam = None if cooling.mode == "adaptive" else previous.lam * gamma
+            noise_scale = jnp.sqrt(var_scale) if cooling.cools else None
+            current = iteration(key_j, previous.U, previous.dv_theta, lam, noise_scale)
+            return current._replace(noise_var_scale=var_scale), None
+
+        result, _ = jax.lax.scan(next_iteration, result, keys[1:])
+
+    U_new, dv_theta_new, lam = result.U, result.dv_theta, result.lam
+    ess = 1 / jnp.sum(result.weights**2)
     theta_plan, v_theta_plan, _ = progress_rollout(
         theta0, v_theta0, dv_theta_new, path, speed_limit, gates, gates_revealed, dt, limits
     )
-
-    best = jax.lax.top_k(-costs, N_VIS_BEST)[1]
-    strided = jnp.arange(N_VIS_RANDOM) * (n_samples // N_VIS_RANDOM)
-    vis_idx = jnp.concatenate((best, strided))
+    vis_pos, vis_weights = result.vis_pos, result.vis_weights
     mean_path = simulate(U_new)[:, :3]
 
     return (
@@ -479,8 +542,8 @@ def mppi_mpcc_update(
         path_lookup(path, theta_plan)[0],
         ess,
         lam,
-        rollouts[vis_idx, :, :3],
-        sample_weights[vis_idx],
+        vis_pos,
+        vis_weights,
         mean_path,
     )
 
@@ -787,6 +850,7 @@ class MPPIMPCC:
                 mppi_mpcc_update,
                 collision_weights=dataclasses.asdict(collision),
                 gate_crossings=gate_crossings,
+                cooling=sampling.cooling_schedule,
             ),
             static_argnames=("n_samples", "cost_fn"),
         )
@@ -826,7 +890,7 @@ class MPPIMPCC:
         )
 
     def _run_update(self, key: Array, obs: dict[str, NDArray[np.floating]], theta0: float) -> tuple:
-        """Run one MPPI iteration from the current observation."""
+        """Run the MPPI iterations of one control step from the current observation."""
         # The gate normal is the gate's local x-axis in the world frame
         gates_normal = R.from_quat(obs["gates_quat"]).apply([1, 0, 0])
         gates, gates_active = next_gates(obs, gates_normal)

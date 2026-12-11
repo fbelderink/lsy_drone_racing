@@ -24,6 +24,8 @@ import jax.numpy as jnp
 import toml
 from omegaconf import OmegaConf
 
+from lsy_drone_racing.control.mpcc.cooling import CoolingSchedule
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -45,6 +47,14 @@ class SamplingParams:
         sigma_dv_theta: Standard deviation of the progress acceleration noise in m/s^2.
         target_ess: Desired effective sample size as a fraction of n_samples, which sets the
             softmin temperature, see `mppi/update.adaptive_lambda`.
+        n_iterations: MPPI iterations per control step, see `mpcc/cooling.py`.
+        cooling: How the temperature changes between the iterations, one of
+            `cooling.COOLING_MODES`.
+        nu: Base decay rate of the "geometric" and "itac" cooling.
+        itac_rho: Risk of the Monte Carlo error bound that sets ITAC's critical entropy.
+        itac_eps: Precision of the Monte Carlo error bound that sets ITAC's critical entropy.
+        itac_kappa: Steepness of ITAC's barrier around the critical entropy.
+        itac_protect: ITAC's decay below the critical entropy, as a fraction of nu^2.
     """
 
     n_samples: int
@@ -52,6 +62,26 @@ class SamplingParams:
     sigma_thrust: float
     sigma_dv_theta: float
     target_ess: float
+    n_iterations: int = 1
+    cooling: str = "adaptive"
+    nu: float = 1.0
+    itac_rho: float = 0.1
+    itac_eps: float = 0.5
+    itac_kappa: float = 20.0
+    itac_protect: float = 0.9
+
+    @property
+    def cooling_schedule(self) -> CoolingSchedule:
+        """The iterations and cooling of the MPPI update per control step."""
+        return CoolingSchedule(
+            n_iterations=self.n_iterations,
+            mode=self.cooling,
+            nu=self.nu,
+            rho=self.itac_rho,
+            eps=self.itac_eps,
+            kappa=self.itac_kappa,
+            protect=self.itac_protect,
+        )
 
     @property
     def sigma(self) -> Array:
@@ -285,6 +315,7 @@ def nest_overrides(schema: type, overrides: Mapping[str, Any]) -> dict:
     """Convert overrides by parameter name to the nested structure of the schema.
 
     Values of integer parameters are rounded, since the tuner searches them on a continuous scale.
+    Strings are kept, other values become floats.
 
     Args:
         schema: The parameter dataclass.
@@ -304,6 +335,8 @@ def nest_overrides(schema: type, overrides: Mapping[str, Any]) -> dict:
             raise KeyError(f"Unknown parameter of {schema.__name__}: {name}")
         if name in integer:
             value = round(value)
+        elif isinstance(value, str):
+            pass
         elif isinstance(value, (list, tuple)):
             value = [float(v) for v in value]
         else:

@@ -13,6 +13,7 @@ from crazyflow.dynamics import Dynamics, load_params
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import default_params as pp_default_params
 from lsy_drone_racing.control.mpcc.config import CollisionWeights
+from lsy_drone_racing.control.mpcc.cooling import CoolingSchedule
 from lsy_drone_racing.control.mpcc.cost_pp import CorridorObjective
 from lsy_drone_racing.control.mpcc.mppi_mpcc import (
     MPPIMPCC,
@@ -232,10 +233,12 @@ def corridor_objective(path: ArcLengthPath) -> CorridorObjective:
     return objective
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("make_objective", [contouring_objective, corridor_objective])
-def test_mppi_mpcc_update_runs_with_rollout_model(make_objective: Callable):
-    horizon, n_samples, dt = 5, 32, 0.02
+HORIZON = 5
+
+
+def run_update(make_objective: Callable, cooling: CoolingSchedule) -> tuple:
+    """Run `mppi_mpcc_update` from hover at the start of a straight path."""
+    n_samples, dt = 32, 0.02
     params = load_params(Dynamics.so_rpy_rotor_drag, "cf21B_500")
     hover_thrust = (params["mass"] * -params["gravity_vec"][-1] - params["acc_coef"]) / params[
         "cmd_f_coef"
@@ -243,16 +246,16 @@ def test_mppi_mpcc_update_runs_with_rollout_model(make_objective: Callable):
     path = path_from_reference(reference_from_path(np.array([[-2.0, 0.0, 1.0], [3.0, 0.0, 1.0]])))
     # Hovering at the start of the path, with the thrust state at hover thrust
     x0 = jnp.zeros(13).at[:3].set(jnp.array([-2.0, 0.0, 1.0])).at[12].set(hover_thrust)
-    U_nom = jnp.tile(jnp.array([0.0, 0.0, 0.0, hover_thrust]), (horizon, 1))
+    U_nom = jnp.tile(jnp.array([0.0, 0.0, 0.0, hover_thrust]), (HORIZON, 1))
     objective = make_objective(path)
 
-    out = mppi_mpcc_update(
+    return mppi_mpcc_update(
         key=jax.random.key(0),
         x0=x0,
         theta0=jnp.float32(0.0),
         v_theta0=jnp.float32(0.0),
         U_nom=U_nom,
-        dv_theta_nom=jnp.zeros(horizon),
+        dv_theta_nom=jnp.zeros(HORIZON),
         u_prev=U_nom[0],
         path=path,
         speed_limit=objective.speed_limit,
@@ -272,7 +275,7 @@ def test_mppi_mpcc_update_runs_with_rollout_model(make_objective: Callable):
         limits=objective.limits,
         params=params,
         dt=dt,
-        disc=discretize(params, np.full(horizon, dt)),
+        disc=discretize(params, np.full(HORIZON, dt)),
         n_samples=n_samples,
         sigma=jnp.array([0.3, 0.3, 0.0, 0.1]),
         sigma_dv_theta=2.0,
@@ -280,14 +283,34 @@ def test_mppi_mpcc_update_runs_with_rollout_model(make_objective: Callable):
         next_gates=jnp.array([[0.0, 0.0, 1.0, 1.0, 0.0, 0.0], [3.0, 0.0, 1.0, 1.0, 0.0, 0.0]]),
         next_gates_active=jnp.array([True, True]),
         gate_crossings=True,
+        cooling=cooling,
     )
-    U_new, dv_theta_new, theta_plan, _, _, _, _, vis_pos, _, mean_path = out
 
-    assert U_new.shape == (horizon, 4)
-    assert dv_theta_new.shape == (horizon,)
-    assert vis_pos.shape[1:] == (horizon + 1, 3)
-    assert mean_path.shape == (horizon + 1, 3)
+
+@pytest.mark.unit
+@pytest.mark.parametrize("make_objective", [contouring_objective, corridor_objective])
+@pytest.mark.parametrize(
+    "cooling",
+    [
+        CoolingSchedule(),
+        CoolingSchedule(n_iterations=3, mode="adaptive"),
+        CoolingSchedule(n_iterations=3, mode="fixed_lambda"),
+        CoolingSchedule(n_iterations=3, mode="geometric", nu=0.6),
+        CoolingSchedule(n_iterations=3, mode="itac", nu=0.9),
+    ],
+)
+def test_mppi_mpcc_update_runs_with_rollout_model(
+    make_objective: Callable, cooling: CoolingSchedule
+):
+    out = run_update(make_objective, cooling)
+    U_new, dv_theta_new, theta_plan, _, _, ess, lam, vis_pos, _, mean_path = out
+
+    assert U_new.shape == (HORIZON, 4)
+    assert dv_theta_new.shape == (HORIZON,)
+    assert vis_pos.shape[1:] == (HORIZON + 1, 3)
+    assert mean_path.shape == (HORIZON + 1, 3)
     assert np.all(np.isfinite(U_new)) and np.all(np.isfinite(mean_path))
+    assert np.isfinite(ess) and lam > 0
     assert np.all(np.diff(theta_plan) >= 0)
     # Starting from hover, the drone stays close to its altitude within 0.1 s
     np.testing.assert_allclose(mean_path[:, 2], 1.0, atol=0.05)

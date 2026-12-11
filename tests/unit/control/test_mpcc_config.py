@@ -73,6 +73,16 @@ def test_load_params_overrides_only_their_entries():
 
 
 @pytest.mark.unit
+def test_load_params_defaults_and_overrides_the_cooling():
+    defaults = load_params(ContouringParams, PARAMS_FILE).sampling.cooling_schedule
+    assert defaults.n_iterations == 1
+    assert defaults.mode == "adaptive"
+    overrides = ConfigDict({"n_iterations": 8.0, "cooling": "itac", "nu": 0.9})
+    schedule = load_params(ContouringParams, PARAMS_FILE, overrides).sampling.cooling_schedule
+    assert (schedule.n_iterations, schedule.mode, schedule.nu) == (8, "itac", 0.9)
+
+
+@pytest.mark.unit
 def test_load_params_rejects_incomplete_or_unknown_files(tmp_path: Path):
     text = PARAMS_FILE.read_text()
     incomplete = tmp_path / "incomplete.toml"
