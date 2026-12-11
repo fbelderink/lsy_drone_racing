@@ -61,6 +61,12 @@ its tuning variants as `ma_*` ([variants.py](head2head/variants.py)):
 python benchmarks/mppi/head2head/run.py --ego=ma --opponents=pd,rl,mppi,ma --seeds=101-133
 ```
 
+Planning against several predictions of the other drone (`multi_agent.hypotheses`, JWS-60) is off
+by default: no variant beat `ma` against all three sparring opponents. Passive path following
+(`ma_passive`, `ma_h2_online`) wins more against `pd`, but flies about 4 s slower behind the slow
+opponents and touches the other drone more often (`ma_passive` against `rl`, `ma_h2_online`
+against `rl` and `mppi`).
+
 A race process with two MPPIs holds about 2.5 GB, so `--workers` times the number of parallel runs
 must stay at about 8 on a 32 GB machine.
 
