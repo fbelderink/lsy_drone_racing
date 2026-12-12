@@ -14,6 +14,12 @@ Run in the `tune` pixi environment:
     $ python scripts/tune_mpcc.py tune --out tuning_runs/first --resume
     $ python scripts/tune_mpcc.py check --out tuning_runs/first --top 5
     $ python scripts/tune_mpcc.py tune --controller pmm --config real_track.toml --out ...
+
+`tune-alternating` tunes a space with blocks (e.g. "pp_spline_retune") one block at a time, in
+timed phases, with one model of all evaluations:
+
+    $ python scripts/tune_mpcc.py tune-alternating --controller pp_spline_retune \
+        --config real_track.toml --out tuning_runs/retune --minutes "[60,30]" --cycles 7
 """
 
 from __future__ import annotations
@@ -34,8 +40,16 @@ import torch
 
 from lsy_drone_racing.tuning.episode import run_episode
 from lsy_drone_racing.tuning.reward import EpisodeResult, reward
+from lsy_drone_racing.tuning.schedule import alternating_phases, next_phase
 from lsy_drone_racing.tuning.search_space import SEARCH_SPACES
-from lsy_drone_racing.tuning.turbo import Evaluation, TurboState, next_batch, update_state
+from lsy_drone_racing.tuning.turbo import (
+    Evaluation,
+    TurboState,
+    continue_state,
+    next_batch,
+    next_block_batch,
+    update_state,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -254,6 +268,121 @@ def tune(
             )
 
 
+def tune_alternating(
+    out: str,
+    controller: str = "pp_spline_retune",
+    config: str = "real_track.toml",
+    seeds: Sequence[int] = TUNING_SEEDS,
+    blocks: Sequence[str] = ("cost", "sampling"),
+    minutes: Sequence[float] = (60.0, 30.0),
+    cycles: int = 7,
+    batch: int = 2,
+    n_init: int = 9,
+    turbo_length: float = TurboState.length_max,
+    turbo_length_min: float = TurboState.length_min,
+    workers: int = 18,
+    resume: bool = False,
+    design_seed: int = 0,
+):
+    """Search the parameters with TuRBO, one block of them at a time, in timed phases.
+
+    The phases go through the blocks in turn, cycles times. Every phase changes only its block,
+    around the best candidate so far, and starts a new trust region of side length turbo_length.
+    The model is fit on all evaluations of all phases. The first phase starts with an initial
+    design of its block around the controller's defaults.
+
+    Args:
+        out: Output directory.
+        controller: Search space with blocks, a key of `SEARCH_SPACES`.
+        config: Config file name in `config/`.
+        seeds: Seeds of every candidate's episodes.
+        blocks: Names of the blocks in the order of one cycle, see `SearchSpace.blocks`.
+        minutes: Time of each block's phase in minutes, in the order of blocks.
+        cycles: Number of cycles.
+        batch: Candidates per round.
+        n_init: Size of the initial design, including the defaults.
+        turbo_length: Side length of every phase's first trust region; 1.6 covers the whole cube.
+        turbo_length_min: Side length at which a trust region stops shrinking.
+        workers: Number of parallel episodes.
+        resume: Continue from `<out>/results.jsonl`.
+        design_seed: Seed of the initial design. Keep it when resuming.
+    """
+    space = SEARCH_SPACES[controller]
+    phases = alternating_phases(blocks, minutes, cycles)
+    for phase in phases:
+        space.block_indices(phase.block)  # Raises for an unknown block
+    out_dir = Path(out)
+    log_path = out_dir / "results.jsonl"
+    if resume:
+        records = read_records(log_path)
+        assert all(record["seeds"] == list(seeds) for record in records), "Seeds changed"
+    else:
+        assert not log_path.exists(), f"{log_path} exists, pass --resume to continue"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        records = []
+    x_default = torch.tensor(space.values_to_unit(space.default_values()), dtype=torch.float64)
+
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=workers, mp_context=context, max_tasks_per_child=EPISODES_PER_WORKER
+    ) as pool:
+        while True:
+            phase = next_phase([(r["phase"], r["seconds"]) for r in records], phases)
+            if phase == len(phases):
+                break
+            t_start = time.perf_counter()
+            block = phases[phase].block
+            phase_records = [r for r in records if r["phase"] == phase]
+            state = to_evaluation(phase_records[-1]).state if phase_records else None
+            X_next, state = next_block_batch(
+                [to_evaluation(record) for record in records],
+                space.block_indices(block),
+                state,
+                n_init,
+                batch,
+                x_default,
+                turbo_length,
+                turbo_length_min,
+                design_seed,
+            )
+            values = [space.unit_to_values(x.numpy()) for x in X_next]
+            overrides = [space.to_overrides(v) for v in values]
+            results = evaluate(pool, space.controller, config, seeds, overrides)
+            rewards = [reward(candidate) for candidate in results]
+            if state is not None:
+                state = continue_state(state, rewards)
+            seconds = (time.perf_counter() - t_start) / len(X_next)
+
+            with open(log_path, "a") as f:
+                for x, value, candidate, candidate_reward in zip(
+                    X_next, values, results, rewards, strict=True
+                ):
+                    record = {
+                        "run": 0,
+                        "phase": phase,
+                        "block": block,
+                        "seconds": seconds,
+                        "x": x.tolist(),
+                        "values": value,
+                        "reward": candidate_reward,
+                        "seeds": list(seeds),
+                        "results": [asdict(result) for result in candidate],
+                        "state": None if state is None else asdict(state),
+                    }
+                    f.write(json.dumps(record) + "\n")
+                    records.append(record)
+
+            best = max(records, key=lambda record: record["reward"])
+            round_summary = "; ".join(
+                f"{r:.2f} ({summary(c)})" for r, c in zip(rewards, results, strict=True)
+            )
+            length = "design" if state is None else f"length {state.length:.3f}"
+            logger.info(
+                f"{len(records)} phase {phase + 1}/{len(phases)} {block} {length}: "
+                f"{round_summary}. Best {best['reward']:.2f}. {seconds * len(X_next):.0f} s"
+            )
+
+
 def check(
     out: str,
     controller: str = "pp",
@@ -310,4 +439,4 @@ def check(
 if __name__ == "__main__":
     logging.basicConfig(format="%(asctime)s %(message)s")
     logger.setLevel(logging.INFO)
-    fire.Fire({"tune": tune, "check": check})
+    fire.Fire({"tune": tune, "tune-alternating": tune_alternating, "check": check})

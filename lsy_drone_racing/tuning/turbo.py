@@ -172,7 +172,11 @@ def trust_region_bounds(
 
 
 def propose_batch(
-    X: torch.Tensor, Y: torch.Tensor, state: TurboState, batch_size: int
+    X: torch.Tensor,
+    Y: torch.Tensor,
+    state: TurboState,
+    batch_size: int,
+    active: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Propose the next candidates by Thompson sampling inside the trust region.
 
@@ -184,25 +188,31 @@ def propose_batch(
         Y: Their rewards with shape (n,).
         state: Current trust region.
         batch_size: Number of candidates to propose.
+        active: Dimensions that the candidates may change, all if None. The others keep the best
+            candidate's values, but the model is fit on all dimensions.
 
     Returns:
         The candidates with shape (batch_size, dim).
     """
     model = fit_model(X, Y)
     dim = X.shape[-1]
-    n_samples = min(5000, max(2000, 200 * dim))
+    active = torch.arange(dim) if active is None else torch.tensor(active)
+    n_active = len(active)
+    n_samples = min(5000, max(2000, 200 * n_active))
     x_center = X[Y.argmax()].clone()
     lengthscales = model.covar_module.base_kernel.lengthscale.detach().reshape(dim)
-    lower, upper = trust_region_bounds(x_center, lengthscales, state.length)
+    lower, upper = trust_region_bounds(x_center[active], lengthscales[active], state.length)
 
-    sobol = SobolEngine(dim, scramble=True)
+    sobol = SobolEngine(n_active, scramble=True)
     perturbed = lower + (upper - lower) * sobol.draw(n_samples).to(DTYPE)
-    # Each dimension is perturbed with probability 20 / dim, and at least one per sample
-    mask = torch.rand(n_samples, dim) <= min(20.0 / dim, 1.0)
+    # Each active dimension is perturbed with probability 20 / n_active, and at least one per sample
+    mask = torch.rand(n_samples, n_active) <= min(20.0 / n_active, 1.0)
     unperturbed_rows = torch.where(mask.sum(dim=1) == 0)[0]
-    mask[unperturbed_rows, torch.randint(0, dim, size=(len(unperturbed_rows),))] = True
+    mask[unperturbed_rows, torch.randint(0, n_active, size=(len(unperturbed_rows),))] = True
+    X_active = x_center[active].expand(n_samples, n_active).clone()
+    X_active[mask] = perturbed[mask]
     X_samples = x_center.expand(n_samples, dim).clone()
-    X_samples[mask] = perturbed[mask]
+    X_samples[:, active] = X_active
 
     thompson_sampling = MaxPosteriorSampling(model=model, replacement=False)
     with torch.no_grad():
@@ -268,3 +278,72 @@ def next_batch(
     else:
         state = last_state
     return propose_batch(X, Y, state, batch_size), run, state
+
+
+def next_block_batch(
+    history: Sequence[Evaluation],
+    active: Sequence[int],
+    state: TurboState | None,
+    n_init: int,
+    batch_size: int,
+    x_default: torch.Tensor,
+    length: float = TurboState.length,
+    length_min: float = TurboState.length_min,
+    design_seed: int = 0,
+) -> tuple[torch.Tensor, TurboState | None]:
+    """Choose the next candidates of a search that changes one block of dimensions at a time.
+
+    The search starts with an initial design of n_init points: x_default, then Sobol points that
+    change only the active dimensions. After that, the model of all evaluations so far proposes the
+    candidates in a trust region around the best one, changing only the active dimensions. Every
+    block's phase has its own trust region, sized for the block's dimension.
+
+    Args:
+        history: All evaluations so far, in order.
+        active: Dimensions of the current block.
+        state: Trust region of the current phase, None when the phase starts.
+        n_init: Size of the initial design.
+        batch_size: Candidates per round.
+        x_default: Point in the unit cube of the start with shape (dim,).
+        length: Side length of every phase's first trust region, see `TurboState`.
+        length_min: Side length at which the trust region stops shrinking, see `continue_state`.
+        design_seed: Seed of the initial design.
+
+    Returns:
+        - The candidates with shape (<= batch_size, dim). Fewer at the end of the initial design.
+        - The trust region to update with the candidates' rewards, None in the initial design.
+    """
+    if len(history) < n_init:
+        design = x_default.expand(n_init, len(x_default)).clone()
+        design[:, list(active)] = initial_design(len(active), n_init, seed=design_seed)
+        design[0] = x_default
+        return design[len(history) : len(history) + batch_size], None
+
+    X = torch.tensor([evaluation.x for evaluation in history], dtype=DTYPE)
+    Y = torch.tensor([evaluation.reward for evaluation in history], dtype=DTYPE)
+    if state is None:
+        state = TurboState(
+            dim=len(active),
+            batch_size=batch_size,
+            length=length,
+            length_min=length_min,
+            best_value=float(Y.max()),
+        )
+    return propose_batch(X, Y, state, batch_size, active), state
+
+
+def continue_state(state: TurboState, rewards: Sequence[float]) -> TurboState:
+    """Resize the trust region after a round, without ever restarting.
+
+    A restart would drop the model of all evaluations so far, so the trust region stops shrinking
+    at its minimum length instead.
+
+    Args:
+        state: Trust region before the round.
+        rewards: Rewards of the round's candidates.
+
+    Returns:
+        The updated trust region.
+    """
+    state = update_state(state, rewards)
+    return replace(state, length=max(state.length, state.length_min), restart_triggered=False)

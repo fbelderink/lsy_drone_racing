@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
@@ -5,8 +7,10 @@ import torch
 from lsy_drone_racing.tuning.turbo import (
     Evaluation,
     TurboState,
+    continue_state,
     initial_design,
     next_batch,
+    next_block_batch,
     propose_batch,
     trust_region_bounds,
     update_state,
@@ -159,3 +163,53 @@ def test_next_batch_design_seed_shifts_the_initial_designs():
     torch.testing.assert_close(x_7[0], x_default)
     torch.testing.assert_close(x_7[1:], initial_design(DIM, 5, seed=7)[1:3])
     assert not torch.allclose(x_0[1:], x_7[1:])
+
+
+@pytest.mark.unit
+def test_propose_batch_changes_only_active_dimensions():
+    torch.manual_seed(0)
+    X = initial_design(3, 12, seed=0)
+    Y = -((X - 0.5) ** 2).sum(dim=-1)
+    state = TurboState(dim=1, batch_size=4, best_value=float(Y.max()), length=1.6)
+    X_next = propose_batch(X, Y, state, batch_size=4, active=[1])
+    best = X[Y.argmax()]
+    torch.testing.assert_close(X_next[:, [0, 2]], best[[0, 2]].expand(4, 2))
+
+
+@pytest.mark.unit
+def test_next_block_batch_design_changes_only_the_block():
+    x_default = torch.tensor([0.25, 0.25, 0.25], dtype=torch.float64)
+    x_next, state = next_block_batch([], [0, 2], None, n_init=5, batch_size=2, x_default=x_default)
+    assert state is None
+    torch.testing.assert_close(x_next[0], x_default)
+    assert torch.all(x_next[:, 1] == 0.25)
+    history = [Evaluation(0, tuple(x.tolist()), 0.0, None) for x in x_next]
+    x_next, _ = next_block_batch(history, [0, 2], None, n_init=5, batch_size=2, x_default=x_default)
+    torch.testing.assert_close(x_next[:, [0, 2]], initial_design(2, 5, seed=0)[2:4])
+
+
+@pytest.mark.unit
+def test_next_block_batch_starts_a_phase_with_a_trust_region_of_the_block():
+    torch.manual_seed(0)
+    xs = initial_design(DIM, 6, seed=0)
+    history = evaluations(0, xs)
+    x_default = xs[0]
+    x_next, state = next_block_batch(
+        history, [1], None, n_init=6, batch_size=2, x_default=x_default, length=1.6
+    )
+    best_value = max(e.reward for e in history)
+    assert state == TurboState(dim=1, batch_size=2, length=1.6, best_value=best_value)
+    best = xs[torch.tensor([e.reward for e in history]).argmax()]
+    assert torch.all(x_next[:, 0] == best[0])
+    # A phase's saved trust region is continued
+    saved = replace(state, length=0.2)
+    _, state = next_block_batch(history, [1], saved, n_init=6, batch_size=2, x_default=x_default)
+    assert state == saved
+
+
+@pytest.mark.unit
+def test_continue_state_never_restarts():
+    state = TurboState(dim=4, batch_size=2, best_value=1.0, length=0.01, length_min=0.01)
+    for _ in range(3 * state.failure_tolerance):
+        state = continue_state(state, [0.0, 0.0])
+    assert state.length == 0.01 and not state.restart_triggered

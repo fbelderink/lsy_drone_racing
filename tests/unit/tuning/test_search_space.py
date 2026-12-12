@@ -5,6 +5,9 @@ import pytest
 
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import default_params as pp_default_params
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_retuned import (
+    PARAMS_FILE as PP_SPLINE_RETUNE_FILE,
+)
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     PARAMS_FILE as PP_SPLINE_FILE,
 )
@@ -154,3 +157,60 @@ def test_pp_spline_start_must_not_change_unsearched_parameters(tmp_path: Path):
     start_file.write_text(text)
     with pytest.raises(ValueError, match="not searched"):
         pp_spline_space(start_file)
+
+
+@pytest.mark.unit
+def test_pp_spline_retune_defaults_reproduce_the_controllers_file():
+    space = SEARCH_SPACES["pp_spline_retune"]
+    params = load_params(
+        MPCCPPParams, PP_SPLINE_RETUNE_FILE, space.to_overrides(space.default_values())
+    )
+    expected = load_params(MPCCPPParams, PP_SPLINE_RETUNE_FILE)
+    assert params.weights.mu == pytest.approx(expected.weights.mu)
+    assert params.weights.r_v_theta == pytest.approx(expected.weights.r_v_theta)
+    assert params.weights.r_v_theta_unrevealed == pytest.approx(
+        expected.weights.r_v_theta_unrevealed
+    )
+    assert params.weights.q_rates_rp == pytest.approx(expected.weights.q_rates_rp)
+    np.testing.assert_allclose(params.weights.r_du, expected.weights.r_du)
+    assert params.sampling == expected.sampling
+    assert params.collision == expected.collision
+
+
+@pytest.mark.unit
+def test_pp_spline_retune_keeps_collision_weights_fixed():
+    space = SEARCH_SPACES["pp_spline_retune"]
+    names = {bound.name for bound in space.bounds}
+    assert len(names) == 13
+    assert not names & {"w_obs", "w_crash", "w_gate_pass", "q_rates_rp", "horizon"}
+    assert set(space.blocks["cost"]) | set(space.blocks["sampling"]) == names
+    corner = space.to_overrides(space.unit_to_values(np.ones(space.dim)))
+    params = load_params(MPCCPPParams, PP_SPLINE_RETUNE_FILE, corner)
+    collision = params.collision
+    assert (collision.w_obs, collision.w_crash, collision.w_gate_pass) == (1000.0, 1000.0, 1000.0)
+    assert collision.obstacle_sigma == 0.04
+    assert (params.weights.w_tunnel, params.weights.alpha) == (1000.0, 100.0)
+
+
+@pytest.mark.unit
+def test_pp_spline_retune_noise_penalties_follow_the_noise():
+    space = SEARCH_SPACES["pp_spline_retune"]
+    values = space.default_values()
+    base = space.to_overrides(values)
+    doubled_rp = space.to_overrides(values | {"sigma_roll_pitch": 2 * values["sigma_roll_pitch"]})
+    np.testing.assert_allclose(doubled_rp["r_du"], np.asarray(base["r_du"]) * [0.25, 0.25, 1, 1])
+    assert doubled_rp["q_rates_rp"] == pytest.approx(base["q_rates_rp"] / 4)
+    halved_thrust = space.to_overrides(values | {"sigma_thrust": values["sigma_thrust"] / 2})
+    np.testing.assert_allclose(halved_thrust["r_du"], np.asarray(base["r_du"]) * [1, 1, 1, 4])
+    assert halved_thrust["q_rates_rp"] == pytest.approx(base["q_rates_rp"])
+
+
+@pytest.mark.unit
+def test_block_indices_follow_the_bounds_order():
+    space = SEARCH_SPACES["pp_spline_retune"]
+    assert space.block_indices("cost") == tuple(range(9))
+    assert space.block_indices("sampling") == tuple(range(9, 13))
+    with pytest.raises(ValueError, match="no block"):
+        space.block_indices("other")
+    with pytest.raises(ValueError, match="no block"):
+        MPCC_PP_SPACE.block_indices("cost")

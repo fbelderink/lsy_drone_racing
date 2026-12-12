@@ -23,6 +23,9 @@ import numpy as np
 
 from lsy_drone_racing.control.attitude_mppi_mpcc_pmm import default_params as pmm_default_params
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp import default_params as pp_default_params
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_retuned import (
+    PARAMS_FILE as PP_SPLINE_RETUNE_PARAMS_FILE,
+)
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     PARAMS_FILE as PP_SPLINE_PARAMS_FILE,
 )
@@ -64,6 +67,8 @@ class SearchSpace:
         default_values: Returns the search variables of the controller's current defaults.
         with_start: Builds the space for a search that starts from the parameters in a given file
             instead of the controller's defaults; None if the space does not support it.
+        blocks: Names of the search variables of each block, for a search that tunes one block at
+            a time (`scripts/tune_mpcc.py tune-alternating`); None if the space has no blocks.
     """
 
     controller: str
@@ -71,11 +76,29 @@ class SearchSpace:
     to_overrides: Callable[[dict[str, float]], dict]
     default_values: Callable[[], dict[str, float]]
     with_start: Callable[[Path], SearchSpace] | None = None
+    blocks: dict[str, tuple[str, ...]] | None = None
 
     @property
     def dim(self) -> int:
         """Number of search variables."""
         return len(self.bounds)
+
+    def block_indices(self, block: str) -> tuple[int, ...]:
+        """Unit cube dimensions of the variables of one block.
+
+        Args:
+            block: Name of the block, a key of `blocks`.
+
+        Returns:
+            The dimensions in increasing order.
+
+        Raises:
+            ValueError: If the space has no block of this name.
+        """
+        if self.blocks is None or block not in self.blocks:
+            raise ValueError(f"The search space has no block {block!r}")
+        names = self.blocks[block]
+        return tuple(i for i, bound in enumerate(self.bounds) if bound.name in names)
 
     def unit_to_values(self, x: NDArray[np.floating]) -> dict[str, float]:
         """Map a point of the unit cube to the search variables.
@@ -308,6 +331,75 @@ def same_values(a: Any, b: Any, rel_tol: float = 1e-9) -> bool:
     return a == b
 
 
+# The spline MPCC++ with fixed tunnel, obstacle, crash and gate weights: its cost parameters and its
+# sampling parameters, tuned one block at a time
+PP_SPLINE_RETUNE_BLOCKS = {
+    "cost": (
+        "q_lag",
+        "q_contour_h",
+        "q_contour_v",
+        "r_du_scale",
+        "mu",
+        "v_pref",
+        "v_slow",
+        "a_lat",
+        "a_brake",
+    ),
+    "sampling": ("sigma_roll_pitch", "sigma_thrust", "sigma_dv_theta", "target_ess"),
+}
+# Wider than `pp_spline`'s, whose tuned values lay near these upper ends
+PP_SPLINE_RETUNE_RANGES = {"v_pref": (3.0, 30.0), "sigma_dv_theta": (1.0, 10.0)}
+PP_SPLINE_RETUNE_BOUNDS = tuple(
+    Bound(bound.name, *PP_SPLINE_RETUNE_RANGES[bound.name], bound.log)
+    if bound.name in PP_SPLINE_RETUNE_RANGES
+    else bound
+    for name in PP_SPLINE_RETUNE_BLOCKS["cost"] + PP_SPLINE_RETUNE_BLOCKS["sampling"]
+    for bound in PP_SPLINE_BOUNDS
+    if bound.name == name
+)
+# Converted by `mpcc_pp_overrides` itself or scaled with the noise
+PP_SPLINE_RETUNE_DIRECT = tuple(
+    bound.name
+    for bound in PP_SPLINE_RETUNE_BOUNDS
+    if bound.name not in ("r_du_scale", "mu", "v_pref", "v_slow")
+)
+
+
+def pp_spline_retune_space() -> SearchSpace:
+    """Search space of the spline MPCC++ with fixed collision weights, in two blocks.
+
+    The penalties on what the sampling noise causes follow the noise, so that a change of the noise
+    keeps their balance with the other costs: the roll and pitch command change weights and the
+    roll and pitch rate weight scale with (sigma_roll_pitch of the file / sigma_roll_pitch)^2, the
+    thrust command change weight with the same ratio of sigma_thrust. There is no yaw noise, so the
+    yaw weight only follows r_du_scale.
+
+    Returns:
+        The search space, whose defaults are the parameters of the controller's file.
+    """
+    start = load_params(MPCCPPParams, PP_SPLINE_RETUNE_PARAMS_FILE)
+    roll, pitch, yaw, thrust = start.weights.r_du
+
+    def to_overrides(values: dict[str, float]) -> dict:
+        rp_ratio = (start.sampling.sigma_roll_pitch / values["sigma_roll_pitch"]) ** 2
+        thrust_ratio = (start.sampling.sigma_thrust / values["sigma_thrust"]) ** 2
+        r_du_base = (roll * rp_ratio, pitch * rp_ratio, yaw, thrust * thrust_ratio)
+        overrides = mpcc_pp_overrides(values, PP_SPLINE_RETUNE_DIRECT, r_du_base)
+        return overrides | {"q_rates_rp": start.weights.q_rates_rp * rp_ratio}
+
+    def default_values() -> dict[str, float]:
+        values = mpcc_pp_default_values(start) | {"r_du_scale": 1.0}
+        return {bound.name: values[bound.name] for bound in PP_SPLINE_RETUNE_BOUNDS}
+
+    return SearchSpace(
+        "attitude_mppi_mpcc_pp_spline_retuned.py",
+        PP_SPLINE_RETUNE_BOUNDS,
+        to_overrides,
+        default_values,
+        blocks=PP_SPLINE_RETUNE_BLOCKS,
+    )
+
+
 MPCC_PMM_BOUNDS = (
     Bound("q_nom", 30.0, 1000.0, log=True),  # Contour weight away from gates
     Bound("q_wp", 30.0, 5000.0, log=True),  # Additional contour weight at gates
@@ -379,4 +471,9 @@ MPCC_PMM_SPACE = SearchSpace(
     "attitude_mppi_mpcc_pmm.py", MPCC_PMM_BOUNDS, mpcc_pmm_overrides, mpcc_pmm_default_values
 )
 
-SEARCH_SPACES = {"pp": MPCC_PP_SPACE, "pmm": MPCC_PMM_SPACE, "pp_spline": pp_spline_space()}
+SEARCH_SPACES = {
+    "pp": MPCC_PP_SPACE,
+    "pmm": MPCC_PMM_SPACE,
+    "pp_spline": pp_spline_space(),
+    "pp_spline_retune": pp_spline_retune_space(),
+}
