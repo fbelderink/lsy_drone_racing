@@ -1,6 +1,6 @@
 """Plot the results of `sweep.py`: finish rate and lap time per configuration.
 
-Reads `data/stage1_*.jsonl` and `data/stage2*.jsonl` next to this file, writes PNGs to `plots/`
+Reads `data/stage1_*.jsonl` and `data/stage2*.jsonl` next to this file, writes PNGs to `figures/`
 and prints the stage tables in Markdown:
 
     $ python results/itac_mppi/plot.py
@@ -16,7 +16,7 @@ import numpy as np
 from matplotlib.colors import LinearSegmentedColormap
 
 HERE = Path(__file__).parent
-PLOTS = HERE / "plots"
+PLOTS = HERE / "figures"
 ITERATIONS = (1, 2, 4, 8, 16)
 NUS = (0.999, 0.99, 0.9, 0.8, 0.6)
 MODES = ("adaptive", "fixed_lambda", "geometric", "itac")
@@ -59,7 +59,7 @@ def summarize(episodes: list[dict]) -> list[dict]:
                 "n_iterations": first.get("n_iterations", 1),
                 "cooling": first.get("cooling", "none"),
                 "nu": first.get("nu", np.nan),
-                "target_ess": first["target_ess"],
+                "target_ess": first.get("target_ess", np.nan),
                 "finish_rate": 100 * np.mean([e["finished"] for e in group]),
                 "lap_time": np.mean(times) if times else np.nan,
                 "episodes": len(group),

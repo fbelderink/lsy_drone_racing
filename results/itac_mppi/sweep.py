@@ -42,9 +42,10 @@ def configurations() -> dict[str, dict]:
     """All configurations of the sweep by name, as overrides of the controller's parameters.
 
     Returns:
-        Overrides by configuration name, e.g. "J4_itac_nu0.9_ess0.05". "J1_ess<x>" is plain MPPI.
+        Overrides by configuration name, e.g. "J4_itac_nu0.9_ess0.05". "J1_ess<x>" is plain MPPI,
+        "J1_default" the controller's TOML values without overrides.
     """
-    configs = {}
+    configs = {"J1_default": {}}
     for ess in TARGET_ESS:
         configs[f"J1_ess{ess}"] = {"target_ess": ess}
         for n in ITERATIONS:
