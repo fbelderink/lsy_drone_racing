@@ -127,6 +127,8 @@ class RealRaceCoreEnv:
             drone_name=self.drone_name,
         )
         self._ros_connector = ROSConnector(estimator_names=self.drone_names, timeout=10.0)
+        # Battery voltage in V and charge in % before arming, None if it could not be read
+        self.battery: tuple[float, int] | None = None
         # Dynamic data
         self.data = EnvData.create(
             n_drones=self.n_drones, n_gates=self.n_gates, n_obstacles=self.n_obstacles
@@ -167,6 +169,7 @@ class RealRaceCoreEnv:
         self.data.reset(np.stack([self._ros_connector.est_pos[n] for n in self.drone_names]))
 
         self.drone.connect(timeout=10.0)
+        self.battery = self._read_battery()
         self.drone.reset(arm=True)
 
         return self.obs(), self.info()
@@ -205,6 +208,16 @@ class RealRaceCoreEnv:
         self.data.last_drone_pos[...] = drone_pos
         self.data.taken_off |= drone_pos[self.rank, 2] > 0.1
         return self.obs(), self.reward(), self.terminated(), self.truncated(), self.info()
+
+    def _read_battery(self) -> tuple[float, int] | None:
+        """Read the resting battery voltage and charge before arming. A failure does not stop."""
+        try:
+            vbat, level = self.drone.read_battery()
+        except Exception as exc:
+            logger.warning(f"Reading the battery of {self.drone_name} failed: {exc}")
+            return None
+        logger.info(f"Battery of {self.drone_name}: {vbat:.2f} V ({level} %)")
+        return vbat, level
 
     def obs(self) -> dict[str, NDArray]:
         """Return the observation of the environment."""

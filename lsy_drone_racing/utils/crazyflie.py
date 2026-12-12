@@ -6,6 +6,7 @@ import asyncio
 import logging
 import multiprocessing as mp
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -30,6 +31,48 @@ logger = logging.getLogger(__name__)
 __all__ = ["Crazyflie"]
 
 _POWER_CYCLE_BOOT_WAIT = 3.0  # 3 seconds is sufficient for a reboot
+
+TELEMETRY_BLOCKS: dict[str, tuple[str, ...]] = {
+    # Thrust as the firmware received it and commanded it, and as the drone produced it. A log block
+    # carries at most 26 bytes: this one 24 (F32: 4 bytes, U16: 2 bytes).
+    # - ctrltarget.thrust: the thrust setpoint as received after the radio, in PWM units
+    # - controller.cmd_thrust: the collective thrust the Mellinger controller commands, in PWM units
+    # - acc.z: specific force along the body z axis from the IMU in g; thrust ~ mass * 9.81 * acc.z
+    # - pm.vbat: battery voltage in V, under load during the flight
+    # - motor.m1-4: motor commands after the firmware's cap and battery compensation, 0 to 65535
+    "thrust": (
+        "ctrltarget.thrust",
+        "controller.cmd_thrust",
+        "acc.z",
+        "pm.vbat",
+        "motor.m1",
+        "motor.m2",
+        "motor.m3",
+        "motor.m4",
+    ),
+    # Motor commands before the cap (a request above 65535 is clipped in motor.m1-4) and the motor
+    # speeds the brushless ESCs report in RPM. 24 bytes
+    "motors": (
+        "motor.m1req",
+        "motor.m2req",
+        "motor.m3req",
+        "motor.m4req",
+        "motor.m1_rpm",
+        "motor.m2_rpm",
+        "motor.m3_rpm",
+        "motor.m4_rpm",
+    ),
+    # Attitude setpoint as received and the onboard estimate the attitude controller tracks, in deg,
+    # in the firmware's sign convention. 20 bytes
+    "attitude": (
+        "ctrltarget.roll",
+        "ctrltarget.pitch",
+        "stateEstimate.roll",
+        "stateEstimate.pitch",
+        "stateEstimate.yaw",
+    ),
+}
+"""Onboard variables streamed by `Crazyflie.start_telemetry`, one log block per entry."""
 
 
 class Crazyflie:
@@ -75,6 +118,9 @@ class Crazyflie:
         self._loop_thread: threading.Thread | None = None
         self._estimator_stop_event: Event | None = None
         self._estimator_future: Future[None] | None = None
+        # Telemetry samples (host time, firmware time in ms, values) per block, see start_telemetry
+        self._telemetry: dict[str, list[tuple[float, int, dict[str, float]]]] = {}
+        self._telemetry_futures: list[Future[None]] = []
 
     @classmethod
     def from_radio(
@@ -122,6 +168,55 @@ class Crazyflie:
     def send_external_pose(self) -> None:
         """Send an external mocap pose to the Crazyflie estimator."""
         self._run(self._send_external_pose)
+
+    def read_battery(self, timeout: float = 2.0) -> tuple[float, int]:
+        """Read the battery voltage in V and the charge level in % from the drone.
+
+        Read before arming, the voltage is the resting voltage of the pack.
+        """
+        return self._run(self._read_battery, timeout)
+
+    def start_telemetry(self, period_ms: int = 10) -> None:
+        """Stream the onboard variables of `TELEMETRY_BLOCKS` in the background.
+
+        Every sample is stored with the host time `time.perf_counter()` at which it arrived and the
+        firmware's timestamp in ms. The firmware samples every block exactly every `period_ms`, the
+        arrival adds the radio's latency and jitter. Variables the firmware does not know are
+        skipped with a warning, as is a block that cannot be created. The streams run until `close`.
+
+        Args:
+            period_ms: Sampling period of every block in ms, 10 to 2550.
+        """
+        if self._loop_thread is None:
+            raise RuntimeError("Telemetry needs a connected drone, call connect first.")
+        streams = self._run(self._start_telemetry_blocks, period_ms)
+        for name, stream in streams.items():
+            samples = self._telemetry.setdefault(name, [])
+            future = asyncio.run_coroutine_threadsafe(
+                self._read_telemetry(name, stream, samples), self._loop
+            )
+            self._telemetry_futures.append(future)
+
+    def telemetry(self) -> dict[str, dict[str, NDArray]]:
+        """The telemetry recorded so far, also after `close`.
+
+        Returns:
+            Per block, the arrays (N,) `t` (host `time.perf_counter()` time of arrival in s),
+            `fw_time_ms` (firmware timestamp) and one per variable, named as in `TELEMETRY_BLOCKS`.
+        """
+        out = {}
+        for name, samples in self._telemetry.items():
+            samples = list(samples)  # a snapshot, the reader may still be appending
+            if not samples:
+                continue
+            fields = {
+                "t": np.array([s[0] for s in samples], dtype=np.float64),
+                "fw_time_ms": np.array([s[1] for s in samples], dtype=np.int64),
+            }
+            for var in samples[0][2]:
+                fields[var] = np.array([s[2][var] for s in samples])
+            out[name] = fields
+        return out
 
     def send_action_attitude(
         self,
@@ -216,6 +311,11 @@ class Crazyflie:
         """Emergency-stop, stop the estimator updater, disconnect, and close the event loop."""
         if self._loop.is_closed():
             return
+        for future in self._telemetry_futures:  # the recorded samples stay, see telemetry()
+            future.cancel()
+        if self._telemetry_futures and self._loop_thread is not None:
+            self._run(asyncio.sleep, 0.01)  # let the readers finish their cancellation
+        self._telemetry_futures = []
         try:
             if emergency_stop and self.is_connected:
                 self._run(self._emergency_stop)
@@ -354,6 +454,48 @@ class Crazyflie:
         pos = self._ros_connector.tf_pos[self.drone_name]
         quat = self._ros_connector.tf_quat[self.drone_name]
         await self.cf.localization().external_pose().send_external_pose(pos=pos, quat=quat)
+
+    async def _read_battery(self, timeout: float) -> tuple[float, int]:
+        block = await self.cf.log().create_block()
+        await block.add_variable("pm.vbat")
+        await block.add_variable("pm.batteryLevel")
+        stream = await block.start(100)
+        try:
+            sample = await asyncio.wait_for(stream.next(), timeout=timeout)
+        finally:
+            await stream.stop()
+        return float(sample.data["pm.vbat"]), int(sample.data["pm.batteryLevel"])
+
+    async def _start_telemetry_blocks(self, period_ms: int) -> dict[str, Any]:
+        log = self.cf.log()
+        available = set(log.names())
+        streams = {}
+        for name, variables in TELEMETRY_BLOCKS.items():
+            missing = [v for v in variables if v not in available]
+            if missing:
+                logger.warning(f"Telemetry block {name}: the firmware has no {', '.join(missing)}")
+            variables = [v for v in variables if v in available]
+            if not variables:
+                continue
+            try:
+                block = await log.create_block()
+                for var in variables:
+                    await block.add_variable(var)
+                streams[name] = await block.start(period_ms)
+            except CrazyflieError as exc:
+                logger.warning(f"Telemetry block {name} could not be started: {exc}")
+        return streams
+
+    async def _read_telemetry(
+        self, name: str, stream: Any, samples: list[tuple[float, int, dict[str, float]]]
+    ) -> None:
+        """Append every sample of a log stream until cancelled or the link fails."""
+        try:
+            while True:
+                sample = await stream.next()
+                samples.append((time.perf_counter(), int(sample.timestamp), dict(sample.data)))
+        except CrazyflieError as exc:
+            logger.warning(f"Telemetry block {name} stopped: {exc}")
 
     async def _update_estimators(self, stop_event: Event) -> None:
         """Continuously send the mocap pose to the Crazyflie estimator until stopped."""
