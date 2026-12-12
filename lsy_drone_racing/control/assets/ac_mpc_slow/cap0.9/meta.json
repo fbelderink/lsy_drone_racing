@@ -1,0 +1,26 @@
+{
+  "mode": "mpc",
+  "horizon": 2,
+  "dt": 0.02,
+  "drone": "cf21B_500",
+  "config": "real_track.toml",
+  "n_envs": 1000,
+  "seed": 0,
+  "hours": 1,
+  "init_from": "lsy_drone_racing/control/assets/ac_mpc",
+  "opponent_controller": null,
+  "opponent_policy": null,
+  "opponent_drones": [
+    1
+  ],
+  "own_width": 0,
+  "imitate_from": null,
+  "imitate": null,
+  "thrust_cap": 0.9,
+  "iteration": 1,
+  "env_steps": 250000,
+  "eval_finish_rate": 1.0,
+  "eval_lap_time": 16.449098587036133,
+  "eval_mean_gates": 23.0,
+  "eval_win_rate": 1.0
+}

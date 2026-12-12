@@ -1,0 +1,51 @@
+{
+  "mode": "mpc_lstm",
+  "horizon": 2,
+  "dt": 0.02,
+  "drone": "cf21B_500",
+  "config": "multi_real_track.toml",
+  "n_envs": 1000,
+  "seed": 0,
+  "hours": 5,
+  "init_from": "lsy_drone_racing/control/assets/ac_mpc_opp/lstm/phase1",
+  "opponent_mix": [
+    0.45,
+    0.45,
+    0.1,
+    0.0
+  ],
+  "fixed_policies": [
+    "lsy_drone_racing/control/assets/ac_mpc_slow/cap0.75",
+    "lsy_drone_racing/control/assets/ac_mpc_slow/cap0.8",
+    "lsy_drone_racing/control/assets/ac_mpc_slow/cap0.85",
+    "lsy_drone_racing/control/assets/ac_mpc_slow/cap0.9",
+    "lsy_drone_racing/control/assets/ac_mpc_slow/cap0.95"
+  ],
+  "lstm_policy": "lsy_drone_racing/control/assets/ac_mpc_lstm",
+  "eval_mix": [
+    0.45,
+    0.45,
+    0.1,
+    0.0
+  ],
+  "swap_prob": 0.5,
+  "thrust_scale_prob": 0.0,
+  "rewards": {
+    "crash": -15.0,
+    "overtake": 15.0,
+    "ahead": 10.0,
+    "behind": 5.0,
+    "opponent_crash": 10.0
+  },
+  "freeze_minutes": 0.0,
+  "kept_lr_scale": 1.0,
+  "opponent_net": "lstm",
+  "opponent_width": 32,
+  "own_width": 64,
+  "iteration": 182,
+  "env_steps": 45500000,
+  "eval_finish_rate": 0.3799999952316284,
+  "eval_lap_time": 16.508947372436523,
+  "eval_mean_gates": 9.164999961853027,
+  "eval_win_rate": 0.13499999046325684
+}
