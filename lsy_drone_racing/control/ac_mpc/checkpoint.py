@@ -4,6 +4,9 @@ Recurrent policies (meta `mode` "mpc_lstm", `ppo_recurrent.py`) also store the o
 statistics and the parameters of the actor's and the critic's opponent network; their layers are in
 the meta (`networks.RecurrentArch`). The first recurrent policies had one LSTM shared by actor and
 critic (`params["lstm"]`): `load` gives it to both, which computes the same.
+
+The meta's `dynamics` names the prediction model of the policy's MPC; checkpoints without it use
+so_rpy.
 """
 
 from __future__ import annotations
@@ -16,7 +19,12 @@ import jax.numpy as jnp
 import numpy as np
 from flax import serialization
 
-from lsy_drone_racing.control.ac_mpc.model import cap_thrust, denormalize_action, load_model_params
+from lsy_drone_racing.control.ac_mpc.model import (
+    SO_RPY,
+    cap_thrust,
+    denormalize_action,
+    load_model_params,
+)
 from lsy_drone_racing.control.ac_mpc.networks import (
     Carry,
     OpponentNet,
@@ -97,20 +105,34 @@ def load(directory: Path) -> tuple[dict, dict[str, Any]]:
     return tree, meta
 
 
-def load_policy(directory: Path) -> tuple[Callable[[dict[str, Array]], Array], dict[str, Any]]:
+def dynamics(meta: dict[str, Any]) -> str:
+    """The prediction model of a checkpoint's MPC: so_rpy unless its meta names another.
+
+    Args:
+        meta: The checkpoint's settings.
+
+    Returns:
+        "so_rpy" or "so_rpy_rotor_drag".
+    """
+    return meta.get("dynamics", SO_RPY)
+
+
+def load_policy(directory: Path) -> tuple[Callable[..., Array], dict[str, Any]]:
     """A saved policy's mean action as a pure JAX function of one drone's env observation.
 
     Args:
         directory: Checkpoint directory.
 
     Returns:
-        `act(drone_obs)`, which maps one drone's observation (no drone axis) to the action
-        [roll, pitch, yaw, thrust] clipped to the action limits, and the checkpoint's settings.
-        A policy trained with a thrust cap (meta `thrust_cap`) keeps it: its MPC bounds the
-        thrust, and the action's thrust is clipped at the cap.
+        `act(drone_obs, thrust_estimate=0.0)`, which maps one drone's observation (no drone axis)
+        to the action [roll, pitch, yaw, thrust] clipped to the action limits, and the
+        checkpoint's settings. A rotor-drag MPC (meta `dynamics`) needs the estimate of the
+        delayed thrust command (N, `model.update_thrust_estimate`); so_rpy ignores it. A policy
+        trained with a thrust cap (meta `thrust_cap`) keeps it: its MPC bounds the thrust, and
+        the action's thrust is clipped at the cap.
     """
     tree, meta = load(directory)
-    model = load_model_params(meta["drone"])
+    model = load_model_params(meta["drone"], dynamics(meta))
     own_width = meta.get("own_width", 0)
     thrust_cap = meta.get("thrust_cap")
     _, actor_mean = build_actor(
@@ -119,9 +141,10 @@ def load_policy(directory: Path) -> tuple[Callable[[dict[str, Array]], Array], d
     actor_params = tree["params"]["actor"]
     stats = RunningStats(jnp.asarray(tree["obs_mean"]), jnp.asarray(tree["obs_var"]), 1.0)
 
-    def act(drone_obs: dict[str, Array]) -> Array:
+    def act(drone_obs: dict[str, Array], thrust_estimate: Array | float = 0.0) -> Array:
         features = stats.normalize(policy_observation(drone_obs))
-        mean = actor_mean(actor_params, features, mpc_state(drone_obs))
+        state = jnp.append(mpc_state(drone_obs), thrust_estimate)
+        mean = actor_mean(actor_params, features, state)
         return cap_thrust(denormalize_action(mean, model), model, thrust_cap)
 
     return act, meta
@@ -144,11 +167,13 @@ def load_recurrent_policy(
         step: it advances the opponent network.
 
     Raises:
-        ValueError: If the checkpoint is not a recurrent policy.
+        ValueError: If the checkpoint is not a recurrent policy, or its MPC is not so_rpy.
     """
     tree, meta = load(directory)
     if meta["mode"] != RECURRENT_MODE:
         raise ValueError(f"{directory} holds a {meta['mode']} policy, not {RECURRENT_MODE}")
+    if dynamics(meta) != SO_RPY:
+        raise ValueError(f"Recurrent policies with {dynamics(meta)} MPCs are not supported")
     model = load_model_params(meta["drone"])
     arch = RecurrentArch.from_meta(meta)
     _, actor_mean = build_recurrent_actor(meta["horizon"], model, meta["dt"], arch.own_width)

@@ -32,6 +32,7 @@ import numpy as np
 from jax.experimental import io_callback
 
 from lsy_drone_racing.control.ac_mpc import checkpoint
+from lsy_drone_racing.control.ac_mpc.model import SO_RPY
 from lsy_drone_racing.utils import load_controller
 
 if TYPE_CHECKING:
@@ -131,8 +132,13 @@ def policy_opponent(directory: Path, drones: tuple[int, ...]) -> JaxOpponent:
 
     Returns:
         The opponent.
+
+    Raises:
+        ValueError: If the policy's MPC is not so_rpy: the opponent keeps no thrust estimate.
     """
-    act, _ = checkpoint.load_policy(directory)
+    act, meta = checkpoint.load_policy(directory)
+    if checkpoint.dynamics(meta) != SO_RPY:
+        raise ValueError(f"Opponent policies with {checkpoint.dynamics(meta)} MPCs not supported")
 
     def policy(world_obs: dict[str, Array], rank: int) -> Array:
         return act(jax.tree.map(lambda v: v[rank], world_obs))

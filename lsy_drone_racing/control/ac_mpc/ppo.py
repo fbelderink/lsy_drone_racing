@@ -154,6 +154,7 @@ class Episodes(NamedTuple):
     missed: Array
     idle: Array
     outside: Array
+    too_close: Array
     truncated: Array
     start_count: Array  # Episodes that started at the track's start
     start_finished: Array
@@ -165,7 +166,7 @@ class Transition(NamedTuple):
     """One env step of all agents."""
 
     obs: Array  # Normalized observation (n_agents, n_obs)
-    mpc_state: Array  # (n_agents, 12)
+    mpc_state: Array  # (n_agents, 12), or (n_agents, 13) for a rotor-drag MPC
     action: Array  # Sampled normalized action (n_agents, 4)
     log_prob: Array
     value: Array
@@ -183,7 +184,7 @@ class TrainState:
     obs_stats: RunningStats
     env_state: EnvState
     obs: Array  # Raw observations of the current env states (n_agents, n_obs)
-    mpc_state: Array  # (n_agents, 12)
+    mpc_state: Array  # (n_agents, 12), or (n_agents, 13) for a rotor-drag MPC
     episode_return: Array  # Return of the running episodes (n_agents,)
     reward_stats: RunningStats  # Statistics of the discounted return, for reward scaling
     discounted_return: Array  # Discounted return of the running episodes (n_agents,)
@@ -429,6 +430,7 @@ class PPO:
             missed=info.missed.sum(),
             idle=info.idle.sum(),
             outside=info.outside.sum(),
+            too_close=info.too_close.sum(),
             truncated=info.truncated.sum(),
             start_count=start_ended.sum(),
             start_finished=start_finished.sum(),

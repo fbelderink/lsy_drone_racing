@@ -156,7 +156,7 @@ def build_actor(
     Returns:
         The flax module (initialized with an observation) and `mean(params, obs, mpc_state)`,
         which returns the policy mean in normalized action space for one observation (n_obs,)
-        and MPC state (12,).
+        and MPC state (12,), or (13,) with the delayed thrust estimate.
 
     Raises:
         ValueError: For an unknown mode, or an AC-MLP actor with an own layer or a thrust cap.

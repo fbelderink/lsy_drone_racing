@@ -16,6 +16,11 @@ Optionally, the first input's thrust is bounded from above (`thrust_cap`): if th
 thrust exceeds the bound, the thrust is fixed at it and roll, pitch and yaw minimize the first
 stage's quadratic model (its cost plus the cost-to-go of the later stages) for that thrust. This
 is the exact solution of the bounded first-stage problem; the later stages stay unconstrained.
+
+The cost map always gives costs for tau = [12 states, 4 inputs]. With the so_rpy_rotor_drag model,
+the 13th state (the delayed thrust) gets the fixed cost `THRUST_STATE_COST` with no linear term,
+so the same network output works with both models. States of 13 entries can also be given to the
+so_rpy model, which ignores the 13th.
 """
 
 from __future__ import annotations
@@ -24,14 +29,23 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from lsy_drone_racing.control.ac_mpc.model import N_STATE, ModelParams, hover_thrust, step
+from lsy_drone_racing.control.ac_mpc.model import (
+    N_STATE,
+    ModelParams,
+    has_thrust_state,
+    hover_thrust,
+    state_size,
+    step,
+)
+
+THRUST_STATE_COST = 0.1  # Hessian entry of the delayed thrust state (the cost map's Q_MIN)
 
 
 def nominal_inputs(x0: Array, horizon: int, params: ModelParams) -> Array:
     """The linearization inputs: level attitude at the current yaw and hover thrust.
 
     Args:
-        x0: Initial state with shape (12,).
+        x0: Initial state with shape (n,).
         horizon: Number of stages T.
         params: Model parameters.
 
@@ -46,13 +60,13 @@ def linearize(xs: Array, us: Array, params: ModelParams, dt: float) -> Array:
     """Jacobians F_t = [df/dx, df/du] of the discrete dynamics along a trajectory.
 
     Args:
-        xs: States with shape (T, 12).
+        xs: States with shape (T, n).
         us: Inputs with shape (T, 4).
         params: Model parameters.
         dt: Step length in s.
 
     Returns:
-        F with shape (T, 12, 16).
+        F with shape (T, n, n + 4).
     """
 
     def jac(x: Array, u: Array) -> Array:
@@ -66,13 +80,13 @@ def rollout(x0: Array, us: Array, params: ModelParams, dt: float) -> Array:
     """States x_0 ... x_{T-1} reached with the inputs u_0 ... u_{T-2}.
 
     Args:
-        x0: Initial state with shape (12,).
+        x0: Initial state with shape (n,).
         us: Inputs with shape (T, 4); the last one is not simulated.
         params: Model parameters.
         dt: Step length in s.
 
     Returns:
-        The states with shape (T, 12).
+        The states with shape (T, n).
     """
 
     def step_fn(x: Array, u: Array) -> tuple[Array, Array]:
@@ -86,17 +100,17 @@ def lqr_gains(F: Array, cost_diag: Array, cost_grad: Array) -> tuple[Array, Arra
     """Riccati recursion of the LQR problem in the deviations from the nominal trajectory.
 
     Args:
-        F: Dynamics Jacobians with shape (T, 12, 16); the last stage has no successor and is
+        F: Dynamics Jacobians with shape (T, n, n + 4); the last stage has no successor and is
             ignored.
-        cost_diag: Diagonal of the stage cost Hessians with shape (T, 16).
-        cost_grad: Stage cost gradients at the nominal trajectory with shape (T, 16).
+        cost_diag: Diagonal of the stage cost Hessians with shape (T, n + 4).
+        cost_grad: Stage cost gradients at the nominal trajectory with shape (T, n + 4).
 
     Returns:
-        Feedforward terms k with shape (T, 4), feedback gains K with shape (T, 4, 12), and the
+        Feedforward terms k with shape (T, 4), feedback gains K with shape (T, 4, n), and the
         input Hessians Q_uu with shape (T, 4, 4) and gradients q_u with shape (T, 4) of each
         stage's quadratic model (stage cost plus cost-to-go).
     """
-    n = N_STATE
+    n = F.shape[1]
     F = F.at[-1].set(0.0)  # x_T is not part of the problem
 
     def backward(carry: tuple[Array, Array], stage: tuple) -> tuple[tuple, tuple]:
@@ -142,6 +156,28 @@ def capped_step(du: Array, u_nom: Array, Q_uu: Array, q_u: Array, thrust_cap: fl
     return jnp.where(u_nom[3] + du[3] > thrust_cap, capped, du)
 
 
+def full_cost(cost_diag: Array, cost_lin: Array, params: ModelParams) -> tuple[Array, Array]:
+    """The stage costs over the model's tau, from the cost map's costs over 12 states and 4 inputs.
+
+    Args:
+        cost_diag: Hessian diagonals over [12 states, 4 inputs] with shape (T, 16).
+        cost_lin: Linear terms with shape (T, 16).
+        params: Model parameters.
+
+    Returns:
+        Hessian diagonals and linear terms with shape (T, n + 4): unchanged for so_rpy; for the
+        rotor-drag model with the fixed cost of the delayed thrust inserted after the 12 states.
+    """
+    if not has_thrust_state(params):
+        return cost_diag, cost_lin
+    horizon = cost_diag.shape[0]
+    thrust_diag = jnp.full((horizon, 1), THRUST_STATE_COST)
+    thrust_lin = jnp.zeros((horizon, 1))
+    cost_diag = jnp.concatenate((cost_diag[:, :N_STATE], thrust_diag, cost_diag[:, N_STATE:]), 1)
+    cost_lin = jnp.concatenate((cost_lin[:, :N_STATE], thrust_lin, cost_lin[:, N_STATE:]), 1)
+    return cost_diag, cost_lin
+
+
 def solve(
     x0: Array,
     cost_diag: Array,
@@ -153,8 +189,11 @@ def solve(
     """First input of one iLQR iteration from a hover rollout.
 
     Args:
-        x0: Initial state with shape (12,).
-        cost_diag: Diagonal q_t of the stage cost Hessians with shape (T, 16), positive.
+        x0: Initial state with shape (12,) or (13,): [pos, rpy, vel, rpy rates], optionally
+            followed by the delayed thrust estimate, which the rotor-drag model needs and so_rpy
+            ignores.
+        cost_diag: Diagonal q_t of the stage cost Hessians over [12 states, 4 inputs] with shape
+            (T, 16), positive.
         cost_lin: Linear terms p_t of the stage costs with shape (T, 16).
         params: Model parameters.
         dt: Step length in s.
@@ -164,6 +203,8 @@ def solve(
         The input u_0 = [roll, pitch, yaw, thrust] with shape (4,), not clipped to the action
         limits; with `thrust_cap`, its thrust is at most the cap.
     """
+    x0 = x0[: state_size(params)]
+    cost_diag, cost_lin = full_cost(cost_diag, cost_lin, params)
     horizon = cost_diag.shape[0]
     us = nominal_inputs(x0, horizon, params)
     xs = rollout(x0, us, params, dt)

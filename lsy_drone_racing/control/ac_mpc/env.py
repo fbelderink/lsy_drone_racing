@@ -32,6 +32,11 @@ with probability `swap_prob`, and with probability `thrust_scale_prob` one drone
 scaled by a factor drawn from `THRUST_SCALE_RANGE` for the episode (a drained battery): drone 1's
 against a fixed or recurrent opponent, a random drone's in self-play, none against a hovering one.
 
+For an MPC with the so_rpy_rotor_drag model (`mpc_dynamics`), the env keeps an estimate of each
+drone's delayed thrust from the thrust commands it applied, and appends it to the MPC state. With
+`clearance`, coming closer to a gate or a pole than a margin (`clearance.too_close`, true poses)
+also counts as a crash, so that the policy learns to keep away from them.
+
 In two-drone worlds, `RewardConfig` can make a gate pass's reward depend on the lead over the other
 drone (`race_gate_reward`) and add a bonus for outlasting it (`race_bonus`), except against a
 hovering one, which does not race.
@@ -46,8 +51,16 @@ import jax.numpy as jnp
 import numpy as np
 from crazyflow.dynamics import Dynamics, load_params
 
+from lsy_drone_racing.control.ac_mpc.clearance import too_close
 from lsy_drone_racing.control.ac_mpc.hover import hover_action, hover_point
-from lsy_drone_racing.control.ac_mpc.model import load_model_params
+from lsy_drone_racing.control.ac_mpc.model import (
+    ROTOR_DRAG,
+    SO_RPY,
+    has_thrust_state,
+    load_model_params,
+    thrust_estimate_start,
+    update_thrust_estimate,
+)
 from lsy_drone_racing.control.ac_mpc.observation import (
     gate_pose,
     mpc_state,
@@ -121,6 +134,8 @@ class EnvState(NamedTuple):
     opponent_carry: Carry
     thrust_scale: Array  # Factor of each drone's thrust command in this episode (n_envs, n_drones)
     fixed_index: Array  # Which of the fixed opponents flies drone 1 of each world (n_envs,)
+    # Estimated delayed thrust command of each drone (N), (n_envs * n_drones,), see `mpc_dynamics`
+    thrust_estimate: Array
 
 
 class RaceOutcome(NamedTuple):
@@ -141,6 +156,7 @@ class StepInfo(NamedTuple):
     missed: Array
     idle: Array
     outside: Array  # Left the safety limits (also counted in `crashed`)
+    too_close: Array  # Came closer to a gate or pole than the clearance (also in `crashed`)
     truncated: Array
     # Finished, and the other drone of the world (if any) had not finished before
     won: Array
@@ -352,6 +368,8 @@ class TrainEnv:
         thrust_scale_prob: float = 0.0,
         rewards: RewardConfig = RewardConfig(),  # noqa: B008, immutable
         thrust_cap: float | None = None,
+        mpc_dynamics: str = SO_RPY,
+        clearance: tuple[float, float] | None = None,
     ):
         """Build the core env from a race config.
 
@@ -374,6 +392,10 @@ class TrainEnv:
             rewards: Weights of the reward terms; race bonuses need two drones.
             thrust_cap: Optional fraction of the thrust limit at which the trained drones' thrust
                 commands are clipped in every world (a drone with less maximal thrust).
+            mpc_dynamics: Prediction model of the policy's MPC, "so_rpy" or "so_rpy_rotor_drag";
+                for the latter, the MPC states get the delayed thrust estimate as 13th entry.
+            clearance: Optional smallest allowed clearance (m) of the drones to the gates and to
+                the poles; coming closer counts as a crash.
 
         Raises:
             ValueError: If the control mode is not "attitude", the opponent flies drones that
@@ -414,6 +436,10 @@ class TrainEnv:
         self.rewards = rewards
         self.thrust_cap = thrust_cap
         self._thrust_limit = float(load_model_params(config.sim.drone).action_high[3])
+        self.mpc_model = load_model_params(config.sim.drone, mpc_dynamics)
+        # The thrust estimate always follows the rotor-drag model's lag; so_rpy MPCs ignore it
+        self._thrust_model = load_model_params(config.sim.drone, ROTOR_DRAG)
+        self.clearance = clearance
         self.core = RaceCoreEnv(
             n_envs=n_envs,
             n_drones=self.n_drones,
@@ -576,6 +602,9 @@ class TrainEnv:
             opponent_carry=self._opponent_start_carry(),
             thrust_scale=thrust_scale,
             fixed_index=fixed_index,
+            thrust_estimate=thrust_estimate_start(
+                self._thrust_model, jnp.repeat(mid_track, n_drones)
+            ),
         )
 
     def _opponent_start_carry(self) -> Carry:
@@ -667,10 +696,15 @@ class TrainEnv:
             state: The state of all worlds.
 
         Returns:
-            Observations with shape (n_agents, N_OBS) and MPC states with shape (n_agents, 12).
+            Observations with shape (n_agents, N_OBS) and MPC states with shape (n_agents, 12),
+            or (n_agents, 13) with the delayed thrust estimate for a rotor-drag MPC.
         """
-        drones = jax.tree.map(lambda v: v[self._agent_rows], agent_obs(state.data))
-        return jax.vmap(policy_observation)(drones), jax.vmap(mpc_state)(drones)
+        rows = self._agent_rows
+        drones = jax.tree.map(lambda v: v[rows], agent_obs(state.data))
+        states = jax.vmap(mpc_state)(drones)
+        if has_thrust_state(self.mpc_model):
+            states = jnp.concatenate((states, state.thrust_estimate[rows, None]), axis=-1)
+        return jax.vmap(policy_observation)(drones), states
 
     def observe_opponents(self, state: EnvState) -> tuple[Array, Array, Array]:
         """What each agent sees of the other drone of its world (two-drone configs only).
@@ -735,6 +769,10 @@ class TrainEnv:
         actions = jnp.zeros((n, n_drones, 4)).at[:, trained].set(action.reshape(n, -1, 4))
         if self.thrust_cap is not None:
             actions = actions.at[:, trained, 3].min(self.thrust_cap * self._thrust_limit)
+        # The policy knows its own commands, but not the battery's thrust factor
+        thrust_estimate = update_thrust_estimate(
+            state.thrust_estimate, actions[..., 3].reshape(-1), self._thrust_model, self.dt
+        )
         opponent_carry = state.opponent_carry
         if self.opponent_mix is not None:
             actions, opponent_carry = self._mixed_actions(state, actions)
@@ -763,7 +801,17 @@ class TrainEnv:
             after["pos"], self._limit_low, self._limit_high
         )
         outside = racing & outside & ~terminated & ~finished
-        crashed = (racing & terminated & ~finished) | outside
+        close = jnp.zeros_like(outside)
+        if self.clearance is not None:
+            close = jax.vmap(too_close, in_axes=(0, 0, 0, 0, None, None))(
+                after["pos"],
+                jnp.repeat(data.gates_pos, n_drones, axis=0),
+                jnp.repeat(data.gates_quat, n_drones, axis=0),
+                jnp.repeat(data.obstacles_pos, n_drones, axis=0),
+                *self.clearance,
+            )
+            close = racing & close & ~terminated & ~finished
+        crashed = (racing & terminated & ~finished) | outside | close
         crossed, radius = jax.vmap(plane_crossing)(prev_pos, after["pos"], target_pos, target_rot)
         missed = racing & crossed & (radius < MISS_RADIUS) & ~passed & ~crashed
         idle = (
@@ -806,6 +854,7 @@ class TrainEnv:
             missed=(missed & counted)[rows],
             idle=(idle & counted)[rows],
             outside=(outside & counted)[rows],
+            too_close=(close & counted)[rows],
             truncated=(truncated & ~(crashed | finished | missed | idle) & counted)[rows],
             won=(race.won & counted)[rows],
             collided=(race.collided & counted)[rows],
@@ -839,6 +888,7 @@ class TrainEnv:
             opponent_carry=opponent_carry,
             thrust_scale=jnp.where(world_done[:, None], reset.thrust_scale, state.thrust_scale),
             fixed_index=jnp.where(world_done, reset.fixed_index, state.fixed_index),
+            thrust_estimate=jnp.where(drone_reset, reset.thrust_estimate, thrust_estimate),
         )
         return new_state, reward[rows].astype(jnp.float32), info
 

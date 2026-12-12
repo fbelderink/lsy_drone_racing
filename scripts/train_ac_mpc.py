@@ -30,6 +30,15 @@ checkpoint, and `checkpoint.load_policy` applies it, e.g. to slow opponents fine
         --out ~/ac_mpc_runs/slow/cap0.8 --init_from lsy_drone_racing/control/assets/ac_mpc \
         --thrust_cap 0.8 --hours 1
 
+`--dynamics so_rpy_rotor_drag` gives the MPC the model with thrust lag and drag; the env then
+estimates the delayed thrust from the commands (`env.py`). `--clearance_gate m --clearance_obstacle
+m` count coming closer than m to a gate or pole as a crash (`clearance.py`), also in the evaluation
+that picks `best`. Both are stored in the checkpoint:
+    XLA_PYTHON_CLIENT_PREALLOCATE=false pixi run -e gpu python scripts/train_ac_mpc.py \
+        --out ~/ac_mpc_runs/rotor_drag/B --own_width 64 \
+        --imitate_from lsy_drone_racing/control/assets/ac_mpc --imitate full \
+        --dynamics so_rpy_rotor_drag --clearance_gate 0.03 --clearance_obstacle 0.05
+
 With a multi-drone config (e.g. `multi_real_track.toml`), every world flies all its drones. An
 opponent can fly some of them (`--opponent_drones`, default drone 1) and the policy the others:
 `--opponent_policy <checkpoint dir>` (a trained policy, fast) or `--opponent_controller <file>`
@@ -56,7 +65,7 @@ import lsy_drone_racing  # noqa: F401, sets SCIPY_ARRAY_API before crazyflow imp
 from lsy_drone_racing.control.ac_mpc import checkpoint, imitation
 from lsy_drone_racing.control.ac_mpc.env import TrainEnv, race_settings
 from lsy_drone_racing.control.ac_mpc.evaluation import evaluate_from_start, ranking_key
-from lsy_drone_racing.control.ac_mpc.model import load_model_params
+from lsy_drone_racing.control.ac_mpc.model import SO_RPY, load_model_params
 from lsy_drone_racing.control.ac_mpc.networks import Critic, build_actor
 from lsy_drone_racing.control.ac_mpc.opponents import ControllerOpponent, policy_opponent
 from lsy_drone_racing.control.ac_mpc.ppo import PPO, PPOConfig, RunningStats, schedule_at
@@ -108,6 +117,7 @@ def episode_summary(metrics: dict[str, float], freq: int) -> dict[str, float]:
         "miss_rate": metrics["missed"] / n if n else math.nan,
         "idle_rate": metrics["idle"] / n if n else math.nan,
         "outside_rate": metrics["outside"] / n if n else math.nan,
+        "too_close_rate": metrics["too_close"] / n if n else math.nan,
         "mean_gates": metrics["start_gates"] / n_start if n_start else math.nan,
         "finish_rate": finished / n_start if n_start else math.nan,
         "lap_time": metrics["start_finish_steps"] / finished / freq if finished else math.nan,
@@ -117,6 +127,7 @@ def episode_summary(metrics: dict[str, float], freq: int) -> dict[str, float]:
 def imitated_state(
     state: TrainState,
     teacher: dict,
+    teacher_model: ModelParams,
     env: TrainEnv,
     actor_mean: Callable,
     ppo: PPO,
@@ -132,10 +143,11 @@ def imitated_state(
     Args:
         state: Freshly initialized training state.
         teacher: The teacher's checkpoint tree.
+        teacher_model: Prediction model of the teacher's MPC.
         env: Training environment, in which the teacher flies.
         actor_mean: `mean(actor_params, obs, mpc_state)` of the new network for one observation.
         ppo: The PPO of the new network (for its optimizer).
-        model: Model parameters.
+        model: Model parameters of the new network (action limits).
         horizon: MPC stages T of teacher and new network.
         own_width: Size of the new network's layer before its MLP.
         mode: "full" or "front".
@@ -150,7 +162,7 @@ def imitated_state(
         jnp.asarray(teacher["obs_mean"]), jnp.asarray(teacher["obs_var"]), jnp.asarray(FROZEN_COUNT)
     )
     teacher_params = jax.tree.map(jnp.asarray, teacher["params"])
-    teacher_mean = build_actor("mpc", horizon, model, env.dt)[1]
+    teacher_mean = build_actor("mpc", horizon, teacher_model, env.dt)[1]
     record = partial(imitation.record_demonstrations, env, teacher_mean, model)
     key_record, key_fit = jax.random.split(jax.random.key(seed))
     data = jax.jit(record)(teacher_params, obs_stats, key_record)
@@ -222,6 +234,9 @@ def main(
     imitate: imitation.ImitationMode = "front",
     imitate_minutes: float = 20.0,
     thrust_cap: float | None = None,
+    dynamics: str = SO_RPY,
+    clearance_gate: float | None = None,
+    clearance_obstacle: float | None = None,
 ):
     """Train a policy until the time budget is used up.
 
@@ -256,16 +271,23 @@ def main(
         imitate_minutes: Time budget of the imitation.
         thrust_cap: Fraction of the thrust limit at which the trained drones' thrust is clipped
             (a drone with less maximal thrust); the AC-MPC's MPC also bounds its thrust there.
+        dynamics: Prediction model of the MPC, "so_rpy" or "so_rpy_rotor_drag".
+        clearance_gate: Smallest allowed clearance to the gates (m); closer counts as a crash.
+        clearance_obstacle: Smallest allowed clearance to the poles (m), given with
+            `clearance_gate`.
 
     Raises:
-        ValueError: If a warm start and an imitation are both asked for, or the policy to start
-            from or imitate does not fit.
+        ValueError: If a warm start and an imitation are both asked for, the policy to start
+            from or imitate does not fit, or only one of the two clearances is given.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     out_dir = Path(out).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = load_config(REPO / "config" / config)
-    model = load_model_params(cfg.sim.drone)
+    model = load_model_params(cfg.sim.drone, dynamics)
+    if (clearance_gate is None) != (clearance_obstacle is None):
+        raise ValueError("Give both clearances (gates and poles) or none")
+    clearance = None if clearance_gate is None else (clearance_gate, clearance_obstacle)
     freq = race_settings(cfg)[0]
     dt = 1.0 / freq
     ppo_config = PPOConfig(init_log_std=INIT_LOG_STD[mode], minibatch_size=minibatch_size)
@@ -284,6 +306,7 @@ def main(
         )
         if teacher_shape != ("mpc", horizon, 0) or mode != "mpc":
             raise ValueError(f"Imitation needs an AC-MPC teacher with horizon {horizon}")
+        teacher_model = load_model_params(cfg.sim.drone, teacher_meta.get("dynamics", SO_RPY))
         min_log_std = ppo_config.min_log_std_end
         ppo_config = PPOConfig(
             min_log_std_start=min_log_std,
@@ -308,11 +331,21 @@ def main(
         policy=opponent_policy,
         drones=opponent_drones,
     )
-    env = TrainEnv(cfg, n_envs, seed, device, opponent=opponent(n_envs), thrust_cap=thrust_cap)
+    env = TrainEnv(
+        cfg,
+        n_envs,
+        seed,
+        device,
+        opponent=opponent(n_envs),
+        thrust_cap=thrust_cap,
+        mpc_dynamics=dynamics,
+        clearance=clearance,
+    )
     actor, actor_mean = build_actor(mode, horizon, model, dt, own_width, thrust_cap)
     groups = None
     if warm is not None:
-        old_mean = build_actor(mode, warm_meta["horizon"], model, dt, thrust_cap=thrust_cap)[1]
+        warm_model = load_model_params(cfg.sim.drone, warm_meta.get("dynamics", SO_RPY))
+        old_mean = build_actor(mode, warm_meta["horizon"], warm_model, dt, thrust_cap=thrust_cap)[1]
         obs_stats = RunningStats(
             jnp.asarray(warm["obs_mean"]), jnp.asarray(warm["obs_var"]), jnp.asarray(FROZEN_COUNT)
         )
@@ -346,6 +379,10 @@ def main(
         "imitate_from": imitate_from,
         "imitate": imitate if imitate_from is not None else None,
         "thrust_cap": thrust_cap,
+        "dynamics": dynamics,
+        "clearance": None
+        if clearance is None
+        else {"gate": clearance_gate, "obstacle": clearance_obstacle},
     }
 
     eval_env = TrainEnv(
@@ -356,6 +393,8 @@ def main(
         track_start_prob=1.0,
         opponent=opponent(eval_worlds),
         thrust_cap=thrust_cap,
+        mpc_dynamics=dynamics,
+        clearance=clearance,
     )
     evaluate = jax.jit(
         partial(evaluate_from_start, eval_env, lambda p, o, m: ppo.policy(p, o, m)[0], model)
@@ -375,6 +414,7 @@ def main(
         state = imitated_state(
             state,
             teacher,
+            teacher_model,
             env,
             actor_mean,
             ppo,
@@ -423,7 +463,8 @@ def main(
             log.write(json.dumps(row) + "\n")
             log.flush()
             logger.info(
-                "it %d  steps %.2e  %.0f s  return %.2f  crash %.2f (outside %.2f)  miss %.2f  "
+                "it %d  steps %.2e  %.0f s  return %.2f  crash %.2f (outside %.2f, close %.2f)  "
+                "miss %.2f  "
                 "idle %.2f  gates %.2f  finish %.3f  lap %.2f s  log_std %.2f  grad steps %.0f",
                 iteration,
                 env_steps,
@@ -431,6 +472,7 @@ def main(
                 row["mean_return"],
                 row["crash_rate"],
                 row["outside_rate"],
+                row["too_close_rate"],
                 row["miss_rate"],
                 row["idle_rate"],
                 row["mean_gates"],
