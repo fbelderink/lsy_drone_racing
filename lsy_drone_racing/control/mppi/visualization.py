@@ -10,7 +10,7 @@ Two parts, split by where their data lives:
 The viewer's scene holds a limited number of geoms, so the drawing helpers skip what no longer fits.
 """
 
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -21,8 +21,8 @@ from jax import Array
 from numpy.typing import NDArray
 from scipy.spatial.transform import Rotation as R
 
-from lsy_drone_racing.control.mid_level.path_tracker import PathTracker
 from lsy_drone_racing.control.mppi.update import MPPIInfo
+from lsy_drone_racing.control.planner.reference import ProgressReference
 from lsy_drone_racing.control.utils.types import ObservationDict
 from lsy_drone_racing.control.utils.utils import GateGeometry, drone_collision_radius
 
@@ -30,6 +30,21 @@ COLORS = {"cyan": (0.0, 0.9, 1.0, 1.0), "orange": (1.0, 0.5, 0.0, 0.4)}
 VIS_MAX_GEOM = 4000  # geoms the viewer's scene can hold; every line segment and point is one geom
 N_VIS_BEST = 10  # lowest-cost rollouts that are drawn
 N_VIS_RANDOM = 30  # additional evenly strided rollouts that are drawn
+
+
+class TrackedPath(Protocol):
+    """The reference path and the drone's progress on it, as `PathTracker` provides them."""
+
+    reference: ProgressReference  # the current reference path
+    progress: float  # the drone's progress s in meters on the reference path
+
+    def path_window(self) -> NDArray:
+        """The part of the path the controller currently works on.
+
+        Returns:
+            (P, 4) positions and their progress relative to the drone's progress in meters.
+        """
+        ...
 
 
 class RolloutPreview(NamedTuple):
@@ -73,7 +88,13 @@ class Visualizer:
     """
 
     def __init__(
-        self, sim_config: dict, gate: GateGeometry, obstacle_radius: float, tracker: PathTracker
+        self,
+        sim_config: dict,
+        gate: GateGeometry,
+        obstacle_radius: float,
+        tracker: TrackedPath,
+        show_rollouts: bool = False,
+        show_perception: bool = False,
     ):
         """Initialize the visualizer.
 
@@ -82,11 +103,16 @@ class Visualizer:
             gate: Frame geometry of the gates.
             obstacle_radius: Radius in meters of the obstacle cost's penalty tube.
             tracker: The controller's path tracker, for the reference path and the progress.
+            show_rollouts: Whether to draw the sampled rollouts by weight and the mean path.
+            show_perception: Whether to draw the perceived gates and obstacles, with their
+                earlier perceived poses.
         """
         # static attributes
         self.gate = gate
         self.drone_radius = drone_collision_radius(sim_config.drone)
         self.obstacle_radius = obstacle_radius
+        self.show_rollouts = show_rollouts
+        self.show_perception = show_perception
 
         self._tracker = tracker
 
@@ -118,7 +144,7 @@ class Visualizer:
         self._obstacle_old = []
 
     def draw(self, sim: Sim):
-        """Draw the reference path, its window, the progress, and the rollouts by weight.
+        """Draw the reference path, its window, the progress, and what the show flags select.
 
         Items that no longer fit into the viewer's scene are skipped, the rollouts first, so the
         mean path is always drawn.
@@ -147,11 +173,11 @@ class Visualizer:
             size=0.03,
         )
 
-        """
-        self._draw_gate_perception(sim)
-        self._draw_obstacle_perception(sim)
+        if self.show_perception:
+            self._draw_gate_perception(sim)
+            self._draw_obstacle_perception(sim)
 
-        if self._current_rollout_preview is None:
+        if not self.show_rollouts or self._current_rollout_preview is None:
             return
 
         # Rollout tree: opaque, thick and bright for high weight, faint and thin for low weight
@@ -174,7 +200,6 @@ class Visualizer:
         # Chosen mean action sequence, drawn last so it is on top
         draw_line(sim, mean_path, rgba=(1.0, 0.0, 1.0, 1.0), start_size=4.5, end_size=4.5)
         draw_points(sim, mean_path, rgba=(1.0, 0.0, 1.0, 1.0), size=0.01)
-        """
 
     def _track_gate_perception(self, obs: ObservationDict):
         """Store the previously perceived pose of every gate whose observed pose just changed."""

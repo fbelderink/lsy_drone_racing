@@ -31,3 +31,6 @@ acados/
 MUJOCO_LOG.TXT
 
 wandb/
+
+# PMM planner CLI build
+tools/pmm_cli/build/
