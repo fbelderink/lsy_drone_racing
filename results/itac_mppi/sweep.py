@@ -11,6 +11,8 @@ Run in the `tune` or `tune-gpu` pixi environment:
     $ python results/itac_mppi/sweep.py run --out stage1_0.jsonl --seeds "[300,301]" \
         --shard 0 --n_shards 4 --workers 12
     $ python results/itac_mppi/sweep.py run --out stage2.jsonl --configs "J4_itac_nu0.9_ess0.05"
+    $ python results/itac_mppi/sweep.py run --out uncapped.jsonl --configs J1_default \
+        --controller attitude_mppi_mpcc_pp_spline_uncapped.py --label uncapped
 """
 
 from __future__ import annotations
@@ -45,7 +47,17 @@ def configurations() -> dict[str, dict]:
         Overrides by configuration name, e.g. "J4_itac_nu0.9_ess0.05". "J1_ess<x>" is plain MPPI,
         "J1_default" the controller's TOML values without overrides.
     """
-    configs = {"J1_default": {}}
+    configs = {
+        "J1_default": {},
+        # 2048 samples, 15 iterations, 1.1 times the tuned target ESS: the sampling of
+        # `attitude_mppi_mpcc_pp_spline_uncapped.py`, here with the curvature speed cap
+        "J15_n2048_ess1.1x": {
+            "n_samples": 2048,
+            "n_iterations": 15,
+            "cooling": "adaptive",
+            "target_ess": 0.021056488693268644,
+        },
+    }
     for ess in TARGET_ESS:
         configs[f"J1_ess{ess}"] = {"target_ess": ess}
         for n in ITERATIONS:
@@ -66,20 +78,21 @@ def configurations() -> dict[str, dict]:
     return configs
 
 
-def safe_episode(name: str, overrides: dict, seed: int) -> dict:
+def safe_episode(name: str, overrides: dict, seed: int, controller: str = CONTROLLER) -> dict:
     """Run one episode and return its record; an exception counts as a failed episode.
 
     Args:
         name: Configuration name.
         overrides: Controller parameter overrides.
         seed: Seed of the episode.
+        controller: Controller file name in `lsy_drone_racing/control/`.
 
     Returns:
         The JSON record of the episode.
     """
-    record = {"config": name, **overrides, "seed": seed}
+    record = {"config": name, "controller": controller, **overrides, "seed": seed}
     try:
-        result = run_episode(CONFIG, CONTROLLER, seed, overrides)
+        result = run_episode(CONFIG, controller, seed, overrides)
     except Exception:
         return record | {
             "finished": False,
@@ -114,6 +127,8 @@ def run(
     shard: int = 0,
     n_shards: int = 1,
     workers: int = 8,
+    controller: str = CONTROLLER,
+    label: str | None = None,
 ) -> None:
     """Run every (configuration, seed) pair of one shard that is not yet in the output file.
 
@@ -124,12 +139,22 @@ def run(
         shard: Index of this shard; the task list is split round-robin.
         n_shards: Number of shards.
         workers: Number of worker processes.
+        controller: Controller file name in `lsy_drone_racing/control/`.
+        label: Name recorded instead of the configuration's name, e.g. to tell another
+            controller's runs apart. Needs exactly one configuration.
+
+    Raises:
+        ValueError: If a label is given for other than one configuration.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     all_configs = configurations()
     if configs is not None:
         names = configs.split(",") if isinstance(configs, str) else list(configs)
         all_configs = {name: all_configs[name] for name in names}
+    if label is not None:
+        if len(all_configs) != 1:
+            raise ValueError("A label needs exactly one configuration")
+        all_configs = {label: next(iter(all_configs.values()))}
     tasks = [(name, seed) for name in all_configs for seed in seeds][shard::n_shards]
     path = Path(out)
     done = done_episodes(path)
@@ -143,7 +168,10 @@ def run(
         ) as pool,
         open(path, "a") as f,
     ):
-        futures = [pool.submit(safe_episode, name, all_configs[name], seed) for name, seed in tasks]
+        futures = [
+            pool.submit(safe_episode, name, all_configs[name], seed, controller)
+            for name, seed in tasks
+        ]
         for i, future in enumerate(as_completed(futures), 1):
             f.write(json.dumps(future.result()) + "\n")
             f.flush()
