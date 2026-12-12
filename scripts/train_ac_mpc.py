@@ -9,7 +9,9 @@ Writes `metrics.jsonl` (one line per PPO update) and the latest checkpoint (`pol
 track's start in each of `EVAL_WORLDS` worlds (`evaluation.py`, one line in `eval.jsonl`); the
 policy with the most finished laps (then the most gates, then the shortest lap) is kept in
 `--out/best`. The learning rate and the lower bound of the exploration noise change linearly from
-the first to the last update of the budget.
+the first to the last update of the budget. With `--max_updates`, the budget is that number of
+updates instead (`--hours` then only caps the run), so that runs on GPUs of different speed or load
+train equally long.
 
 With `--init_from`, an AC-MPC policy starts from a trained one (`warm_start.py`), possibly with
 another horizon. Its output layer is first fitted to reproduce the trained policy's actions; then
@@ -237,6 +239,7 @@ def main(
     dynamics: str = SO_RPY,
     clearance_gate: float | None = None,
     clearance_obstacle: float | None = None,
+    max_updates: int | None = None,
 ):
     """Train a policy until the time budget is used up.
 
@@ -275,6 +278,7 @@ def main(
         clearance_gate: Smallest allowed clearance to the gates (m); closer counts as a crash.
         clearance_obstacle: Smallest allowed clearance to the poles (m), given with
             `clearance_gate`.
+        max_updates: Number of PPO updates of the budget; None for a budget of `hours`.
 
     Raises:
         ValueError: If a warm start and an imitation are both asked for, the policy to start
@@ -379,6 +383,7 @@ def main(
         "imitate_from": imitate_from,
         "imitate": imitate if imitate_from is not None else None,
         "thrust_cap": thrust_cap,
+        "max_updates": max_updates,
         "dynamics": dynamics,
         "clearance": None
         if clearance is None
@@ -441,8 +446,9 @@ def main(
     iteration = 0
     best_score = None
     with (out_dir / "metrics.jsonl").open("a") as log, (out_dir / "eval.jsonl").open("a") as evals:
-        while (elapsed := time.monotonic() - start) < budget:
-            schedule = schedule_at(elapsed / budget, ppo_config)
+        while (elapsed := time.monotonic() - start) < budget and iteration != max_updates:
+            progress = elapsed / budget if max_updates is None else iteration / max_updates
+            schedule = schedule_at(progress, ppo_config)
             if warm is not None:
                 schedule = schedule._replace(
                     actor_scale=jnp.asarray(float(iteration >= critic_updates)),
