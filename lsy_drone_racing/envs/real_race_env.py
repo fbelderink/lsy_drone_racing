@@ -221,24 +221,33 @@ class RealRaceCoreEnv:
         return vbat, level
 
     def _check_battery(self, min_level: int) -> None:
-        """Refuse to fly below `min_level` percent of resting charge, 0 disables the check.
+        """Check the resting charge against `min_level` percent before arming, 0 disables it.
+
+        Below the minimum, or if the battery could not be read, the user is asked whether to fly
+        anyway. Without an interactive terminal to ask in, the flight is refused.
 
         Raises:
-            RuntimeError: If the battery is below the minimum, or could not be read to check it.
+            RuntimeError: If the battery is too low or unknown and flying anyway was not confirmed.
         """
         if min_level <= 0:
             return
         if self.battery is None:
-            raise RuntimeError(
-                f"Could not read the battery of {self.drone_name} to check it against the minimum "
-                f"of {min_level} %. Retry, or set deploy.min_battery_level = 0 to skip the check."
-            )
-        vbat, level = self.battery
-        if level < min_level:
-            raise RuntimeError(
+            problem = f"Could not read the battery of {self.drone_name} to check it"
+        else:
+            vbat, level = self.battery
+            if level >= min_level:
+                return
+            problem = (
                 f"{self.drone_name} battery at {level} % ({vbat:.2f} V), below the minimum of "
-                f"{min_level} %. Charge or swap the battery, or lower deploy.min_battery_level."
+                f"{min_level} %"
             )
+        if _confirm(f"{problem}. Fly anyway? [y/N] "):
+            logger.warning(f"{problem}. Flying anyway, as confirmed.")
+            return
+        raise RuntimeError(
+            f"{problem}. Charge or swap the battery, or lower deploy.min_battery_level (0 disables "
+            "the check)."
+        )
 
     def obs(self) -> dict[str, NDArray]:
         """Return the observation of the environment."""
@@ -584,3 +593,13 @@ class RealMultiDroneRaceEnv(RealRaceCoreEnv, Env):
         """
         obs, reward, terminated, truncated, info = self._step(action)
         return obs, reward[self.rank], terminated[self.rank], truncated[self.rank], info
+
+
+def _confirm(question: str) -> bool:
+    """Ask a yes/no question in the terminal, no by default and without a terminal to ask in."""
+    if not sys.stdin.isatty():
+        return False
+    try:
+        return input(question).strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
