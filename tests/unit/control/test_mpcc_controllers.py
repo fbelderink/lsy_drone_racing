@@ -9,6 +9,9 @@ from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline import AttitudeMPPIMP
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
     AttitudeMPPIMPCCPPSplineTuned,
 )
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_uncapped import (
+    AttitudeMPPIMPCCPPSplineUncapped,
+)
 from lsy_drone_racing.control.planner.pmm import PMM_CLI_PATH
 from lsy_drone_racing.utils import load_config
 
@@ -46,6 +49,7 @@ def real_track_obs() -> dict:
         AttitudeMPPIMPCCPP,
         AttitudeMPPIMPCCPPSpline,
         AttitudeMPPIMPCCPPSplineTuned,
+        AttitudeMPPIMPCCPPSplineUncapped,
     ],
 )
 def test_controller_computes_a_finite_command_on_the_real_track(controller_cls: type):

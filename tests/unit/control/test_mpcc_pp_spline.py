@@ -5,6 +5,16 @@ import pytest
 from scipy.spatial.transform import Rotation as R
 
 from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline import SplineGatePlanner
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_tuned import (
+    PARAMS_FILE as TUNED_PARAMS_FILE,
+)
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline_uncapped import (
+    PARAMS_FILE as UNCAPPED_PARAMS_FILE,
+)
+from lsy_drone_racing.control.mpcc.config import MPCCPPParams, load_params
+from lsy_drone_racing.control.mpcc.cost_pp import V_STRAIGHT_MAX
+from lsy_drone_racing.control.mpcc.mppi_mpcc import path_speed_profile
+from lsy_drone_racing.control.mpcc.path import path_from_reference
 from lsy_drone_racing.control.planner.reference import ProgressReference
 
 CONFIG = SimpleNamespace(sim=SimpleNamespace(drone="cf21B_500"))
@@ -72,3 +82,28 @@ def test_spline_gate_planner_follows_a_revealed_gate():
     np.testing.assert_allclose(reference(planner.gate_progress[1]), [3.1, 2.0, 1.1], atol=1e-6)
     # The start stays fixed
     np.testing.assert_allclose(reference(0.0), first(0.0), atol=1e-9)
+
+
+@pytest.mark.unit
+def test_uncapped_params_differ_from_the_tuned_ones_only_in_the_cap_and_the_iterations():
+    tuned = load_params(MPCCPPParams, TUNED_PARAMS_FILE)
+    uncapped = load_params(MPCCPPParams, UNCAPPED_PARAMS_FILE)
+    assert uncapped.a_lat == np.inf
+    assert uncapped.a_brake == np.inf
+    sampling = uncapped.sampling
+    assert (sampling.n_samples, sampling.n_iterations, sampling.cooling) == (2048, 15, "adaptive")
+    assert sampling.target_ess == pytest.approx(1.1 * tuned.sampling.target_ess, rel=1e-12)
+    np.testing.assert_array_equal(sampling.sigma, tuned.sampling.sigma)
+    assert sampling.sigma_dv_theta == tuned.sampling.sigma_dv_theta
+    assert uncapped.weights == tuned.weights
+    assert uncapped.collision == tuned.collision
+    assert (uncapped.horizon, uncapped.tunnel_w_nominal) == (tuned.horizon, tuned.tunnel_w_nominal)
+
+
+@pytest.mark.unit
+def test_infinite_accelerations_leave_only_the_straight_speed_limit():
+    path = path_from_reference(
+        ProgressReference.initial_reference(np.array([-1.5, 1.0, 0.1]), GATES_POS, GATES_NORMALS)
+    )
+    speed = path_speed_profile(path, np.inf, np.inf, V_STRAIGHT_MAX)
+    np.testing.assert_array_equal(speed, V_STRAIGHT_MAX)

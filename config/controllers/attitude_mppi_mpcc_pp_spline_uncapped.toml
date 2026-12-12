@@ -1,0 +1,56 @@
+# Parameters of `lsy_drone_racing/control/attitude_mppi_mpcc_pp_spline_uncapped.py`: MPCC++ on the
+# path of `SplinePlanner` without the curvature speed cap, with several MPPI iterations per control
+# step. The schema with the meaning of every parameter is `MPCCPPParams` in
+# `lsy_drone_racing/control/mpcc/config.py`.
+#
+# The values are those of `attitude_mppi_mpcc_pp_spline_tuned.toml`, except the speed cap and the
+# sampling: 2048 samples, 15 iterations that each find the temperature for the same target ESS
+# (1.1 times the tuned one), and the tuned noise levels.
+
+horizon = 30  # Planning steps, 0.6 s at 50 Hz
+tunnel_w_nominal = 0.4  # Tunnel half-width in meters away from gates
+# Progress speed profile along the path: infinite sideways acceleration and deceleration, so the
+# progress speed is not capped in turns, only by `cost_pp.V_STRAIGHT_MAX`
+a_lat = inf
+a_brake = inf
+
+[weights]
+q_lag = 587.4234928198085  # tuned
+# Contour weights along the tunnel's horizontal and upward axes (tuned)
+q_contour_h = 21.875106758886332
+q_contour_v = 596.1084205790507
+q_rates_rp = 0.00241134391933363  # tuned
+# Without yaw noise, all samples have the same yaw rate, so this weight has no effect
+q_rates_yaw = 0.01
+r_du = [0.131857568166694, 0.131857568166694, 0.131857568166694, 0.131857568166694]  # tuned
+# The preferred progress speed is mu / (2 * r_v_theta), about 19.6 m/s, and near an unrevealed
+# gate mu / (2 * (r_v_theta + r_v_theta_unrevealed)), about 6.3 m/s (tuned)
+r_v_theta = 1.540297728567207
+r_v_theta_unrevealed = 3.2387562660631275
+slow_sigma = 0.1
+mu = 60.25978747979326  # tuned
+w_tunnel = 1000.0
+alpha = 100.0
+
+[collision]
+w_obs = 31.253362895128475  # tuned
+obstacle_sigma = 0.1
+w_crash = 743.8407083691283  # tuned
+w_gate_pass = 827.0207975313874  # tuned
+
+[sampling]
+n_samples = 2048
+sigma_roll_pitch = 0.8697830225063878  # tuned
+sigma_thrust = 0.20418498119863787  # tuned
+sigma_dv_theta = 5.697814349162219  # tuned
+target_ess = 0.021056488693268644  # 1.1 times the tuned 0.01914226244842604
+# Iterations per control step, each sampling around the previous one's result with the same noise
+n_iterations = 15
+cooling = "adaptive"  # Every iteration finds its temperature for target_ess
+
+# What is drawn when rendering (`--render True`), besides the path, its planned part and the
+# progress
+[visualization]
+rollouts = true  # sampled rollouts by weight and the mean path
+perception = true  # perceived gates and obstacles, earlier perceived poses in orange
+corridor = true  # the tunnel around the path as transparent blue walls
