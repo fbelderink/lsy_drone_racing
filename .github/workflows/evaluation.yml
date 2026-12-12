@@ -1,8 +1,10 @@
-# Evaluates the MPPI controller on fixed seeds of the lab track (real_track_shorter.toml, see
-# scripts/bench_mppi.py) and publishes the results: as a comment on the pull request, in the job
-# summary, as artifact, and in W&B. It reports the success count, the lap times and the causes of
-# failures. The controller's compute time is not evaluated: the simulation does not depend on it,
-# and the runners' CPUs are not comparable with the lab machine.
+# Evaluates the MPPI controller on fixed seeds of the CI scenarios (config/scenarios/ci/: half of
+# the race track, real_track_shorter.toml, with the race's randomization and with a heavier
+# randomized drone, see scripts/bench_mppi.py) and publishes the results: as a comment on the pull
+# request, in the job summary, as artifact, and in W&B. Every scenario is a job of its own, run in
+# parallel, with its own baseline, comment and regression check. It reports the success count, the
+# lap times and the causes of failures. The controller's compute time is not evaluated: the
+# simulation does not depend on it, and the runners' CPUs are not comparable with the lab machine.
 #
 # - Pull requests to dev or main: evaluate the PR's head and compare it with the last evaluation of
 #   the branch it is merged into.
@@ -40,13 +42,20 @@ permissions:
   pull-requests: write # comment the results on the pull request
 
 env:
-  CONFIG: real_track_shorter.toml
   N_SEEDS: ${{ inputs.n_seeds || '50' }}
 
 jobs:
   evaluate:
+    name: evaluate (${{ matrix.scenario }})
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    strategy:
+      fail-fast: false # a failure in one scenario does not cancel the others
+      matrix:
+        scenario: [nominal, drone] # files in config/scenarios/ci/
+    env:
+      CONFIG: scenarios/ci/${{ matrix.scenario }}.toml
+      ARTIFACT: evaluation-${{ matrix.scenario }}
     steps:
       - uses: actions/checkout@v4
 
@@ -94,7 +103,8 @@ jobs:
             run_id=$(runs --status success | jq -r '.[0].databaseId // empty')
           fi
           if [ -n "$run_id" ]; then
-            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name evaluation --dir baseline \
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" \
+              --dir baseline \
               || echo "The baseline's artifact could not be downloaded, it may have expired"
           else
             echo "No evaluation of $BASE yet"
@@ -119,7 +129,7 @@ jobs:
       - name: Store the results
         uses: actions/upload-artifact@v4
         with:
-          name: evaluation
+          name: ${{ env.ARTIFACT }}
           path: evaluation/
           retention-days: 90
 

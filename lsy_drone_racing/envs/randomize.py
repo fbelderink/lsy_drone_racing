@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Callable
 
 import jax
 import jax.numpy as jp
-from crazyflow.utils import leaf_replace
+from crazyflow.utils import CORE_NDIM_KEY, leaf_replace
+from flax.struct import dataclass, field
 from jax import Array
 from scipy.spatial.transform import Rotation as R
 
@@ -79,6 +80,120 @@ def randomize_drone_inertia_fn(
         return data.replace(core=data.core.replace(rng_key=key), params=params)
 
     return randomize_drone_inertia
+
+
+def randomize_drone_inertia_diag_fn(
+    randomize_fn: Callable[[jax.random.PRNGKey, tuple[int]], jax.Array],
+) -> Callable[[SimData, Array], SimData]:
+    """Create a function that randomizes the principal moments of inertia of the drone.
+
+    Unlike `randomize_drone_inertia_fn`, the samples are relative (0.1 is +10 %) per body axis and
+    only perturb the diagonal, so the inertia matrix stays symmetric and positive definite.
+    """
+
+    def randomize_drone_inertia_diag(data: SimData, mask: Array) -> SimData:
+        key, subkey = jax.random.split(data.core.rng_key)
+        shape = (data.core.n_worlds, data.core.n_drones, 3)
+        J = data.params.J
+        J_diag = jp.diagonal(J, axis1=-2, axis2=-1)  # (..., 3)
+        J = J + jp.eye(3) * (J_diag * randomize_fn(subkey, shape=shape))[..., None, :]
+        J_inv = jp.linalg.inv(J)
+        params = leaf_replace(data.params, mask, J=J, J_inv=J_inv)
+        return data.replace(core=data.core.replace(rng_key=key), params=params)
+
+    return randomize_drone_inertia_diag
+
+
+def randomize_drone_thrust_fn(
+    randomize_fn: Callable[[jax.random.PRNGKey, tuple[int]], jax.Array],
+) -> Callable[[SimData, Array], SimData]:
+    """Create a function that randomizes the thrust per rotor speed of the drone.
+
+    The sample is relative (0.1 is +10 %) and scales the whole thrust curve `rpm2thrust` of all
+    rotors, like a battery voltage drop. The controllers keep their nominal thrust curve, so the
+    drone produces more or less thrust than commanded. Requires first principles dynamics.
+    """
+
+    def randomize_drone_thrust(data: SimData, mask: Array) -> SimData:
+        key, subkey = jax.random.split(data.core.rng_key)
+        shape = (data.core.n_worlds, data.core.n_drones, 1, 1)
+        rpm2thrust = data.params.rpm2thrust * (1 + randomize_fn(subkey, shape=shape))
+        params = leaf_replace(data.params, mask, rpm2thrust=rpm2thrust)
+        return data.replace(core=data.core.replace(rng_key=key), params=params)
+
+    return randomize_drone_thrust
+
+
+def randomize_drone_drag_fn(
+    randomize_fn: Callable[[jax.random.PRNGKey, tuple[int]], jax.Array],
+) -> Callable[[SimData, Array], SimData]:
+    """Create a function that randomizes the aerodynamic drag of the drone.
+
+    The samples are relative (0.1 is +10 %) per body axis and scale the rows of `drag_matrix`.
+    Requires first principles dynamics.
+    """
+
+    def randomize_drone_drag(data: SimData, mask: Array) -> SimData:
+        key, subkey = jax.random.split(data.core.rng_key)
+        shape = (data.core.n_worlds, data.core.n_drones, 3)
+        scale = 1 + randomize_fn(subkey, shape=shape)
+        drag_matrix = data.params.drag_matrix * scale[..., :, None]
+        params = leaf_replace(data.params, mask, drag_matrix=drag_matrix)
+        return data.replace(core=data.core.replace(rng_key=key), params=params)
+
+    return randomize_drone_drag
+
+
+def randomize_drone_motor_fn(
+    randomize_fn: Callable[[jax.random.PRNGKey, tuple[int]], jax.Array],
+) -> Callable[[SimData, Array], SimData]:
+    """Create a function that randomizes the motor response of the drone.
+
+    The sample is relative (0.1 is +10 %) and scales all rotor dynamics coefficients
+    `rotor_dyn_coef` (spin-up and spin-down) of all rotors, so the rotors follow their commands
+    faster or slower. Requires first principles dynamics.
+    """
+
+    def randomize_drone_motor(data: SimData, mask: Array) -> SimData:
+        key, subkey = jax.random.split(data.core.rng_key)
+        shape = (data.core.n_worlds, data.core.n_drones, 1, 1)
+        rotor_dyn_coef = data.params.rotor_dyn_coef * (1 + randomize_fn(subkey, shape=shape))
+        params = leaf_replace(data.params, mask, rotor_dyn_coef=rotor_dyn_coef)
+        return data.replace(core=data.core.replace(rng_key=key), params=params)
+
+    return randomize_drone_motor
+
+
+CONSTANT_FORCE = "constant_force"
+"""Key of the `ConstantForce` plugin in `SimData.plugins`."""
+
+
+@dataclass
+class ConstantForce:
+    """Force on every drone that stays constant over an episode, like drift or wind."""
+
+    force: Array = field(metadata={CORE_NDIM_KEY: 1})  # (N, M, 3)
+    """Force applied to the drone's center of mass in the world frame."""
+
+
+def randomize_drone_force_fn(
+    randomize_fn: Callable[[jax.random.PRNGKey, tuple[int]], jax.Array],
+) -> Callable[[SimData, Array], SimData]:
+    """Create a function that randomizes a constant force on the drone.
+
+    The samples are absolute in N in the world frame and stored in the `ConstantForce` plugin. The
+    force is applied in every step by the dynamics disturbance, see
+    `race_core.build_dynamics_disturbance_fn`, which adds the white disturbance on top of it.
+    """
+
+    def randomize_drone_force(data: SimData, mask: Array) -> SimData:
+        key, subkey = jax.random.split(data.core.rng_key)
+        shape = (data.core.n_worlds, data.core.n_drones, 3)
+        plugin = leaf_replace(data.plugins[CONSTANT_FORCE], mask, force=randomize_fn(subkey, shape))
+        plugins = data.plugins | {CONSTANT_FORCE: plugin}
+        return data.replace(core=data.core.replace(rng_key=key), plugins=plugins)
+
+    return randomize_drone_force
 
 
 def randomize_gate_pos_fn(

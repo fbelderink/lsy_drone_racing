@@ -1,0 +1,3 @@
+# CI evaluation scenario (half of the race track, faster)
+# Overlay on config/real_track_shorter.toml: nominal, the base's own randomization, see `load_scenario`.
+base = "real_track_shorter.toml"
