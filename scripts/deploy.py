@@ -35,6 +35,7 @@ def main(
     render: bool = False,
     log: bool = False,
     log_dir: str = "logs/flights",
+    telemetry_ms: int = 10,
 ):
     """Deployment script to run the controller on the real drone.
 
@@ -46,6 +47,8 @@ def main(
         log: Record the flight as a flight log, see `lsy_drone_racing.utils.flight_log`. The log is
             saved after the environment is closed, also when the flight ends with an error.
         log_dir: Directory of the flight logs, relative to the repository root.
+        telemetry_ms: Sampling period in ms of the onboard telemetry recorded with `log`, see
+            `TELEMETRY_BLOCKS` in `lsy_drone_racing.utils.crazyflie`. 0 disables it.
     """
     config_name = config
     rclpy.init()
@@ -88,6 +91,11 @@ def main(
 
         obs, info = env.reset(seed=config.env.seed, options=config.deploy)
         next_obs = obs  # Set next_obs to avoid errors when the loop never enters
+        if log and telemetry_ms > 0:
+            try:  # Telemetry is for the log only, the flight goes on without it
+                env.unwrapped.drone.start_telemetry(telemetry_ms)
+            except Exception as e:
+                logger.warning(f"Onboard telemetry could not be started: {e}")
 
         if render:
             viewer.set_track(
@@ -106,6 +114,8 @@ def main(
             flight_log = new_flight_log(
                 config, config_name, controller, "real", f"cf{drone['id']}", str(drone["drone"])
             )
+            if env.unwrapped.battery is not None:
+                flight_log.meta.battery_vbat, flight_log.meta.battery_level = env.unwrapped.battery
         start_time = time.perf_counter()
         while rclpy.ok():
             t_loop = time.perf_counter()
@@ -154,6 +164,9 @@ def main(
         finally:
             # After closing, so the drone never waits for the file. The log is in memory until here
             if flight_log is not None:
+                # Recorded until env.close stopped it, see Crazyflie.telemetry
+                for name, fields in env.unwrapped.drone.telemetry().items():
+                    flight_log.stream(f"telemetry_{name}", fields)
                 log_root = Path(__file__).parents[1] / log_dir
                 path = flight_log.save(log_root, end_reason=reason, final_obs=next_obs)
                 logger.info(f"Flight log saved to {path}")

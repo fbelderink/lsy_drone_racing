@@ -1,6 +1,6 @@
 """Flight logs: what a controller records every step, and the flight's metadata.
 
-A flight is stored as one compressed `.npz` file with three kinds of content:
+A flight is stored as one compressed `.npz` file with four kinds of content:
 
 - Steps: one array per field of the record type, stacked over time, e.g. `pos` with shape (T, 3).
   The record type is a dataclass: `StepRecord` holds what every controller can provide,
@@ -9,6 +9,9 @@ A flight is stored as one compressed `.npz` file with three kinds of content:
   whenever the planner changes it. Event `name` is stored as `<name>/step` (E,), the step index of
   every event, `<name>/data` with the events concatenated along the first axis, and
   `<name>/offsets` (E + 1,), so that event i is `data[offsets[i]:offsets[i + 1]]`.
+- Streams: time series on their own clock, not tied to the control steps, e.g. the drone's
+  onboard telemetry. Field `f` of stream `name` is stored as `streams/<name>/<f>` (N,), every
+  stream has a field `t` in the time of the steps' `t`.
 - Metadata: a `FlightMeta` as JSON in `meta`, for the index of all flights.
 
 Recording only appends small host-side objects, so it costs about a microsecond per step. All
@@ -136,6 +139,7 @@ class FlightLog:
         self.meta = meta
         self._steps: list[StepRecord] = []
         self._events: dict[str, list[tuple[int, NDArray]]] = {}
+        self._streams: dict[str, dict[str, NDArray]] = {}
 
     def __len__(self) -> int:
         """Number of recorded steps."""
@@ -150,6 +154,21 @@ class FlightLog:
     def event(self, name: str, data: NDArray):
         """Record a variable-size array at the current step, e.g. new reference path knots."""
         self._events.setdefault(name, []).append((len(self._steps), np.array(data)))
+
+    def stream(self, name: str, fields: dict[str, NDArray]):
+        """Store a time series that is sampled independently of the control steps.
+
+        Args:
+            name: Name of the stream, e.g. `telemetry_thrust`.
+            fields: Arrays of equal length (N,), one per field. Field `t` is required and must be in
+                the time of the steps' `t`.
+        """
+        if "t" not in fields:
+            raise ValueError(f"Stream {name} has no field t")
+        lengths = {k: len(v) for k, v in fields.items()}
+        if len(set(lengths.values())) > 1:
+            raise ValueError(f"Fields of stream {name} differ in length: {lengths}")
+        self._streams[name] = {k: np.asarray(v) for k, v in fields.items()}
 
     def save(
         self, directory: Path, end_reason: str = "", final_obs: dict[str, NDArray] | None = None
@@ -193,6 +212,9 @@ class FlightLog:
             arrays[f"{name}/data"] = np.concatenate([np.atleast_1d(d) for _, d in events])
             sizes = [len(np.atleast_1d(d)) for _, d in events]
             arrays[f"{name}/offsets"] = np.concatenate(([0], np.cumsum(sizes))).astype(np.int64)
+        for name, stream in self._streams.items():
+            for key, values in stream.items():
+                arrays[f"streams/{name}/{key}"] = values
 
         meta = to_jsonable(asdict(self.meta))
         last = self._steps[-1]
@@ -280,6 +302,7 @@ class LoadedFlight:
     record_type: str  # name of the step record class
     steps: dict[str, NDArray]  # field name -> (T, ...) array
     events: dict[str, list[tuple[int, NDArray]]]  # name -> [(step index, data), ...]
+    streams: dict[str, dict[str, NDArray]] = field(default_factory=dict)  # name -> field -> (N,)
 
 
 def load_flight(path: Path) -> LoadedFlight:
@@ -287,11 +310,14 @@ def load_flight(path: Path) -> LoadedFlight:
     with np.load(path, allow_pickle=False) as f:
         meta = json.loads(str(f["meta"]))
         record_type = str(f["record_type"])
-        steps, events = {}, {}
+        steps, events, streams = {}, {}, {}
         for key in f.files:
             if key in ("meta", "record_type"):
                 continue
-            if "/" not in key:
+            if key.startswith("streams/"):
+                _, name, field_name = key.split("/", 2)
+                streams.setdefault(name, {})[field_name] = f[key]
+            elif "/" not in key:
                 steps[key] = f[key]
             elif key.endswith("/step"):
                 name = key[: -len("/step")]
@@ -299,7 +325,9 @@ def load_flight(path: Path) -> LoadedFlight:
                 events[name] = [
                     (int(i), data[offsets[j] : offsets[j + 1]]) for j, i in enumerate(idx)
                 ]
-    return LoadedFlight(meta=meta, record_type=record_type, steps=steps, events=events)
+    return LoadedFlight(
+        meta=meta, record_type=record_type, steps=steps, events=events, streams=streams
+    )
 
 
 def to_jsonable(obj: Any) -> Any:

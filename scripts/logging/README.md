@@ -53,10 +53,30 @@ and `timing[:, 0] - timing[:, 2]` is the age of the state when the step started.
 arrival times differ, a new estimate arrived while the state was read. See `_estimate_time` in
 `scripts/deploy.py`.
 
+In the lab, the log also stores the drone's onboard telemetry as streams, every 10 ms by default
+(`--telemetry_ms`, 0 disables it), see `TELEMETRY_BLOCKS` in `lsy_drone_racing/utils/crazyflie.py`:
+
+- `telemetry_thrust`: the thrust setpoint as the firmware received it (`ctrltarget.thrust`, PWM
+  units), the collective thrust its controller commands (`controller.cmd_thrust`), the specific force
+  along the body z axis from the IMU (`acc.z` in g, the thrust received is about
+  `mass * 9.81 * acc.z`), the battery voltage under load (`pm.vbat`), and the four motor commands
+  after the firmware's cap and battery compensation (`motor.m1`-`m4`, 0 to 65535)
+- `telemetry_motors`: the motor commands before the cap (`motor.m1req`-`m4req`, above 65535 means
+  saturated) and the motor speeds the ESCs report (`motor.m1_rpm`-`m4_rpm`)
+- `telemetry_attitude`: the attitude setpoint as received (`ctrltarget.roll`/`pitch`) and the onboard
+  attitude estimate (`stateEstimate.roll`/`pitch`/`yaw`), in deg, in the firmware's convention
+
+Every sample has `t`, the arrival time in the clock of the steps' `t`, and `fw_time_ms`, the
+firmware's timestamp. The firmware samples exactly every period; the arrival adds the radio's
+latency and jitter, so align the two clocks on the earliest arrivals. A variable the firmware does
+not know is skipped with a warning. The telemetry ends when the environment closes, before the
+drone returns to its start. Read a stream with `load_flight(path).streams["telemetry_thrust"]`.
+
 Once per flight, the log also stores:
 
 - **Metadata:** controller, configs, git commit (and whether there were uncommitted changes),
-  drone, start time, duration, gates passed, and why the flight ended.
+  drone, start time, duration, gates passed, and why the flight ended. In the lab also the
+  battery voltage and charge, read before arming.
 - **End reason:** `finished`, `terminated` (crash or out of bounds), `timeout`,
   `controller_finished`, and in the lab also `interrupted` (Ctrl-C) or `error: <message>`.
 - **Final state:** the state after the last action, stored separately.
