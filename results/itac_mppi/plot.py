@@ -28,6 +28,21 @@ SEQUENTIAL = LinearSegmentedColormap.from_list(
     "blue", ["#cce3fd", "#84b9f3", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"]
 )
 SEQUENTIAL_R = SEQUENTIAL.reversed()
+MODE_COLORS = {"none": BASELINE} | dict(zip(MODES, SERIES))
+MODE_LABELS = {
+    "none": "1 iteration",
+    "adaptive": "adaptive λ, no cooling",
+    "fixed_lambda": "fixed λ, no cooling",
+    "geometric": "geometric cooling (ν²)",
+    "itac": "ITAC cooling",
+}
+# Iteration counts as sequential blue steps, lightest for 2
+ITERATION_COLORS = dict(zip(ITERATIONS[1:], ("#84b9f3", "#338ced", "#1b64be", "#0e3d7e")))
+# Lap times of configurations below this finish rate in % rest on too few laps and are not drawn
+MIN_FINISH_FOR_TIME = 50
+LAP_LABEL = f"Mean lap time (s)\n(configs ≥ {MIN_FINISH_FOR_TIME} % finished)"
+
+plt.rcParams.update({"font.size": 10, "axes.titlesize": 11, "figure.titlesize": 13})
 
 
 def load(pattern: str) -> list[dict]:
@@ -65,6 +80,9 @@ def summarize(episodes: list[dict]) -> list[dict]:
                 "episodes": len(group),
             }
         )
+        rows[-1]["time_shown"] = (
+            rows[-1]["lap_time"] if rows[-1]["finish_rate"] >= MIN_FINISH_FOR_TIME else np.nan
+        )
     return sorted(rows, key=lambda r: (-r["finish_rate"], np.nan_to_num(r["lap_time"], nan=1e9)))
 
 
@@ -96,7 +114,7 @@ def plot_lines(summary: list[dict], ess: float) -> None:
     """Finish rate and lap time against the iterations, one panel per cooling mode."""
     at_ess = select(summary, target_ess=float(ess))
     baseline = select(at_ess, n_iterations=1)
-    metrics = (("finish_rate", "Finish rate (%)"), ("lap_time", "Mean lap time (s), finished"))
+    metrics = (("finish_rate", "Finish rate (%)"), ("time_shown", LAP_LABEL))
     fig, axes = plt.subplots(2, 4, figsize=(16, 7), sharex=True, sharey="row")
     for row, (metric, label) in enumerate(metrics):
         for col, mode in enumerate(MODES):
@@ -132,7 +150,7 @@ def plot_lines(summary: list[dict], ess: float) -> None:
             ax.set_xscale("log", base=2)
             ax.set_xticks(ITERATIONS[1:], [str(n) for n in ITERATIONS[1:]])
             if row == 0:
-                ax.set_title(mode)
+                ax.set_title(MODE_LABELS[mode])
                 ax.set_ylim(-3, 103)
             else:
                 ax.set_xlabel("MPPI iterations per control step")
@@ -140,7 +158,9 @@ def plot_lines(summary: list[dict], ess: float) -> None:
                 ax.set_ylabel(label)
     axes[0, 2].legend(frameon=False, fontsize=8)
     axes[0, 0].legend(frameon=False, fontsize=8)
-    fig.suptitle(f"Tuned spline MPCC++, 4096 samples, target ESS {ess}")
+    fig.suptitle(
+        f"Tuned spline MPCC++, 4096 samples, target ESS {ess}, seeds 300–319 (dashed: 1 iteration)"
+    )
     fig.tight_layout()
     fig.savefig(PLOTS / f"lines_ess{ess}.png", dpi=120)
     plt.close(fig)
@@ -177,7 +197,14 @@ def table(
 
 def plot_heatmaps(summary: list[dict], ess_values: tuple) -> None:
     """Target ESS × nu per iteration count for the cooling modes, target ESS × J without."""
-    for metric, label in (("finish_rate", "finish rate (%)"), ("lap_time", "mean lap time (s)")):
+    for metric, file_key, label in (
+        ("finish_rate", "finish_rate", "finish rate (%)"),
+        (
+            "time_shown",
+            "lap_time",
+            f"mean lap time (s), configs ≥ {MIN_FINISH_FOR_TIME} % finished",
+        ),
+    ):
         for mode in ("geometric", "itac"):
             fig, axes = plt.subplots(1, 4, figsize=(16, 4.5), sharey=True)
             for ax, n in zip(axes, ITERATIONS[1:]):
@@ -194,7 +221,7 @@ def plot_heatmaps(summary: list[dict], ess_values: tuple) -> None:
             axes[0].set_ylabel("target ESS")
             fig.suptitle(f"{mode} cooling: {label}")
             fig.tight_layout()
-            fig.savefig(PLOTS / f"heatmap_{mode}_{metric}.png", dpi=120)
+            fig.savefig(PLOTS / f"heatmap_{mode}_{file_key}.png", dpi=120)
             plt.close(fig)
         fig, axes = plt.subplots(1, 2, figsize=(10, 4.5), sharey=True)
         for ax, mode in zip(axes, ("adaptive", "fixed_lambda")):
@@ -211,36 +238,108 @@ def plot_heatmaps(summary: list[dict], ess_values: tuple) -> None:
         axes[0].set_ylabel("target ESS")
         fig.suptitle(f"No cooling: {label}")
         fig.tight_layout()
-        fig.savefig(PLOTS / f"heatmap_no_cooling_{metric}.png", dpi=120)
+        fig.savefig(PLOTS / f"heatmap_no_cooling_{file_key}.png", dpi=120)
         plt.close(fig)
 
 
 def plot_tradeoff(summary: list[dict], name: str, title: str) -> None:
-    """Finish rate against lap time of every configuration, by cooling mode."""
-    fig, ax = plt.subplots(figsize=(8, 5.5))
-    style(ax)
-    groups = (("none", BASELINE, "*", "1 iteration"),) + tuple(
-        (mode, SERIES[i], MARKERS[i], mode) for i, mode in enumerate(MODES)
-    )
-    for mode, color, marker, label in groups:
-        rows = select(summary, cooling=mode)
+    """Finish rate against lap time of every configuration: one panel per mode, color by J."""
+    baseline = select(summary, cooling="none")
+    fig, axes = plt.subplots(1, 4, figsize=(17, 4.8), sharex=True, sharey=True)
+    for ax, mode in zip(axes, MODES):
+        style(ax)
         ax.scatter(
-            column(rows, "lap_time"),
-            column(rows, "finish_rate"),
-            color=color,
-            marker=marker,
-            s=40,
-            edgecolor="white",
-            linewidth=0.8,
-            label=label,
-            zorder=3 if mode == "none" else 2,
+            column(baseline, "lap_time"),
+            column(baseline, "finish_rate"),
+            color=BASELINE,
+            marker="*",
+            s=120,
+            label="1 iteration",
+            zorder=4,
         )
-    ax.set_xlabel("Mean lap time of finished episodes (s)")
-    ax.set_ylabel("Finish rate (%)")
-    ax.legend(frameon=False)
-    ax.set_title(title)
+        for n, color in ITERATION_COLORS.items():
+            rows = select(summary, cooling=mode, n_iterations=n)
+            ax.scatter(
+                column(rows, "lap_time"),
+                column(rows, "finish_rate"),
+                color=color,
+                s=40,
+                edgecolor="white",
+                linewidth=0.8,
+                label=f"{n} iterations",
+                zorder=3,
+            )
+        ax.set_title(MODE_LABELS[mode])
+        ax.set_xlabel("Mean lap time of finished episodes (s)")
+    axes[0].set_ylabel("Finish rate (%)")
+    axes[0].legend(frameon=False, loc="lower right")
+    fig.suptitle(title)
     fig.tight_layout()
     fig.savefig(PLOTS / name, dpi=120)
+    plt.close(fig)
+
+
+def fastest_safe(rows: list[dict]) -> float:
+    """Lowest mean lap time among the rows that finished every episode, NaN if none did."""
+    times = [r["lap_time"] for r in rows if r["finish_rate"] == 100]
+    return min(times) if times else np.nan
+
+
+def plot_overview(summary: list[dict]) -> None:
+    """Mean finish rate and fastest fully finishing lap time against J, per cooling mode."""
+    baseline = select(summary, cooling="none")
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.8))
+    for ax in axes:
+        style(ax)
+        ax.set_xscale("log", base=2)
+        ax.set_xticks(ITERATIONS, [str(n) for n in ITERATIONS])
+        ax.set_xlabel("MPPI iterations per control step")
+    for i, mode in enumerate(MODES):
+        finish = [np.mean(column(baseline, "finish_rate"))]
+        fastest = [fastest_safe(baseline)]
+        for n in ITERATIONS[1:]:
+            rows = select(summary, cooling=mode, n_iterations=n)
+            finish.append(np.mean(column(rows, "finish_rate")))
+            fastest.append(fastest_safe(rows))
+        style_args = {"color": SERIES[i], "lw": 2, "marker": MARKERS[i], "ms": 8}
+        axes[0].plot(ITERATIONS, finish, label=MODE_LABELS[mode], **style_args)
+        axes[1].plot(ITERATIONS, fastest, label=MODE_LABELS[mode], **style_args)
+    axes[0].set_ylabel("Finish rate (%), mean over target ESS and ν")
+    axes[0].set_ylim(0, 103)
+    axes[1].set_ylabel("Fastest mean lap time (s)\namong configs finishing 20/20")
+    axes[0].legend(frameon=False, loc="lower left")
+    fig.suptitle("Overview, stage 1 (seeds 300–319); J = 1 is plain MPPI")
+    fig.tight_layout()
+    fig.savefig(PLOTS / "overview_stage1.png", dpi=120)
+    plt.close(fig)
+
+
+def plot_ess_frontier(summary: list[dict], ess_values: tuple) -> None:
+    """Fastest fully finishing lap time per target ESS, per mode, against plain MPPI."""
+    fig, ax = plt.subplots(figsize=(8, 5))
+    style(ax)
+    groups = (("none", BASELINE, "*"),) + tuple(zip(MODES, SERIES, MARKERS))
+    for mode, color, marker in groups:
+        times = [fastest_safe(select(summary, cooling=mode, target_ess=e)) for e in ess_values]
+        ax.plot(
+            ess_values,
+            times,
+            color=color,
+            lw=2,
+            ls="--" if mode == "none" else "-",
+            marker=marker,
+            ms=10 if mode == "none" else 7,
+            label=MODE_LABELS[mode],
+        )
+    ax.set_xscale("log")
+    ax.set_xticks(ess_values, [str(e) for e in ess_values])
+    ax.minorticks_off()
+    ax.set_xlabel("Target ESS (fraction of samples)")
+    ax.set_ylabel("Fastest mean lap time (s)\namong configs finishing 20/20")
+    ax.legend(frameon=False)
+    ax.set_title("Best over J and ν per target ESS, stage 1 (seeds 300–319)")
+    fig.tight_layout()
+    fig.savefig(PLOTS / "ess_frontier_stage1.png", dpi=120)
     plt.close(fig)
 
 
@@ -293,6 +392,8 @@ def main() -> None:
     for ess in ess_values:
         plot_lines(stage1, ess)
     plot_heatmaps(stage1, ess_values)
+    plot_overview(stage1)
+    plot_ess_frontier(stage1, ess_values)
     plot_tradeoff(stage1, "tradeoff_stage1.png", "Stage 1: every configuration, seeds 300–319")
     plot_ranking(stage1[:20], "ranking_stage1.png", "Stage 1: best 20, seeds 300–319")
     print("## Stage 1, best 20\n\n" + markdown(stage1[:20]))
