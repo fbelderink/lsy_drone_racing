@@ -207,7 +207,7 @@ class CollisionAvoidanceStrategy:
         self,
         obs: ObservationDict,
         ref: ProgressReference,
-        max_pushes: int = 8,
+        max_pushes: int = 32,
         push_margin: float = 0.01,
     ) -> ProgressReference:
         """Push the reference away from the revealed obstacles."""
@@ -231,7 +231,7 @@ class CollisionAvoidanceStrategy:
         self,
         obs: ObservationDict,
         ref: ProgressReference,
-        max_pushes: int = 8,
+        max_pushes: int = 32,
         push_margin: float = 0.01,
     ) -> ProgressReference:
         """Push the reference out of the frames of the revealed gates."""
