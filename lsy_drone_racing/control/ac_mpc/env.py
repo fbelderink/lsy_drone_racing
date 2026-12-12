@@ -51,7 +51,7 @@ import jax.numpy as jnp
 import numpy as np
 from crazyflow.dynamics import Dynamics, load_params
 
-from lsy_drone_racing.control.ac_mpc.clearance import too_close
+from lsy_drone_racing.control.ac_mpc.clearance import gate_stands, too_close
 from lsy_drone_racing.control.ac_mpc.hover import hover_action, hover_point
 from lsy_drone_racing.control.ac_mpc.model import (
     ROTOR_DRAG,
@@ -463,6 +463,8 @@ class TrainEnv:
         self.dt = 1.0 / freq
         self.track_start_prob = track_start_prob
         self.n_gates = int(self.core.data.gate_sequence.shape[0])
+        n_track_gates = self.core.data.gates_pos.shape[1]
+        self._gate_stands = jnp.asarray(gate_stands(self.core.sim.mj_model, n_track_gates))
         self._seed = seed
         limits = config.env.track.safety_limits
         self._limit_low = jnp.asarray(limits.pos_limit_low, dtype=jnp.float32)
@@ -803,10 +805,11 @@ class TrainEnv:
         outside = racing & outside & ~terminated & ~finished
         close = jnp.zeros_like(outside)
         if self.clearance is not None:
-            close = jax.vmap(too_close, in_axes=(0, 0, 0, 0, None, None))(
+            close = jax.vmap(too_close, in_axes=(0, 0, 0, None, 0, None, None))(
                 after["pos"],
                 jnp.repeat(data.gates_pos, n_drones, axis=0),
                 jnp.repeat(data.gates_quat, n_drones, axis=0),
+                self._gate_stands,
                 jnp.repeat(data.obstacles_pos, n_drones, axis=0),
                 *self.clearance,
             )

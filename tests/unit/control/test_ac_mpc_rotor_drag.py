@@ -17,6 +17,7 @@ from lsy_drone_racing.control.ac_mpc.clearance import (
     DRONE_RADIUS,
     POLE_RADIUS,
     gate_clearance,
+    gate_stands,
     obstacle_clearance,
     too_close,
 )
@@ -40,6 +41,7 @@ POLICY_DIR = REPO / "lsy_drone_racing/control/assets/ac_mpc"
 DRONE = "cf21B_500"
 DT = 0.02
 CLEARANCE = (0.03, 0.05)  # Gates, poles (m)
+STAND = jnp.array([True])
 
 
 @pytest.fixture(scope="module")
@@ -194,10 +196,10 @@ def test_rotor_drag_mpc_needs_the_thrust_estimate(rotor_model: ModelParams) -> N
 def test_gate_clearance_in_the_opening() -> None:
     gates_pos = jnp.array([[1.0, 2.0, 1.0]])
     gates_quat = jnp.array([[0.0, 0.0, 0.0, 1.0]])
-    center = gate_clearance(jnp.array([1.0, 2.0, 1.0]), gates_pos, gates_quat)
+    center = gate_clearance(jnp.array([1.0, 2.0, 1.0]), gates_pos, gates_quat, STAND)
     np.testing.assert_allclose(center, 0.2 - DRONE_RADIUS, atol=1e-6)
     # 15 cm towards the gate's right bar: its inner face is 5 cm away, so the sphere overlaps it
-    off_center = gate_clearance(jnp.array([1.0, 2.15, 1.0]), gates_pos, gates_quat)
+    off_center = gate_clearance(jnp.array([1.0, 2.15, 1.0]), gates_pos, gates_quat, STAND)
     np.testing.assert_allclose(off_center, 0.05 - DRONE_RADIUS, atol=1e-6)
 
 
@@ -206,10 +208,10 @@ def test_gate_clearance_turns_with_the_gate() -> None:
     """A gate turned by 90 deg about z has its bars along the world x-axis."""
     gates_pos = jnp.zeros((1, 3))
     gates_quat = jnp.asarray(R.from_euler("z", [[np.pi / 2]]).as_quat())
-    clearance = gate_clearance(jnp.array([0.15, 0.0, 0.0]), gates_pos, gates_quat)
+    clearance = gate_clearance(jnp.array([0.15, 0.0, 0.0]), gates_pos, gates_quat, STAND)
     np.testing.assert_allclose(clearance, 0.05 - DRONE_RADIUS, atol=1e-6)
     # Before the gate along its passing direction (world y), 0.5 m from the frame's plane
-    ahead = gate_clearance(jnp.array([0.0, 0.5, 0.0]), gates_pos, gates_quat)
+    ahead = gate_clearance(jnp.array([0.0, 0.5, 0.0]), gates_pos, gates_quat, STAND)
     np.testing.assert_allclose(ahead, np.hypot(0.49, 0.2) - DRONE_RADIUS, atol=1e-6)
 
 
@@ -217,8 +219,12 @@ def test_gate_clearance_turns_with_the_gate() -> None:
 def test_gate_clearance_counts_the_stand() -> None:
     gates_pos = jnp.array([[0.0, 0.0, 1.0]])
     gates_quat = jnp.array([[0.0, 0.0, 0.0, 1.0]])
-    clearance = gate_clearance(jnp.array([0.2, 0.0, 0.2]), gates_pos, gates_quat)
+    pos = jnp.array([0.2, 0.0, 0.2])
+    clearance = gate_clearance(pos, gates_pos, gates_quat, STAND)
     np.testing.assert_allclose(clearance, 0.15 - DRONE_RADIUS, atol=1e-6)
+    # Without a stand (a stacked gate), the closest part is the bottom bar's lower corner edge
+    no_stand = gate_clearance(pos, gates_pos, gates_quat, jnp.array([False]))
+    np.testing.assert_allclose(no_stand, np.hypot(0.19, 0.44) - DRONE_RADIUS, atol=1e-6)
 
 
 @pytest.mark.unit
@@ -237,11 +243,11 @@ def test_too_close_uses_separate_margins() -> None:
     obstacles_pos = jnp.array([[2.0, 0.0, 1.5]])
     # Clearance 4 cm to the pole, 10 cm to the gate: too close for 5 cm, fine for 3 cm
     pos = jnp.array([2.0 - POLE_RADIUS - DRONE_RADIUS - 0.04, 0.0, 1.0])
-    assert bool(too_close(pos, gates_pos, gates_quat, obstacles_pos, 0.03, 0.05))
-    assert not bool(too_close(pos, gates_pos, gates_quat, obstacles_pos, 0.03, 0.03))
+    assert bool(too_close(pos, gates_pos, gates_quat, STAND, obstacles_pos, 0.03, 0.05))
+    assert not bool(too_close(pos, gates_pos, gates_quat, STAND, obstacles_pos, 0.03, 0.03))
     centered = jnp.array([0.0, 0.0, 1.0])
-    assert not bool(too_close(centered, gates_pos, gates_quat, obstacles_pos, 0.09, 0.05))
-    assert bool(too_close(centered, gates_pos, gates_quat, obstacles_pos, 0.11, 0.05))
+    assert not bool(too_close(centered, gates_pos, gates_quat, STAND, obstacles_pos, 0.09, 0.05))
+    assert bool(too_close(centered, gates_pos, gates_quat, STAND, obstacles_pos, 0.11, 0.05))
 
 
 # region Checkpoints
@@ -335,6 +341,35 @@ def test_env_appends_the_thrust_estimate(track_start_prob: float) -> None:
     _, states = env.observe(state)
     expected = update_thrust_estimate(jnp.full(2, start), command, model, DT)
     np.testing.assert_allclose(states[:, 12], expected, rtol=1e-5)
+
+
+@pytest.mark.integration
+def test_stacked_gate_has_no_stand() -> None:
+    """On the real track, gate 2 stands on gate 1, whose opening its stand would cross."""
+    from lsy_drone_racing.control.ac_mpc.env import TrainEnv
+    from lsy_drone_racing.utils import load_config
+
+    env = TrainEnv(load_config(CONFIG), 1, 0, "cpu")
+    np.testing.assert_array_equal(gate_stands(env.core.sim.mj_model, 4), [True, False, True, True])
+
+
+@pytest.mark.integration
+def test_env_lets_a_drone_pass_the_lower_stacked_gate_centered() -> None:
+    from lsy_drone_racing.control.ac_mpc.env import TrainEnv
+    from lsy_drone_racing.utils import load_config
+
+    env = TrainEnv(load_config(CONFIG), 1, 0, "cpu", track_start_prob=1.0, clearance=CLEARANCE)
+    state = env.reset()
+    data = state.data
+    pos = data.gates_pos[0, 0] + jnp.array([-0.05, 0.0, 0.0])  # Just before the lower gate
+    states = data.sim_data.states.replace(pos=data.sim_data.states.pos.at[0, 0].set(pos))
+    data = data.replace(
+        sim_data=data.sim_data.replace(states=states),
+        last_drone_pos=data.last_drone_pos.at[0, 0].set(pos),
+    )
+    hover = hover_thrust(load_model_params(DRONE))
+    _, _, info = env.step(state._replace(data=data), jnp.array([[0.0, 0.0, 0.0, hover]]))
+    assert not bool(info.too_close[0])
 
 
 @pytest.mark.integration
