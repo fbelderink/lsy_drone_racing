@@ -8,8 +8,11 @@ the index of all flights:
 - tags: source, drone, config and end reason, for quick filters
 - history: speed, height, compute time and, for MPPI logs, ESS and the disturbance estimate
 - files: the `.npz` log itself, as `<flight_id>.npz`
+- notes: what the local file name adds to the flight id, e.g. `fast` for
+  `cf3_20261212_145328_fast.npz`. The notes can be edited in the W&B UI afterwards.
 
-As the run id is the flight id, a flight is uploaded at most once: uploading again skips it.
+As the run id is the flight id, a flight is uploaded at most once: uploading again skips it. The
+flight id is read from the log, so a log can be renamed locally.
 
 Artifacts are kept for what is versioned and consumed: datasets built from a selection of flights,
 and models trained on them. A single flight is a run, not an artifact.
@@ -19,8 +22,10 @@ and models trained on them. A single flight is a run, not an artifact.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import shutil
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -137,16 +142,14 @@ def upload_flight(file: Path, cfg: WandbConfig) -> str:
         group=meta["start_time"][:10],  # one group per day, e.g. a lab session
         config=config,
         tags=flight_tags(meta),
+        notes=flight_note(file, flight_id) or None,
         resume="never",  # an existing run with this id is an error, never overwritten
         settings=wandb.Settings(silent=True),
     )
     try:
         _log_history(run, flight)
         run.summary.update({k: meta[k] for k in outcome_keys} | _summary_stats(flight))
-        # Stored as <flight_id>.npz in the run's files, whatever the local file is called
-        if file.name != f"{flight_id}.npz":
-            raise ValueError(f"{file.name} does not match the flight id {flight_id}")
-        run.save(str(file), base_path=str(file.parent), policy="now", glob=False)
+        _save_log(run, file, flight_id)
         url = run.url
     except BaseException:
         run.finish(exit_code=1)
@@ -163,21 +166,51 @@ def attach_log(file: Path, cfg: WandbConfig) -> str:
     """
     import wandb
 
+    flight_id = read_flight_id(file)
     run = wandb.init(
         entity=cfg.entity,
         project=cfg.project,
-        id=file.stem,
+        id=flight_id,
         resume="must",  # never creates a new run
         settings=wandb.Settings(silent=True),
     )
     try:
-        run.save(str(file), base_path=str(file.parent), policy="now", glob=False)
+        if note := flight_note(file, flight_id):
+            run.notes = run.notes or note  # a note already edited in W&B is kept
+        _save_log(run, file, flight_id)
         url = run.url
     except BaseException:
         run.finish(exit_code=1)
         raise
     run.finish()
     return url
+
+
+def read_flight_id(file: Path) -> str:
+    """The flight id stored in a log, whatever the file is called."""
+    with np.load(file, allow_pickle=False) as f:
+        return json.loads(str(f["meta"]))["flight_id"]
+
+
+def flight_note(file: Path, flight_id: str) -> str:
+    """What the file name adds to the flight id, as note of the run.
+
+    `cf3_20261212_145328_fast.npz` gives `fast`, `cf3_20261212_145328.npz` nothing. A name that
+    does not start with the flight id is the note as a whole.
+    """
+    note = file.stem.removeprefix(flight_id) if file.stem.startswith(flight_id) else file.stem
+    return note.strip("_- ").replace("_", " ")
+
+
+def _save_log(run: Any, file: Path, flight_id: str):
+    """Store the log in the run as `<flight_id>.npz`, the name `fetch_flights` expects.
+
+    A renamed log is copied into the run's directory under that name, where W&B keeps it until it
+    is synced, also for offline runs. The local file is unchanged.
+    """
+    if file.name != f"{flight_id}.npz":
+        file = Path(shutil.copyfile(file, Path(run.dir) / f"{flight_id}.npz"))
+    run.save(str(file), base_path=str(file.parent), policy="now", glob=False)
 
 
 def upload_flights(files: list[Path], cfg: WandbConfig) -> tuple[list[Path], list[Path]]:
@@ -193,7 +226,12 @@ def upload_flights(files: list[Path], cfg: WandbConfig) -> tuple[list[Path], lis
     known = uploaded_flights(cfg)
     uploaded, failed = [], []
     for file in files:
-        flight_id = file.stem
+        try:
+            flight_id = read_flight_id(file)
+        except Exception as e:
+            logger.warning(f"Reading {file} failed: {type(e).__name__}: {e}")
+            failed.append(file)
+            continue
         if known.get(flight_id):
             logger.debug(f"{flight_id} already uploaded")
             continue

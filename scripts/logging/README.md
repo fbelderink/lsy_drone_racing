@@ -131,6 +131,14 @@ WANDB_MODE=offline python scripts/logging/upload_logs.py   # dry run, nothing is
 Logs that are already in the project are skipped, so the script can be run after every lab
 session without creating duplicates. A failed upload is reported, and retried by the next run.
 
+### Notes
+
+To note something about a flight, append it to the file name before uploading:
+`cf3_20261212_145328_fast.npz` is uploaded as flight `cf3_20261212_145328` with the note `fast`
+(underscores become spaces). The flight id is read from the log, so any name works, and the log is
+always stored in W&B as `<flight_id>.npz`. The note is the run's **Notes** field in W&B, shown as a
+column in the runs table and editable in the run's overview, also for flights already uploaded.
+
 ## Fetching from W&B
 
 Download logs into `logs/flights/<date>/`. Logs that already exist locally are skipped.
