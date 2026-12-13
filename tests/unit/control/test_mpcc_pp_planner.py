@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation as R
 
-from lsy_drone_racing.control.attitude_mppi_mpcc_pp_spline import SplineGatePlanner
+from lsy_drone_racing.control.attitude_mppi_mpcc_pp import SplineGatePlanner
 from lsy_drone_racing.control.planner.reference import ProgressReference
 
 CONFIG = SimpleNamespace(sim=SimpleNamespace(drone="cf21B_500"))

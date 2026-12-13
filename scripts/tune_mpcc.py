@@ -15,10 +15,10 @@ Run in the `tune` pixi environment:
     $ python scripts/tune_mpcc.py check --out tuning_runs/first --top 5
     $ python scripts/tune_mpcc.py tune --controller pmm --config real_track.toml --out ...
 
-`tune-alternating` tunes a space with blocks (e.g. "pp_spline_retune") one block at a time, in
+`tune-alternating` tunes a space with blocks (MPCC++, "pp") one block at a time, in
 timed phases, with one model of all evaluations:
 
-    $ python scripts/tune_mpcc.py tune-alternating --controller pp_spline_retune \
+    $ python scripts/tune_mpcc.py tune-alternating --controller pp \
         --config real_track.toml --out tuning_runs/retune --minutes "[60,30]" --cycles 7
 """
 
@@ -111,27 +111,6 @@ def to_evaluation(record: dict) -> Evaluation:
     return Evaluation(record["run"], tuple(record["x"]), record["reward"], state)
 
 
-def search_space(controller: str, start: str | None) -> SearchSpace:
-    """The search space of a controller, starting from another parameter file if given.
-
-    Args:
-        controller: A key of `SEARCH_SPACES`.
-        start: Parameter file to start from, see `SearchSpace.with_start`; None for the defaults.
-
-    Returns:
-        The search space.
-
-    Raises:
-        ValueError: If a start file is given for a space that does not support one.
-    """
-    space = SEARCH_SPACES[controller]
-    if start is None:
-        return space
-    if space.with_start is None:
-        raise ValueError(f"The search space {controller} cannot start from another file")
-    return space.with_start(Path(start))
-
-
 def warm_start_record(record: dict, source: str, space: SearchSpace) -> dict:
     """Place a record of another search, possibly over fewer variables, into this search space.
 
@@ -168,7 +147,6 @@ def tune(
     resume: bool = False,
     warm_start: str | None = None,
     design_seed: int = 0,
-    start: str | None = None,
 ):
     """Search the parameters with TuRBO-1.
 
@@ -192,10 +170,8 @@ def tune(
         warm_start: `results.jsonl` of another search to start from, for a new search only.
         design_seed: Offset of the initial designs' seeds, see `next_batch`. Parallel searches with
             the same settings need different ones. Keep it when resuming.
-        start: Parameter file whose values the search starts from instead of the controller's
-            defaults, see `SearchSpace.with_start`. Keep it when resuming and for `check`.
     """
-    space = search_space(controller, start)
+    space = SEARCH_SPACES[controller]
     out_dir = Path(out or f"tuning_runs/{datetime.now():%Y%m%d_%H%M%S}")
     log_path = out_dir / "results.jsonl"
     if resume:
@@ -270,7 +246,7 @@ def tune(
 
 def tune_alternating(
     out: str,
-    controller: str = "pp_spline_retune",
+    controller: str = "pp",
     config: str = "real_track.toml",
     seeds: Sequence[int] = TUNING_SEEDS,
     blocks: Sequence[str] = ("cost", "sampling"),
@@ -390,7 +366,6 @@ def check(
     seeds: Sequence[int] = CHECK_SEEDS,
     top: int = 5,
     workers: int = 20,
-    start: str | None = None,
 ):
     """Run the best candidates and the controller's defaults on seeds not used for tuning.
 
@@ -403,9 +378,8 @@ def check(
         seeds: Seeds of the episodes.
         top: Number of best candidates to check.
         workers: Number of parallel episodes.
-        start: The `start` of the search, whose values are then the defaults.
     """
-    space = search_space(controller, start)
+    space = SEARCH_SPACES[controller]
     out_dir = Path(out)
     records = sorted(read_records(out_dir / "results.jsonl"), key=lambda r: -r["reward"])
     candidates = [("defaults", space.default_values())]

@@ -8,9 +8,9 @@ from lsy_drone_racing.control.mpcc.config import MPCCPPParams, load_params
 def test_no_overrides_loads_the_toml_file():
     params = default_params()
     assert params == load_params(MPCCPPParams, PARAMS_FILE)
-    assert params.horizon == 31
+    assert params.horizon == 30
     assert params.tunnel_w_nominal == 0.4
-    assert params.weights.r_du == [1.3038835970836016] * 4
+    assert params.collision.w_obs == 1000.0
 
 
 @pytest.mark.unit
