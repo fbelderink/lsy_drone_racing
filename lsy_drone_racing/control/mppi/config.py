@@ -92,6 +92,11 @@ class MPPIConfig:
     horizon: int
     n_samples: int
     sigma: tuple[float, float, float, float]
+    # Correlation time in seconds of the sampling noise along the horizon, 0 for white noise.
+    # Correlated noise explores smooth maneuvers, see `mppi.sampling.correlated_samples`
+    noise_tau: float
+    # Share of the samples with white noise when noise_tau > 0, the rest is correlated
+    noise_white_fraction: float
     target_ess: float
     rng_seed: int
     costs: CostConfig

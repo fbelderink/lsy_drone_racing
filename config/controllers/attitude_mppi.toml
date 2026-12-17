@@ -5,6 +5,8 @@
 horizon = 30 # planning steps, 0.6 s at 50 Hz
 n_samples = 1024  # sampled action sequences per step
 sigma = [0.9, 0.9, 0.0, 0.3]  # noise std: roll, pitch, yaw (rad), thrust (N)
+noise_tau = 0.0  # correlation time of the noise along the horizon (s), 0 for white noise
+noise_white_fraction = 0.0  # share of white-noise samples when noise_tau > 0
 target_ess = 0.03  # fraction of samples that should effectively contribute to the update
 rng_seed = 0  # seed of the sampling noise
 

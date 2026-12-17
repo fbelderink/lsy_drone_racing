@@ -36,7 +36,7 @@ from lsy_drone_racing.control.mppi.dynamics import (
     hover_thrust,
     rollout,
 )
-from lsy_drone_racing.control.mppi.sampling import gaussian_samples
+from lsy_drone_racing.control.mppi.sampling import correlated_samples, gaussian_samples
 from lsy_drone_racing.control.mppi.update import mppi_update
 from lsy_drone_racing.control.mppi.visualization import RolloutPreview, Visualizer, rollout_preview
 from lsy_drone_racing.control.planner.high_level_planner import SplinePlanner
@@ -212,8 +212,11 @@ class AttitudeMPPI(Controller):
         sigma = jnp.asarray(cfg.sigma, dtype=jnp.float32)  # noise std: r, p, y, thrust
         lo, hi = action_limits(self._params)
 
+        noise = {"tau": cfg.noise_tau, "dt": self._dt, "white_fraction": cfg.noise_white_fraction}
+        noise = noise if cfg.noise_tau > 0 else {}
         self._sample_fn = partial(
-            gaussian_samples,
+            correlated_samples if noise else gaussian_samples,
+            **noise,
             sigma=sigma,
             n_samples=cfg.n_samples,
             lo=lo,
