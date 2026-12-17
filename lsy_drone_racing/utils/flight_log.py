@@ -109,6 +109,7 @@ class L1MPPIStepRecord(MPPIStepRecord):
 
     u_mppi: NDArray  # (4,) MPPI's command [roll, pitch, yaw, thrust] in rad and N
     u_l1: NDArray  # (4,) applied L1 compensation [roll, pitch, yaw, thrust] in rad and N
+    u_l1_desired: NDArray  # (4,) L1 compensation before its caps and the action limits
     sigma_m: NDArray  # (4,) matched uncertainty [thrust (N), roll, pitch, yaw (rad)]
     sigma_um: NDArray  # (2,) unmatched force along the body x and y axes in N
     z_hat: NDArray  # (6,) observer state [vel (m/s, world frame), roll/pitch/yaw rates (rad/s)]

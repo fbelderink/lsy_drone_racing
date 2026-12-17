@@ -14,6 +14,7 @@ from lsy_drone_racing.control.mppi.l1 import (
     load_l1_config,
     observer_poles,
     reset_state,
+    thrust_shortfall_acc,
 )
 from lsy_drone_racing.utils.flight_log import FlightLog, FlightMeta, L1MPPIStepRecord, load_flight
 
@@ -38,6 +39,7 @@ def _fly(
     cmd_offset: np.ndarray = np.zeros(4),
     force_body_xy: np.ndarray = np.zeros(2),
     seconds: float = 3.0,
+    filter_desired: bool = False,
 ) -> tuple:
     """Hover command from MPPI, a disturbed drone, and the L1 controller closing the loop.
 
@@ -52,7 +54,9 @@ def _fly(
         # The controller's thrust estimate is lagged from MPPI's commands only, which hold hover
         x_meas = x_true.copy()
         x_meas[12] = u_mppi[3]
-        state, action = l1_step(state, x_meas[6:12], x_meas, u_mppi, PARAMS, cfg, DT, LO, HI)
+        state, action = l1_step(
+            state, x_meas[6:12], x_meas, u_mppi, PARAMS, cfg, DT, LO, HI, filter_desired
+        )
         for _ in range(substeps):
             x_true = x_true + DT / substeps * _true_derivative(
                 x_true, action + cmd_offset, force_body_xy
@@ -122,6 +126,31 @@ def test_compensation_is_capped_and_action_clipped():
 
 
 @pytest.mark.unit
+def test_filter_desired_tracks_the_compensation_beyond_the_cap():
+    cfg = L1Config(max_thrust=0.02)
+    offset = np.array([0.0, 0.0, 0.0, -0.05])
+    state, _ = _fly(cfg, cmd_offset=offset, seconds=3.0, filter_desired=True)
+    assert state.u_l1[3] == pytest.approx(0.02)
+    assert state.u_desired[3] == pytest.approx(0.05, abs=0.005)
+    # Without it the filter restarts from the cap every step, so it stays one step above it
+    state, _ = _fly(cfg, cmd_offset=offset, seconds=3.0)
+    assert 0.02 < state.u_desired[3] < 0.03
+
+
+@pytest.mark.unit
+def test_thrust_shortfall_acc():
+    state = reset_state(np.zeros(6))._replace(
+        u_l1=np.array([0.0, 0.0, 0.0, 0.02]), u_desired=np.array([0.1, 0.0, 0.0, 0.05])
+    )
+    acc = thrust_shortfall_acc(state, PARAMS, max_acc=3.0)
+    expected = -float(PARAMS["cmd_f_coef"]) * 0.03 / float(PARAMS["mass"])
+    np.testing.assert_allclose(acc, [0.0, 0.0, expected], rtol=1e-5)
+    assert thrust_shortfall_acc(state, PARAMS, max_acc=0.1)[2] == pytest.approx(-0.1)
+    no_shortfall = state._replace(u_desired=state.u_l1)
+    np.testing.assert_array_equal(thrust_shortfall_acc(no_shortfall, PARAMS, 3.0), 0.0)
+
+
+@pytest.mark.unit
 def test_load_l1_config_applies_overrides():
     cfg = load_l1_config(overrides={"omega_thrust": 2.0, "rotational": False})
     assert cfg.omega_thrust == 2.0 and cfg.rotational is False
@@ -142,7 +171,8 @@ def test_l1_step_record_round_trip(tmp_path: Path):
         gates_pos=np.zeros((1, 3)), gates_quat=np.zeros((1, 4)), gates_visited=np.zeros(1, bool),
         obstacles_pos=np.zeros((1, 3)), obstacles_visited=np.zeros(1, bool), compute_ms=1.0,
         thrust_est=0.4, dist=z3, progress=0.0, ess=10.0, lam=1.0, mean_path=np.zeros((4, 3)),
-        u_mppi=np.ones(4), u_l1=np.full(4, 0.1), sigma_m=np.full(4, 0.2),
+        u_mppi=np.ones(4), u_l1=np.full(4, 0.1), u_l1_desired=np.full(4, 0.15),
+        sigma_m=np.full(4, 0.2),
         sigma_um=np.full(2, 0.3), z_hat=np.full(6, 0.4),
     )  # fmt: skip
     log = FlightLog(meta)

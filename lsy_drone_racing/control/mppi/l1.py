@@ -97,7 +97,8 @@ class L1State(NamedTuple):
     """State of the L1 controller between control steps."""
 
     z_hat: NDArray  # (6,) observer state [vel, drpy]
-    u_l1: NDArray  # (4,) filtered compensation [roll, pitch, yaw, thrust] of the last step
+    u_l1: NDArray  # (4,) applied compensation [roll, pitch, yaw, thrust] of the last step
+    u_desired: NDArray  # (4,) filtered compensation before the limits, same order
     sigma_m: NDArray  # (4,) matched uncertainty [thrust (N), roll, pitch, yaw (rad)]
     sigma_um: NDArray  # (2,) unmatched force along the body x and y axes in N
 
@@ -107,6 +108,7 @@ def reset_state(z: NDArray) -> L1State:
     return L1State(
         z_hat=np.array(z, dtype=np.float64),
         u_l1=np.zeros(4),
+        u_desired=np.zeros(4),
         sigma_m=np.zeros(4),
         sigma_um=np.zeros(2),
     )
@@ -220,6 +222,7 @@ def l1_step(
     ts: float,
     lo: NDArray,
     hi: NDArray,
+    filter_desired: bool = False,
 ) -> tuple[L1State, NDArray]:
     """One step of the L1 controller: estimate, compensate, and advance the observer.
 
@@ -234,10 +237,13 @@ def l1_step(
         ts: Control step in s.
         lo: Lower limits of the command with shape (4,).
         hi: Upper limits of the command with shape (4,).
+        filter_desired: Run the low-pass filter on the compensation before the limits, so that
+            `u_desired` converges to the full `-sigma_m` while the limits hold back `u_l1`. False
+            filters the applied compensation, so the filter never runs ahead of the limits.
 
     Returns:
         - state: The updated L1 state. Its `u_l1` is the compensation actually applied, after the
-          limits, in the order [roll, pitch, yaw, thrust].
+          limits, `u_desired` the one before them, both in the order [roll, pitch, yaw, thrust].
         - action: The command `u_MPPI + u_L1` within `[lo, hi]` with shape (4,).
     """
     z = np.asarray(z, dtype=np.float64)
@@ -248,10 +254,10 @@ def l1_step(
 
     # The filter runs in the order of sigma_m: [thrust, roll, pitch, yaw]
     omega = np.array([cfg.omega_thrust] + [cfg.omega_att] * 3)
-    u_prev = np.roll(state.u_l1, 1)  # [r, p, y, T] -> [T, r, p, y]
-    comp = low_pass(u_prev, sigma_m, omega, ts)
+    u_prev = np.roll(state.u_desired if filter_desired else state.u_l1, 1)  # [r,p,y,T] -> [T,r,p,y]
+    desired = low_pass(u_prev, sigma_m, omega, ts)
     limit = np.array([cfg.max_thrust] + [cfg.max_angle if cfg.rotational else 0.0] * 3)
-    comp = np.clip(comp, -limit, limit)
+    comp = np.clip(desired, -limit, limit)
 
     action = np.clip(u_mppi + np.roll(comp, -1), lo, hi)
     u_l1 = action - u_mppi  # what was applied, so the observer and the filter see the clipping
@@ -264,4 +270,29 @@ def l1_step(
         - poles * (state.z_hat - z)
     )
     z_hat = state.z_hat + ts * z_dot
-    return L1State(z_hat=z_hat, u_l1=u_l1, sigma_m=sigma_m, sigma_um=sigma_um), action
+    new_state = L1State(
+        z_hat=z_hat, u_l1=u_l1, u_desired=np.roll(desired, -1), sigma_m=sigma_m, sigma_um=sigma_um
+    )
+    return new_state, action
+
+
+def thrust_shortfall_acc(state: L1State, params: dict, max_acc: float) -> NDArray:
+    """Acceleration of the thrust compensation that the limits held back, for MPPI's rollouts.
+
+    If the cap or the action limits keep the L1 controller from applying all of the thrust it
+    wants, the drone produces `u_desired - u_l1` N less thrust than MPPI's model predicts. As in
+    `AttitudeMPPI`'s disturbance estimate, this enters the rollouts as a constant acceleration
+    along the world z axis: the shortfall acts along the body z axis, which the rollouts tilt,
+    but a constant tilted vector would be wrong once a rollout levels out.
+
+    Args:
+        state: The L1 state after `l1_step` with `filter_desired=True`.
+        params: Drone parameters of the `so_rpy_rotor_drag` model.
+        max_acc: Limit of the acceleration in m/s^2.
+
+    Returns:
+        The world-frame acceleration (3,) in m/s^2, negative z for missing thrust.
+    """
+    shortfall = state.u_desired[3] - state.u_l1[3]  # N of command thrust
+    acc_z = -float(params["cmd_f_coef"]) * shortfall / float(params["mass"])
+    return np.array([0.0, 0.0, np.clip(acc_z, -max_acc, max_acc)], dtype=np.float32)
