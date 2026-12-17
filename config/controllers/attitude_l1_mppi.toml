@@ -10,4 +10,5 @@ omega_att = 2.0  # low-pass cutoff of the angle compensation (rad/s)
 rotational = true  # also compensate roll/pitch/yaw offsets
 max_thrust = 0.13  # limit of the thrust compensation (N)
 max_angle = 0.15  # limit of each angle compensation (rad)
+omega_shortfall = 2.0  # cutoff of the thrust shortfall filter (rad/s), hybrid LPF only
 delay_s = 0.0  # command latency (s); 0 in the simulation, which applies commands without delay

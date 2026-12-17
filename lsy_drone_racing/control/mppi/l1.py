@@ -62,6 +62,9 @@ class L1Config:
     rotational: bool = True  # compensate the angle offsets too, False compensates only the thrust
     max_thrust: float = 0.13  # limit of the thrust compensation in N (~30 % of hover thrust)
     max_angle: float = 0.15  # limit of each angle compensation in rad
+    # Cutoff in rad/s of the low-pass filter on the thrust shortfall that `AttitudeL1MPPIHybridLPF`
+    # passes to MPPI's rollouts; the other controllers ignore it
+    omega_shortfall: float = 2.0
     # Latency in s from the observation to the drone acting on the command. The planning state is
     # propagated over it with the last MPPI command (Sec. III-F); 0 disables it
     delay_s: float = 0.0
