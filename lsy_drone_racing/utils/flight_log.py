@@ -99,6 +99,21 @@ class MPPIStepRecord(StepRecord):
     mean_path: NDArray  # (H + 1, 3) predicted positions of the updated nominal sequence
 
 
+@dataclass(frozen=True, slots=True)
+class L1MPPIStepRecord(MPPIStepRecord):
+    """One control step of `AttitudeL1MPPI`: the MPPI internals plus the L1 augmentation's.
+
+    The applied `action` is `u_mppi + u_l1`. The L1 values are zero while the drone is on the
+    ground.
+    """
+
+    u_mppi: NDArray  # (4,) MPPI's command [roll, pitch, yaw, thrust] in rad and N
+    u_l1: NDArray  # (4,) applied L1 compensation [roll, pitch, yaw, thrust] in rad and N
+    sigma_m: NDArray  # (4,) matched uncertainty [thrust (N), roll, pitch, yaw (rad)]
+    sigma_um: NDArray  # (2,) unmatched force along the body x and y axes in N
+    z_hat: NDArray  # (6,) observer state [vel (m/s, world frame), roll/pitch/yaw rates (rad/s)]
+
+
 @dataclass
 class FlightMeta:
     """Everything about a flight that does not change per step."""
