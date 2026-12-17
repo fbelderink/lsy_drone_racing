@@ -45,5 +45,9 @@ class AttitudeL1MPPIHybrid(AttitudeL1MPPI):
         if self._l1 is None:  # on the ground
             self._dist = np.zeros(3, dtype=np.float32)
         else:
-            self._dist = thrust_shortfall_acc(self._l1, self._params, self._dist_cfg.max)
+            self._dist = self._next_dist()
         return action
+
+    def _next_dist(self) -> NDArray[np.floating]:
+        """Acceleration (3,) in m/s^2 that the next MPPI step plans with, see the module."""
+        return thrust_shortfall_acc(self._l1, self._params, self._dist_cfg.max)

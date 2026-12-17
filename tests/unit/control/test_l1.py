@@ -181,3 +181,22 @@ def test_l1_step_record_round_trip(tmp_path: Path):
     assert flight.record_type == "L1MPPIStepRecord"
     np.testing.assert_allclose(flight.steps["sigma_um"], [[0.3, 0.3]])
     np.testing.assert_allclose(flight.steps["z_hat"], [np.full(6, 0.4)])
+
+
+@pytest.mark.unit
+def test_hybrid_lpf_filters_the_shortfall():
+    from types import SimpleNamespace
+
+    from lsy_drone_racing.control.attitude_l1_mppi_hybrid_lpf import AttitudeL1MPPIHybridLPF
+
+    ctrl = AttitudeL1MPPIHybridLPF.__new__(AttitudeL1MPPIHybridLPF)  # no env or MPPI needed
+    ctrl._l1 = reset_state(np.zeros(6))._replace(u_desired=np.array([0.0, 0.0, 0.0, 0.03]))
+    ctrl._params, ctrl._dist_cfg, ctrl._dt = PARAMS, SimpleNamespace(max=3.0), DT
+    ctrl._l1_cfg = L1Config(omega_shortfall=2.0)
+    ctrl._dist = np.zeros(3, dtype=np.float32)
+    target = thrust_shortfall_acc(ctrl._l1, PARAMS, 3.0)
+    ctrl._dist = ctrl._next_dist()
+    np.testing.assert_allclose(ctrl._dist, target * (1 - np.exp(-2.0 * DT)), rtol=1e-5)
+    for _ in range(500):
+        ctrl._dist = ctrl._next_dist()
+    np.testing.assert_allclose(ctrl._dist, target, rtol=1e-4)
