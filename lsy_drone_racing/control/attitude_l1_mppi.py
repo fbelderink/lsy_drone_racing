@@ -43,6 +43,9 @@ if TYPE_CHECKING:
 class AttitudeL1MPPI(AttitudeMPPI):
     """Sampling-based MPC with L1 adaptive augmentation, using the attitude interface."""
 
+    # Low-pass filter the compensation before the limits instead of the applied one, see `l1_step`
+    _filter_desired = False
+
     def __init__(self, obs: dict[str, NDArray[np.floating]], info: dict, config: dict):
         """Initialize the controller.
 
@@ -111,6 +114,7 @@ class AttitudeL1MPPI(AttitudeMPPI):
             ts=self._dt,
             lo=self._lo,
             hi=self._hi,
+            filter_desired=self._filter_desired,
         )
         return action.astype(np.float32)
 
@@ -136,6 +140,7 @@ class AttitudeL1MPPI(AttitudeMPPI):
             **{f.name: getattr(base, f.name) for f in fields(base)},
             u_mppi=np.array(self._u_mppi, dtype=np.float32),
             u_l1=np.array(l1.u_l1, dtype=np.float32),
+            u_l1_desired=np.array(l1.u_desired, dtype=np.float32),
             sigma_m=np.array(l1.sigma_m, dtype=np.float32),
             sigma_um=np.array(l1.sigma_um, dtype=np.float32),
             z_hat=np.array(l1.z_hat, dtype=np.float32),
