@@ -11,7 +11,8 @@ def _meta() -> FlightMeta:
     return FlightMeta(
         flight_id="cf0_test", source="real", drone_name="cf0", drone_model="cf21B_500",
         controller="attitude_mppi.py", config="real_track.toml", race_cfg=race_cfg,
-        controller_cfg={}, battery_vbat=4.12, battery_level=95,
+        controller_cfg={}, battery_vbat=4.12, battery_level=95, battery_mah=500,
+        note="new props",
     )  # fmt: skip
 
 
@@ -45,6 +46,8 @@ def test_streams_round_trip(tmp_path: Path):
     assert "streams" not in str(list(flight.steps)), "Stream fields leaked into the steps"
     assert flight.steps["t"].shape == (3,)
     assert flight.meta["battery_vbat"] == pytest.approx(4.12)
+    assert flight.meta["battery_mah"] == 500
+    assert flight.meta["note"] == "new props"
 
 
 @pytest.mark.unit

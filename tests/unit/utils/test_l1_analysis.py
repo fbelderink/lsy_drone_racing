@@ -160,3 +160,13 @@ def test_summarize_without_l1_or_telemetry_gives_none():
         assert result[key] is None
     assert "thrust_offset_rmse" not in result
     assert summarize(_flight())["sigma_thrust_mean_n"] == 0.0
+    assert result["battery_mah"] is None and result["note"] is None  # older logs lack them
+
+
+@pytest.mark.unit
+def test_flight_tags_include_the_battery_capacity():
+    from lsy_drone_racing.utils.wandb_logs import flight_tags
+
+    meta = {"source": "real", "drone_name": "cf3", "config": "real_track.toml"}
+    assert "500mAh" in flight_tags(meta | {"battery_mah": 500})
+    assert not any("mAh" in tag for tag in flight_tags(meta))

@@ -29,6 +29,8 @@ ROOT = Path(__file__).parents[2]
 # Report lines: (label, key of `summarize`, format of the value)
 REPORT = [
     ("outcome", "end_reason", "{}"),
+    ("battery", "battery_mah", "{} mAh"),
+    ("note", "note", "{}"),
     ("gates passed", "gates_passed", "{}"),
     ("airborne", "airborne_s", "{:.2f} s"),
     ("thrust command at the limit", "thrust_cmd_at_limit", "{:.1%} of airborne steps"),
@@ -59,6 +61,7 @@ TABLE = [
     ("end", "end_reason", "{}"),
     ("gates", "gates_passed", "{}"),
     ("time s", "duration_s", "{:.2f}"),
+    ("mAh", "battery_mah", "{}"),
     ("T limit", "thrust_cmd_at_limit", "{:.0%}"),
     ("L1 T held", "l1_thrust_held_back", "{:.0%}"),
     ("sigma T", "sigma_thrust_mean_n", "{:+.3f}"),

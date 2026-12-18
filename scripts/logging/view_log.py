@@ -327,6 +327,9 @@ def _summary(meta: dict, hits: list[Contact], t: NDArray) -> str:
         if meta.get("battery_level") is not None
         else "-"
     )
+    if meta.get("battery_mah") is not None:
+        battery = f"{meta['battery_mah']} mAh, {battery}"
+    note = [f"- note: {meta['note']}"] if meta.get("note") else []
     dirty = " (uncommitted changes)" if meta["git_dirty"] else ""
     return "\n".join(
         [
@@ -336,6 +339,7 @@ def _summary(meta: dict, hits: list[Contact], t: NDArray) -> str:
             f"- {meta['source']}, {meta['drone_name']} ({meta['drone_model']}), battery {battery}",
             f"- {meta['config']}, {meta['controller']}, git {meta['git_commit'][:10]}{dirty}",
             f"- started {meta['start_time']}",
+            *note,
             "- collisions: "
             + (", ".join(f"{c.label} at {t[c.step]:.2f} s" for c in hits) or "none"),
             "",

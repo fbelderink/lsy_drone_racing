@@ -258,8 +258,10 @@ def _download_log(run: Any, path: Path) -> bool:
 
 
 def flight_tags(meta: dict) -> list[str]:
-    """Tags of a flight's run: source, drone, config and why it ended."""
+    """Tags of a flight's run: source, drone, config, battery capacity and why it ended."""
     tags = [meta["source"], meta["drone_name"], Path(meta["config"]).stem]
+    if meta.get("battery_mah") is not None:
+        tags.append(f"{meta['battery_mah']}mAh")
     reason = meta.get("end_reason", "").split(":")[0]  # "error: <message>" -> "error"
     if reason:
         tags.append(reason)
@@ -291,7 +293,7 @@ def _summary_stats(flight: LoadedFlight) -> dict[str, float]:
 
 
 # Entries of `l1_analysis.summarize` that are already in the run's config or summary
-L1_SKIPPED = ("gates_passed", "duration_s", "compute_ms_median")
+L1_SKIPPED = ("gates_passed", "duration_s", "compute_ms_median", "battery_mah")
 # History series of L1 logs: name -> (field, column)
 L1_HISTORY = {
     "l1_thrust": ("u_l1", 3),

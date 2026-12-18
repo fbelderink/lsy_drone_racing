@@ -218,6 +218,8 @@ def summarize(flight: LoadedFlight) -> dict:
         "end_reason": meta["end_reason"],
         "gates_passed": meta["gates_passed"],
         "duration_s": meta["duration"],
+        "battery_mah": meta.get("battery_mah"),  # absent in logs from before the field existed
+        "note": meta.get("note") or None,
         "airborne_s": float(mask.sum() * _median_period(s["t"])),
         "thrust_cmd_at_limit": thrust_at_limit(flight, mask) if mask.any() else None,
         "compute_ms_median": float(np.median(s["compute_ms"])),
