@@ -36,6 +36,8 @@ def main(
     log: bool = False,
     log_dir: str = "logs/flights",
     telemetry_ms: int = 10,
+    battery_mah: int | None = None,
+    note: str = "",
 ):
     """Deployment script to run the controller on the real drone.
 
@@ -49,7 +51,12 @@ def main(
         log_dir: Directory of the flight logs, relative to the repository root.
         telemetry_ms: Sampling period in ms of the onboard telemetry recorded with `log`, see
             `TELEMETRY_BLOCKS` in `lsy_drone_racing.utils.crazyflie`. 0 disables it.
+        battery_mah: Capacity of the fitted battery in mAh, stored in the flight log. The drone
+            cannot report it, and it changes the drone's mass.
+        note: Free text stored in the flight log, e.g. the state of the propellers.
     """
+    # Fails here on a typo, before the drone takes off
+    battery_mah = None if battery_mah is None else int(battery_mah)
     config_name = config
     rclpy.init()
     config = load_config(Path(__file__).parents[1] / "config" / config)
@@ -116,6 +123,7 @@ def main(
             )
             if env.unwrapped.battery is not None:
                 flight_log.meta.battery_vbat, flight_log.meta.battery_level = env.unwrapped.battery
+            flight_log.meta.battery_mah, flight_log.meta.note = battery_mah, str(note)
         start_time = time.perf_counter()
         while rclpy.ok():
             t_loop = time.perf_counter()

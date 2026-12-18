@@ -134,6 +134,8 @@ class FlightMeta:
     git_dirty: bool = False  # uncommitted changes in the working tree
     battery_vbat: float | None = None  # V, before arming (real flights only)
     battery_level: int | None = None  # %, before arming (real flights only)
+    battery_mah: int | None = None  # capacity of the fitted battery, as given at deploy
+    note: str = ""  # free text given at deploy, e.g. the state of the propellers
     # Outcome, filled in by `FlightLog.save`
     n_steps: int = 0
     duration: float = 0.0  # s from the first to the last step

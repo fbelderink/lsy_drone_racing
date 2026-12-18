@@ -24,7 +24,11 @@ python scripts/sim.py --config real_track.toml --n_runs 10 --render False --log
 
 # Lab
 python scripts/deploy.py --config real_track.toml --log
+python scripts/deploy.py --config real_track.toml --log --battery_mah 500 --note "new props"
 ```
+
+In the lab, pass the capacity of the fitted battery with `--battery_mah`: the drone cannot report
+it, and it changes the drone's mass. `--note` stores any other remark with the flight.
 
 The logs are written to `logs/flights/<date>/<flight_id>.npz`. Use `--log_dir <dir>` for another
 directory, e.g. to keep a test series apart. `logs/` is gitignored.
@@ -82,7 +86,7 @@ Once per flight, the log also stores:
 
 - **Metadata:** controller, configs, git commit (and whether there were uncommitted changes),
   drone, start time, duration, gates passed, and why the flight ended. In the lab also the
-  battery voltage and charge, read before arming.
+  battery voltage and charge, read before arming, and the battery capacity and note if given.
 - **End reason:** `finished`, `terminated` (crash or out of bounds), `timeout`,
   `controller_finished`, and in the lab also `interrupted` (Ctrl-C) or `error: <message>`.
 - **Final state:** the state after the last action, stored separately.
@@ -107,8 +111,8 @@ with the flight id as run name:
 
 - **config:** the metadata of the flight
 - **summary:** outcome and a few statistics (max speed, compute time, ...)
-- **tags:** source (`sim`/`real`), drone, config and end reason, e.g. `real`, `cf3`,
-  `real_track`, `terminated`
+- **tags:** source (`sim`/`real`), drone, config, battery capacity (if given) and end reason,
+  e.g. `real`, `cf3`, `real_track`, `500mAh`, `terminated`
 - **charts:** speed, height, compute time and the MPPI internals over the flight
 - **files:** the `.npz` log itself
 
