@@ -8,6 +8,7 @@ and can be explored with an interactive viewer.
 3. [Fetch](#fetching-from-wandb) logs from W&B on any machine with `fetch_logs.py`.
 4. [Look at](#looking-at-a-flight) a flight with `view_log.py` (interactive) or `show_log.py`
    (quick plots).
+5. [Check](#checking-l1-flights) flights of the L1 controllers with `analyze_l1.py`.
 
 All commands run from the repository root, in the pixi environment (`pixi shell` for the sim,
 `pixi shell -e deploy` in the lab). Both environments include `wandb` and `rerun-sdk`.
@@ -45,6 +46,11 @@ Every control step stores:
 The MPPI controller adds its internals: thrust and disturbance estimates, progress along the path,
 ESS, temperature, and the planned path of every step. It also records the reference path whenever
 the planner changes it.
+
+The L1 controllers (`attitude_l1_mppi*.py`) add the L1 augmentation's internals: MPPI's own
+command, the L1 compensation as applied and before its limits, the estimated thrust and
+roll/pitch/yaw offsets, the estimated sideways force, and the observer state (see
+`L1MPPIStepRecord` in `lsy_drone_racing/utils/flight_log.py`).
 
 In the lab, every step also stores when the state was estimated, as event `timing`:
 `[wall time at the start of the step, estimate arrival time before reading the state, the same after]`,
@@ -160,6 +166,31 @@ python scripts/logging/view_log.py <log.npz> --save out.rrd # save instead, open
 ```
 
 All views share one timeline. Scrub or play it to see the flight step by step.
+
+## Checking L1 flights
+
+`analyze_l1.py` prints what a lab test of the L1 controllers needs to know about each flight:
+
+```bash
+python scripts/logging/analyze_l1.py                                # latest log in logs/flights
+python scripts/logging/analyze_l1.py logs/flights/2026-12-19/*.npz  # one report per flight + table
+python scripts/logging/analyze_l1.py <log.npz> ... --out l1.jsonl   # also as JSON lines
+```
+
+- **Thrust estimate vs. IMU:** the thrust offset the L1 controller should estimate, from the
+  specific force the IMU measured (`acc.z`), compared with its estimate: means, difference and
+  correlation. A large difference means the L1 estimate does not describe the drone.
+- **Limits:** how often the thrust command sat at the drone's limit, and how often the caps or the
+  action limits held the L1 compensation back.
+- **Motor saturation:** how often the firmware requested more than a motor can give
+  (`motor.m1req`-`m4req` above 65535), per motor and the longest stretch.
+- **Delay:** the age of the state, the compute time, and the delay until the drone received the
+  command (`ctrltarget.thrust` compared with the sent thrust). Their sum is the suggested value for
+  the controllers' `delay_s`.
+
+Statistics cover the airborne part of the flight (5 cm above the start, where the L1 controller
+runs). Logs of other controllers, e.g. `attitude_mppi.py`, get the checks that need no L1
+internals, as a comparison. The checks are in `lsy_drone_racing/utils/l1_analysis.py`.
 
 ### In your own code
 
