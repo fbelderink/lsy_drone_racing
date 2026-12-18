@@ -167,6 +167,10 @@ python scripts/logging/view_log.py <log.npz> --save out.rrd # save instead, open
 
 All views share one timeline. Scrub or play it to see the flight step by step.
 
+Logs of the L1 controllers get four more plots: the L1 thrust (MPPI's command, the compensation as
+applied and before its limits, the estimated offset and, for lab flights, the offset measured by
+the IMU, see below), the angle compensation, the angle offset estimates and the sideways force.
+
 ## Checking L1 flights
 
 `analyze_l1.py` prints what a lab test of the L1 controllers needs to know about each flight:
