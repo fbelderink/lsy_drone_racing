@@ -132,7 +132,7 @@ def mppi_step(
         U_nom: Action sequence of the last step on the last step's grid, with shape (H, 4).
         u_prev: Last applied action with shape (4,), for the smoothness cost.
         gates: Position and normal of every gate with shape (n_gates, 6), and the margin of its
-            frame (n_gates, 7) with `costs.gate_margin`, see `gate_frame_cost`.
+            frame (n_gates, 7) with a gate margin in `costs`, see `gate_frame_cost`.
         target_gates: The next gates of the race with shape (n, 7), see `gate_miss_cost`.
         path_window: The reference path around the drone's progress with shape (P, 4).
         obstacles_pos: Obstacle positions with shape (n_obstacles, 3).
@@ -741,14 +741,17 @@ class AttitudeMPPI(Controller):
     def _get_gates_pos_and_normal(self, obs: ObservationDict) -> Array:
         """Return the position and the normal vector of every gate with shape (n_gates, 6).
 
-        With `costs.gate_margin`, a seventh column holds the margin of every gate's frame: the
-        margin while the gate's true pose is not revealed, 0 after.
+        With a gate margin, a seventh column holds the margin of every gate's frame:
+        `costs.gate_margin_always`, or `costs.gate_margin` if that is larger and the gate's true
+        pose is not revealed yet.
         """
         # The gate normal is the gate's local x-axis in the world frame
         gates_normal = R.from_quat(obs["gates_quat"]).apply([1, 0, 0])
-        if self._cfg.costs.gate_margin <= 0:
+        always = self._cfg.costs.gate_margin_always
+        unrevealed = max(self._cfg.costs.gate_margin, always)
+        if unrevealed <= 0:
             return jnp.hstack([obs["gates_pos"], gates_normal])
-        margin = np.where(obs["gates_visited"], 0.0, self._cfg.costs.gate_margin)
+        margin = np.where(obs["gates_visited"], always, unrevealed)
         return jnp.hstack([obs["gates_pos"], gates_normal, margin[:, None]]).astype(jnp.float32)
 
     def _target_gates(self, obs: ObservationDict) -> Array:

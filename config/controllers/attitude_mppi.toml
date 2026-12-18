@@ -31,6 +31,8 @@ obstacle_margin = 0.05
 obstacle_inflation = 0.5
 # frame margin of gates whose true pose is not revealed yet; stops the first-gate crashes (JWS-31)
 gate_margin = 0.03
+# frame margin of every gate at all times; unrevealed gates use the larger of the two
+gate_margin_always = 0.04
 
 [planner]
 progress_max_speed = 10.0

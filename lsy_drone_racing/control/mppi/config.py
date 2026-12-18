@@ -75,6 +75,9 @@ class CostConfig:
     # Distance in meters by which the frame of a gate is inflated beyond the drone's radius while
     # the gate's true pose is not revealed yet, 0 for none
     gate_margin: float = 0.0
+    # The same for every gate at all times, revealed or not. The larger of the two margins applies
+    # to unrevealed gates, they do not add up
+    gate_margin_always: float = 0.0
 
 
 @dataclass
