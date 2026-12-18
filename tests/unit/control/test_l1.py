@@ -200,3 +200,17 @@ def test_hybrid_lpf_filters_the_shortfall():
     for _ in range(500):
         ctrl._dist = ctrl._next_dist()
     np.testing.assert_allclose(ctrl._dist, target, rtol=1e-4)
+
+
+@pytest.mark.unit
+def test_each_l1_controller_loads_its_own_parameter_file():
+    from lsy_drone_racing.control.attitude_l1_mppi import AttitudeL1MPPI
+    from lsy_drone_racing.control.attitude_l1_mppi_hybrid import AttitudeL1MPPIHybrid
+    from lsy_drone_racing.control.attitude_l1_mppi_hybrid_lpf import AttitudeL1MPPIHybridLPF
+
+    classes = (AttitudeL1MPPI, AttitudeL1MPPIHybrid, AttitudeL1MPPIHybridLPF)
+    files = [cls._l1_config_file for cls in classes]
+    assert len(set(files)) == 3
+    for path in files:
+        assert path.exists()
+        load_l1_config(path)  # raises for unknown keys or wrong types

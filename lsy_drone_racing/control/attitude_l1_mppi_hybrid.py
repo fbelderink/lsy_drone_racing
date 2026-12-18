@@ -5,7 +5,8 @@ lacks thrust, that compensation can hit its cap or the drone's thrust limit, and
 planning manoeuvres that need more thrust than the drone has. Here, the part of the thrust
 compensation that the limits hold back enters MPPI's rollouts as a constant acceleration
 (`thrust_shortfall_acc`), so MPPI plans for the weaker drone, as with `AttitudeMPPI`'s own
-disturbance estimate. Everything else, including the parameters, is that of `AttitudeL1MPPI`.
+disturbance estimate. Everything else is that of `AttitudeL1MPPI`; the L1 parameters are in
+`attitude_l1_mppi_hybrid.toml`.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lsy_drone_racing.control.attitude_l1_mppi import AttitudeL1MPPI
+from lsy_drone_racing.control.mppi.config import CONFIG_DIR
 from lsy_drone_racing.control.mppi.l1 import thrust_shortfall_acc
 
 if TYPE_CHECKING:
@@ -28,6 +30,7 @@ class AttitudeL1MPPIHybrid(AttitudeL1MPPI):
 
     # The filter tracks the full compensation, so the held-back part is known
     _filter_desired = True
+    _l1_config_file = CONFIG_DIR / "attitude_l1_mppi_hybrid.toml"
 
     def compute_control(
         self, obs: ObservationDict, info: dict | None = None
