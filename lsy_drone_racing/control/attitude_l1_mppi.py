@@ -25,6 +25,7 @@ from crazyflow.dynamics import Dynamics, load_params
 from lsy_drone_racing.control.attitude_mppi import AttitudeMPPI
 from lsy_drone_racing.control.mppi.dynamics import action_limits, discretize, dynamics_step
 from lsy_drone_racing.control.mppi.l1 import (
+    DEFAULT_L1_CONFIG_FILE,
     MAX_POLE_STEP,
     L1State,
     l1_step,
@@ -45,6 +46,8 @@ class AttitudeL1MPPI(AttitudeMPPI):
 
     # Low-pass filter the compensation before the limits instead of the applied one, see `l1_step`
     _filter_desired = False
+    # Parameter file of the L1 controller; subclasses tuned on their own have their own file
+    _l1_config_file = DEFAULT_L1_CONFIG_FILE
 
     def __init__(self, obs: dict[str, NDArray[np.floating]], info: dict, config: dict):
         """Initialize the controller.
@@ -57,7 +60,9 @@ class AttitudeL1MPPI(AttitudeMPPI):
         Raises:
             ValueError: If an observer pole is not positive or too fast for the control step.
         """
-        l1_cfg = self._l1_cfg = load_l1_config(overrides=config.controller.get("l1", {}))
+        l1_cfg = self._l1_cfg = load_l1_config(
+            self._l1_config_file, overrides=config.controller.get("l1", {})
+        )
         dt = 1.0 / config.env.freq
         poles = (l1_cfg.a_v, l1_cfg.a_w)
         if not (min(poles) > 0 and max(poles) * dt <= MAX_POLE_STEP):

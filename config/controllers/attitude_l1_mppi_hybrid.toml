@@ -1,0 +1,13 @@
+# Parameters of the L1 augmentation in `lsy_drone_racing/control/attitude_l1_mppi_hybrid.py`.
+# Schema with the meaning of every parameter: `L1Config` in `lsy_drone_racing/control/mppi/l1.py`.
+# A race config can override any of them in its `[controller.l1]` section. The MPPI parameters come
+# from `attitude_mppi.toml`.
+
+a_v = 2.0  # observer pole of the velocity error (1/s)
+a_w = 2.0  # observer pole of the roll/pitch/yaw rate error (1/s)
+omega_thrust = 8.0  # low-pass cutoff of the thrust compensation (rad/s)
+omega_att = 2.0  # low-pass cutoff of the angle compensation (rad/s)
+rotational = true  # also compensate roll/pitch/yaw offsets
+max_thrust = 0.13  # limit of the thrust compensation on the command (N)
+max_angle = 0.15  # limit of each angle compensation (rad)
+delay_s = 0.0  # command latency (s); 0 in the simulation, which applies commands without delay
