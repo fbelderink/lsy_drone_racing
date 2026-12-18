@@ -33,6 +33,7 @@ from scipy.spatial.transform import Rotation as R
 from lsy_drone_racing.control.utils.utils import drone_collision_box, gate_geometry, obstacle_radius
 from lsy_drone_racing.utils.collisions import collisions, final_pose, find_contacts
 from lsy_drone_racing.utils.flight_log import load_flight
+from lsy_drone_racing.utils.l1_analysis import measured_thrust_offset
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -70,12 +71,34 @@ PLOTS = {
     ],
     "disturbance": [(f"{c} [m/s²]", "dist", lambda a, i=i: a[:, i]) for i, c in enumerate("xyz")],
     "mppi": [("ESS", "ess", lambda a: a), ("lambda", "lam", lambda a: a)],
+    # L1 augmentation (attitude_l1_mppi*.py): u_* are [roll, pitch, yaw, thrust], sigma_m is
+    # [thrust, roll, pitch, yaw]. The thrust plot also gets the offset measured by the IMU, see
+    # `L1_MEASURED_OFFSET`
+    "L1 thrust": [
+        ("MPPI command [N]", "u_mppi", lambda a: a[:, 3]),
+        ("L1 applied [N]", "u_l1", lambda a: a[:, 3]),
+        ("L1 before limits [N]", "u_l1_desired", lambda a: a[:, 3]),
+        ("estimated offset [N]", "sigma_m", lambda a: a[:, 0]),
+    ],
+    "L1 angle compensation": [
+        (f"{c} [rad]", "u_l1", lambda a, i=i: a[:, i])
+        for i, c in enumerate(("roll", "pitch", "yaw"))
+    ],
+    "L1 angle offset": [
+        (f"{c} [rad]", "sigma_m", lambda a, i=i: a[:, i + 1])
+        for i, c in enumerate(("roll", "pitch", "yaw"))
+    ],
+    "L1 side force": [
+        (f"body {c} [N]", "sigma_um", lambda a, i=i: a[:, i]) for i, c in enumerate("xy")
+    ],
     "compute": [("compute [ms]", "compute_ms", lambda a: a)],
     "progress": [
         ("progress [m]", "progress", lambda a: a),
         ("gates passed", "n_gates_passed", lambda a: a),
     ],
 }
+# Series of the "L1 thrust" plot computed from the onboard telemetry of lab flights
+L1_MEASURED_OFFSET = "offset from IMU [N]"
 
 
 def main(
@@ -162,6 +185,12 @@ def _log_flight(flight: LoadedFlight, prefix: str, compare: bool):
             series_name = f"{prefix}: {label}" if compare else label
             rr.log(path, rr.SeriesLines(names=series_name), static=True)
             rr.send_columns(path, indexes=[times], columns=rr.Scalars.columns(scalars=values))
+    measured = measured_thrust_offset(flight)
+    if measured is not None:
+        path = f"{prefix}/plots/{_entity('L1 thrust')}/{_entity(L1_MEASURED_OFFSET.split(' [')[0])}"
+        series_name = f"{prefix}: {L1_MEASURED_OFFSET}" if compare else L1_MEASURED_OFFSET
+        rr.log(path, rr.SeriesLines(names=series_name), static=True)
+        rr.send_columns(path, indexes=[times], columns=rr.Scalars.columns(scalars=measured))
 
     # Static 3D: the whole flown path including the final state, start and end
     world = f"{prefix}/world"
