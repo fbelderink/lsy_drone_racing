@@ -194,7 +194,8 @@ python scripts/logging/analyze_l1.py <log.npz> ... --out l1.jsonl   # also as JS
 
 Statistics cover the airborne part of the flight (5 cm above the start, where the L1 controller
 runs). Logs of other controllers, e.g. `attitude_mppi.py`, get the checks that need no L1
-internals, as a comparison. The checks are in `lsy_drone_racing/utils/l1_analysis.py`.
+internals, as a comparison. Uploaded runs carry the same numbers in their W&B summary and the L1
+internals in their charts. The checks are in `lsy_drone_racing/utils/l1_analysis.py`.
 
 ### In your own code
 

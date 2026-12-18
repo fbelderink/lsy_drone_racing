@@ -6,7 +6,8 @@ the index of all flights:
 - config: the flight's metadata (source, drone, controller, git commit, race and controller config)
 - summary: its outcome (end reason, gates passed, duration) and a few statistics
 - tags: source, drone, config and end reason, for quick filters
-- history: speed, height, compute time and, for MPPI logs, ESS and the disturbance estimate
+- history: speed, height, compute time and, for MPPI logs, ESS and the disturbance estimate; for
+  L1 logs also the L1 compensation and estimates
 - files: the `.npz` log itself, as `<flight_id>.npz`
 
 As the run id is the flight id, a flight is uploaded at most once: uploading again skips it.
@@ -29,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from lsy_drone_racing.utils.flight_log import load_flight
+from lsy_drone_racing.utils.l1_analysis import summarize
 
 if TYPE_CHECKING:
     from lsy_drone_racing.utils.flight_log import LoadedFlight
@@ -278,7 +280,29 @@ def _summary_stats(flight: LoadedFlight) -> dict[str, float]:
     }
     if "ess" in s:
         stats["min_ess"] = float(s["ess"].min())
+    # L1 and lab checks (thrust offset vs. IMU, motor saturation, delay), the numbers only
+    checks = summarize(flight)
+    stats |= {
+        k: v
+        for k, v in checks.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and k not in L1_SKIPPED
+    }
     return stats
+
+
+# Entries of `l1_analysis.summarize` that are already in the run's config or summary
+L1_SKIPPED = ("gates_passed", "duration_s", "compute_ms_median")
+# History series of L1 logs: name -> (field, column)
+L1_HISTORY = {
+    "l1_thrust": ("u_l1", 3),
+    "l1_thrust_desired": ("u_l1_desired", 3),
+    "sigma_thrust": ("sigma_m", 0),
+    "sigma_roll": ("sigma_m", 1),
+    "sigma_pitch": ("sigma_m", 2),
+    "sigma_yaw": ("sigma_m", 3),
+    "sigma_side_x": ("sigma_um", 0),
+    "sigma_side_y": ("sigma_um", 1),
+}
 
 
 def _log_history(run: Any, flight: LoadedFlight):
@@ -302,4 +326,7 @@ def _log_history(run: Any, flight: LoadedFlight):
             row["dist_z"] = float(s["dist"][k, 2])
         if "progress" in s:
             row["progress"] = float(s["progress"][k])
+        for name, (key, column) in L1_HISTORY.items():
+            if key in s:
+                row[name] = float(s[key][k, column])
         run.log(row, step=k)
