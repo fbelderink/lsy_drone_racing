@@ -1,14 +1,14 @@
 # Parameters of the L1 augmentation in `lsy_drone_racing/control/attitude_l1_mppi_hybrid_lpf.py`.
 # Schema with the meaning of every parameter: `L1Config` in `lsy_drone_racing/control/mppi/l1.py`.
 # A race config can override any of them in its `[controller.l1]` section. The MPPI parameters come
-# from `attitude_mppi.toml`.
+# from `attitude_mppi.toml`. Tuned with TuRBO on the sim mismatch scenarios (full precision).
 
-a_v = 2.0  # observer pole of the velocity error (1/s)
-a_w = 2.0  # observer pole of the roll/pitch/yaw rate error (1/s)
-omega_thrust = 8.0  # low-pass cutoff of the thrust compensation (rad/s)
-omega_att = 2.0  # low-pass cutoff of the angle compensation (rad/s)
+a_v = 3.9288093031239715  # observer pole of the velocity error (1/s)
+a_w = 1.656023113730465  # observer pole of the roll/pitch/yaw rate error (1/s)
+omega_thrust = 1.2393893170853343  # low-pass cutoff of the thrust compensation (rad/s)
+omega_att = 0.5597193391993652  # low-pass cutoff of the angle compensation (rad/s)
 rotational = true  # also compensate roll/pitch/yaw offsets
-max_thrust = 0.13  # limit of the thrust compensation on the command (N)
-max_angle = 0.15  # limit of each angle compensation (rad)
-omega_shortfall = 2.0  # low-pass cutoff of the thrust shortfall (rad/s)
+max_thrust = 0.17589200170119637  # limit of the thrust compensation on the command (N)
+max_angle = 0.20673509946857901  # limit of each angle compensation (rad)
+omega_shortfall = 4.301456881032821  # low-pass cutoff of the thrust shortfall (rad/s)
 delay_s = 0.0  # command latency (s); 0 in the simulation, which applies commands without delay
