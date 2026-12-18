@@ -145,6 +145,10 @@ class MPPIConfig:
     n_samples: int
     sigma: tuple[float, float, float, float]
     sigma_dt_exponent: float  # The noise of a step scales with (dt_control / dt)^exponent
+    # Largest commanded roll and pitch in rad, per axis, so both together can tilt it further.
+    # At high speed, the real drone overshoots large angles: a torque that grows with the airspeed
+    # acts on it, which neither the simulation nor the prediction model has
+    max_angle: float
     near_fraction: float  # Fraction of samples with noise on the first grid.n_fine steps only
     target_ess: float
     rng_seed: int

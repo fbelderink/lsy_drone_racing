@@ -469,7 +469,7 @@ class AttitudeMPPI(Controller):
             obstacle_contact=drone_radius + obstacle_radius(),
         )
         sigma = jnp.asarray(cfg.sigma, dtype=jnp.float32)  # noise std: r, p, y, thrust
-        lo, hi = action_limits(self._params)
+        lo, hi = action_limits(self._params, cfg.max_angle)
 
         common = {
             "params": self._params,

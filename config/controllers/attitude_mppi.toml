@@ -6,6 +6,8 @@ horizon = 30 # planning steps, spread over 1.0 to 3.0 s by [grid]
 n_samples = 16384  # sampled action sequences per step; sized for the lab GPU (JWS-30)
 sigma = [0.9, 0.9, 0.0, 0.3]  # noise std: roll, pitch, yaw (rad), thrust (N)
 sigma_dt_exponent = 2.0  # longer steps get less noise
+# limit of the commanded roll and pitch in rad; above it, the real drone overshoots and stops at gate 3
+max_angle = 0.85
 near_fraction = 0.0
 target_ess = 0.0125  # fraction of samples that should effectively contribute to the update (~205)
 rng_seed = 0  # seed of the sampling noise
