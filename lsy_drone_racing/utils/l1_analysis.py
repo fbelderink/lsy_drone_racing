@@ -11,9 +11,11 @@ and returns None when the log lacks what it needs: L1 internals exist only in lo
 - How large is the delay that `delay_s` should compensate? `state_age_ms`, `command_latency_s`.
 
 Telemetry clocks: every sample has its arrival time `t` (host clock, with the radio's latency and
-jitter) and the firmware's timestamp. `telemetry_time` maps the firmware timestamps to the host
-clock by assuming that the fastest sample arrived without delay, so mapped times are late by the
-shortest radio delay (a few ms).
+jitter) and the firmware's timestamp. The two clocks run at slightly different rates (the
+Crazyflie's about 0.15 % slower, i.e. about 40 ms over a flight), so `telemetry_time` maps the
+firmware timestamps to the host clock with an offset and a rate: the line below all arrival
+delays that is as close to them as possible. Mapped times are late by the shortest radio delay (a
+few ms).
 """
 
 from __future__ import annotations
@@ -50,9 +52,47 @@ def airborne(steps: dict[str, NDArray]) -> NDArray[np.bool_]:
 
 
 def telemetry_time(stream: dict[str, NDArray]) -> NDArray[np.floating]:
-    """Sample times (N,) of a telemetry stream in the host clock of the steps' `t`, in s."""
+    """Sample times (N,) of a telemetry stream in the host clock of the steps' `t`, in s.
+
+    The arrival time minus the firmware time is the clock offset (a line over the firmware time,
+    as the clocks drift) plus the radio delay (never negative). The offset is taken as the line
+    below all these differences with the smallest mean gap to them.
+    """
     fw_s = stream["fw_time_ms"].astype(np.float64) / 1e3
-    return fw_s + np.min(stream["t"] - fw_s)
+    slope, intercept = _line_below(fw_s, stream["t"] - fw_s)
+    return fw_s + intercept + slope * fw_s
+
+
+def _line_below(x: NDArray, y: NDArray) -> tuple[float, float]:
+    """Line y = intercept + slope x below all points with the smallest mean gap to them.
+
+    The mean gap is the gap at the mean x, so the line is the edge of the points' lower convex
+    hull above the mean x.
+
+    Args:
+        x: Abscissas (N,), N >= 1.
+        y: Ordinates (N,).
+
+    Returns:
+        slope and intercept of the line.
+    """
+    order = np.lexsort((y, x))
+    xs, ys = x[order], y[order]
+    hull: list[int] = []  # monotone chain: indices of the lower hull, left to right
+    for i in range(len(xs)):
+        while len(hull) >= 2:
+            a, b = hull[-2], hull[-1]
+            cross = (xs[b] - xs[a]) * (ys[i] - ys[a]) - (ys[b] - ys[a]) * (xs[i] - xs[a])
+            if cross > 0:
+                break
+            hull.pop()
+        hull.append(i)
+    if len(hull) == 1 or xs[hull[0]] == xs[hull[-1]]:
+        return 0.0, float(ys[hull].min())
+    k = int(np.clip(np.searchsorted(xs[hull], x.mean()), 1, len(hull) - 1))
+    a, b = hull[k - 1], hull[k]
+    slope = (ys[b] - ys[a]) / (xs[b] - xs[a])
+    return float(slope), float(ys[a] - slope * xs[a])
 
 
 def measured_thrust_offset(flight: LoadedFlight) -> NDArray[np.floating] | None:

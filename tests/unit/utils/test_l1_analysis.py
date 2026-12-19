@@ -52,18 +52,25 @@ def _flight(
     return LoadedFlight(meta, "R", steps, events or {}, streams or {})
 
 
-def _stream(t_true: np.ndarray, downlink: np.ndarray, **fields: np.ndarray) -> dict:
-    """Telemetry sampled at the true host times t_true, arriving after downlink seconds."""
-    fw_ms = np.round(1e3 * t_true).astype(np.int64) + FW_OFFSET_MS
+def _stream(
+    t_true: np.ndarray, downlink: np.ndarray, drift: float = 0.0, **fields: np.ndarray
+) -> dict:
+    """Telemetry sampled at the true host times t_true, arriving after downlink seconds.
+
+    The firmware clock runs at (1 + drift) times the host clock's rate.
+    """
+    fw_ms = np.round(1e3 * t_true * (1 + drift)).astype(np.int64) + FW_OFFSET_MS
     return {"t": t_true + downlink, "fw_time_ms": fw_ms} | fields
 
 
 @pytest.mark.unit
-def test_telemetry_time_maps_firmware_clock_to_host():
-    t_true = 100.0 + 0.01 * np.arange(300)
-    downlink = 0.004 + 0.02 * np.random.default_rng(1).random(300)
-    downlink[17] = 0.0  # the fastest sample arrives without delay
-    np.testing.assert_allclose(telemetry_time(_stream(t_true, downlink)), t_true, atol=1e-3)
+@pytest.mark.parametrize("drift", [0.0, -0.0015, 0.001])
+def test_telemetry_time_maps_firmware_clock_to_host(drift: float):
+    t_true = 100.0 + 0.01 * np.arange(3000)  # 30 s, the clocks drift apart by up to 45 ms
+    downlink = 0.003 + 0.02 * np.random.default_rng(1).random(3000)
+    downlink[[170, 2600]] = 0.003  # the fastest samples arrive after the shortest delay
+    mapped = telemetry_time(_stream(t_true, downlink, drift))
+    np.testing.assert_allclose(mapped, t_true + 0.003, atol=1e-3)
 
 
 @pytest.mark.unit
@@ -102,8 +109,9 @@ def test_command_latency_recovers_a_known_delay():
     idx = np.searchsorted(t_sent + delay, t_true, side="right") - 1
     pwm = 60000 * s["action"][np.clip(idx, 0, N - 1), 3] / 0.8
     downlink = 0.005 + 0.01 * np.random.default_rng(2).random(1000)
-    downlink[3] = 0.0
-    flight.streams["telemetry_thrust"] = _stream(t_true, downlink, **{"ctrltarget.thrust": pwm})
+    downlink[[3, 900]] = 0.0
+    stream = _stream(t_true, downlink, drift=-0.0015, **{"ctrltarget.thrust": pwm})
+    flight.streams["telemetry_thrust"] = stream
 
     latency = command_latency_s(flight, airborne(s))
     assert latency == pytest.approx(delay, abs=0.0015)
