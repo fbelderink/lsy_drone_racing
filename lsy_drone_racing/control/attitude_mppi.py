@@ -434,8 +434,19 @@ class AttitudeMPPI(Controller):
 
         self._finished = False
 
+        # The path keeps clear of the poles and the gates' frames as the cost sees them: unrevealed
+        # ones inflated, and the frames with a margin that leaves room for the tracking error.
+        # Otherwise every rollout that follows the path would touch them
+        obstacle_inflation = cfg.costs.obstacle_inflation * obstacle_position_uncertainty(config)
+        planner = SplinePlanner(
+            obs,
+            config,
+            obstacle_inflation=obstacle_inflation,
+            gate_margin=cfg.costs.gate_clearance_margin,
+            gate_inflation=cfg.costs.gate_margin,
+        )
         self._tracker = PathTracker(
-            SplinePlanner(obs, config),
+            planner,
             window_speed=cfg.planner.progress_max_speed,
             window_behind=cfg.planner.progress_behind,
             window_ahead=cfg.planner.progress_ahead,

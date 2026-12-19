@@ -73,7 +73,7 @@ def gate_collisions(
     gates_pos: NDArray,
     gates_quat: NDArray,
     gate: GateGeometry,
-    clearance: float,
+    clearance: float | NDArray,
     margin: float = 0.0,
 ) -> Collisions:
     """Collisions with the gates' frames (see frame_collisions), in world coordinates.
@@ -83,17 +83,18 @@ def gate_collisions(
         gates_pos: (G, 3) gate centers.
         gates_quat: (G, 4) gate orientations as (x, y, z, w) quaternions.
         gate: Frame geometry of the gates.
-        clearance: Distance below which a sample collides.
+        clearance: Distance below which a sample collides, for all gates or (G,) per gate.
         margin: Distance by which colliding samples are pushed beyond the clearance.
 
     Returns:
         The collisions, with the gate's normal as direction where the path crosses its plane.
     """
     pushes, depths, directions = [], [], []
-    for center, quat in zip(gates_pos, gates_quat):
+    clearances = np.broadcast_to(clearance, len(gates_pos))
+    for center, quat, gate_clearance in zip(gates_pos, gates_quat, clearances):
         rot = R.from_quat(quat)  # gate frame -> world
         push, depth, crossing = frame_collisions(
-            rot.inv().apply(pos - center), gate, clearance, margin
+            rot.inv().apply(pos - center), gate, gate_clearance, margin
         )
         pushes.append(rot.apply(push))
         depths.append(depth)
@@ -182,13 +183,38 @@ def deepest_points(depth: NDArray) -> NDArray:
 class CollisionAvoidanceStrategy:
     """Strategy for High Level Planner to avoid collisions in path."""
 
-    def __init__(self, cfg: dict, n_iters: int = 3, n_samples: int = 1000):
-        """Initialize Collision Avoidance Strategy."""
-        margin = 0.01  # [m] safety margin for collisions
+    def __init__(
+        self,
+        cfg: dict,
+        n_iters: int = 3,
+        n_samples: int = 1000,
+        obstacle_inflation: float = 0.0,
+        gate_margin: float = 0.01,
+        gate_inflation: float = 0.0,
+    ):
+        """Initialize Collision Avoidance Strategy.
+
+        Args:
+            cfg: The race configuration.
+            n_iters: Largest number of push iterations.
+            n_samples: Number of samples along the path that are checked.
+            obstacle_inflation: Distance in meters by which a pole is inflated while its true
+                position is not revealed yet, as in the low level controller's cost. 0 ignores the
+                unrevealed poles.
+            gate_margin: Distance in meters beyond contact by which the path keeps clear of the
+                gates' frames.
+            gate_inflation: Distance in meters by which a gate's frame is inflated while its true
+                pose is not revealed yet, as in the low level controller's cost. 0 ignores the
+                unrevealed gates.
+        """
+        margin = 0.01  # [m] safety margin for collisions with the poles
         drone_radius = drone_collision_radius(cfg.sim.drone)
         self._clearance = drone_radius + margin
+        self._gate_clearance = drone_radius + gate_margin
         self._gate = gate_geometry()
+        self._gate_inflation = gate_inflation
         self._obstacle_radius = obstacle_radius()
+        self._obstacle_inflation = obstacle_inflation
         self.n_iters = n_iters
         self.n_samples = n_samples
 
@@ -210,20 +236,17 @@ class CollisionAvoidanceStrategy:
         max_pushes: int = 8,
         push_margin: float = 0.01,
     ) -> ProgressReference:
-        """Push the reference away from the revealed obstacles."""
+        """Push the reference away from the revealed obstacles, and the inflated unrevealed ones."""
         visited = obs["obstacles_visited"]
-        if not visited.any():
+        known = visited | (self._obstacle_inflation > 0)
+        if not known.any():
             return ref
+        radius = self._obstacle_radius + np.where(visited, 0.0, self._obstacle_inflation)[known]
 
         s, pos, tangent, ds = self._sample(ref)
         # inflate by ds/2: then clear samples guarantee a clear path in between
         collisions = obstacle_collisions(
-            pos,
-            tangent,
-            obs["obstacles_pos"][visited],
-            self._obstacle_radius,
-            self._clearance + ds / 2,
-            push_margin,
+            pos, tangent, obs["obstacles_pos"][known], radius, self._clearance + ds / 2, push_margin
         )
         return self._push_out(ref, s, pos, tangent, collisions, max_pushes)
 
@@ -234,19 +257,21 @@ class CollisionAvoidanceStrategy:
         max_pushes: int = 8,
         push_margin: float = 0.01,
     ) -> ProgressReference:
-        """Push the reference out of the frames of the revealed gates."""
+        """Push the reference out of the revealed gates' frames and the inflated unrevealed ones."""
         visited = obs["gates_visited"]
-        if not visited.any():
+        known = visited | (self._gate_inflation > 0)
+        if not known.any():
             return ref
+        clearance = self._gate_clearance + np.where(visited, 0.0, self._gate_inflation)[known]
 
         s, pos, tangent, ds = self._sample(ref)
         # inflate by ds/2: then clear samples guarantee a clear path in between
         collisions = gate_collisions(
             pos,
-            obs["gates_pos"][visited],
-            obs["gates_quat"][visited],
+            obs["gates_pos"][known],
+            obs["gates_quat"][known],
             self._gate,
-            self._clearance + ds / 2,
+            clearance + ds / 2,
             push_margin,
         )
         return self._push_out(ref, s, pos, tangent, collisions, max_pushes)

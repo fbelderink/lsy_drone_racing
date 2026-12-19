@@ -17,13 +17,36 @@ from lsy_drone_racing.control.utils.utils import gate_poses_in_sequence
 class SplinePlanner:
     """Spline Planner through the gates which pushes the path away from obstacles."""
 
-    def __init__(self, obs: ObservationDict, config: dict):
-        """Initialize high level spline-based planner."""
+    def __init__(
+        self,
+        obs: ObservationDict,
+        config: dict,
+        obstacle_inflation: float = 0.0,
+        gate_margin: float = 0.01,
+        gate_inflation: float = 0.0,
+    ):
+        """Initialize high level spline-based planner.
+
+        Args:
+            obs: The first observation.
+            config: The race configuration.
+            obstacle_inflation: Distance in meters by which the path keeps further away from a pole
+                while its true position is not revealed yet, see `CollisionAvoidanceStrategy`.
+            gate_margin: Distance in meters beyond contact by which the path keeps clear of the
+                gates' frames.
+            gate_inflation: Distance in meters by which the path keeps further away from a gate's
+                frame while its true pose is not revealed yet.
+        """
         self._overshoot = 0.5
         self._tangent_scale = 0.8
         self._current_reference = None
 
-        self._ca_strat = CollisionAvoidanceStrategy(config)
+        self._ca_strat = CollisionAvoidanceStrategy(
+            config,
+            obstacle_inflation=obstacle_inflation,
+            gate_margin=gate_margin,
+            gate_inflation=gate_inflation,
+        )
 
         self._gates_visited = obs["gates_visited"]
         self._obstacles_visited = obs["obstacles_visited"]
@@ -58,9 +81,11 @@ class SplinePlanner:
 
         if self._current_reference is None:
             # initial path
-            self._current_reference = ProgressReference.initial_reference(
+            initial = ProgressReference.initial_reference(
                 obs["pos"], gates_pos, gates_normals, tangent_scale=self._tangent_scale
             )
+            # also clear of what is known from the start, not only of what is revealed later
+            self._current_reference = self._ca_strat.avoid_collisions(obs, initial)
 
             return self._current_reference, True
 

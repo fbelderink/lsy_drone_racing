@@ -68,6 +68,9 @@ class CostConfig:
     # Largest distance in meters from a gate's center at which crossing its plane counts as a
     # miss; further away the plane is crossed elsewhere on the track, not at the gate
     gate_miss_radius: float
+    # Clearance in meters beyond contact that the planned path keeps to the gates' frames; only the
+    # planner uses it, the cost of a gate's frame starts at contact
+    gate_clearance_margin: float
     obstacle_margin: float
     # Fraction of the largest position offset by which unrevealed obstacles are inflated
     # (1.0 covers every possible position, 0.0 disables the inflation)
