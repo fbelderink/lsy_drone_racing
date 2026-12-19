@@ -251,3 +251,29 @@ def test_gate_margin_widens_the_frame():
     assert float(gate_frame_cost(pos, gate, cg, w)) == 0.0
     assert float(gate_frame_cost(pos, jnp.hstack((gate, jnp.zeros((1, 1)))), cg, w)) == 0.0
     assert float(gate_frame_cost(pos, jnp.hstack((gate, jnp.full((1, 1), 0.05))), cg, w)) > 0.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("unrevealed", "always", "expected"),
+    [(0.05, 0.04, [0.04, 0.05]), (0.03, 0.04, [0.04, 0.04]), (0.0, 0.0, None)],
+)
+def test_gate_margin_of_revealed_and_unrevealed_gates(
+    unrevealed: float, always: float, expected: list[float] | None
+):
+    from types import SimpleNamespace
+
+    from lsy_drone_racing.control.attitude_mppi import AttitudeMPPI
+
+    costs = SimpleNamespace(gate_margin=unrevealed, gate_margin_always=always)
+    controller = SimpleNamespace(_cfg=SimpleNamespace(costs=costs))
+    obs = {
+        "gates_pos": np.zeros((2, 3)),
+        "gates_quat": np.tile([0.0, 0.0, 0.0, 1.0], (2, 1)),
+        "gates_visited": np.array([True, False]),
+    }
+    gates = np.asarray(AttitudeMPPI._get_gates_pos_and_normal(controller, obs))
+    if expected is None:
+        assert gates.shape == (2, 6)
+    else:
+        np.testing.assert_allclose(gates[:, 6], expected, rtol=1e-6)

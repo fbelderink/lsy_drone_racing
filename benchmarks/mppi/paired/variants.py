@@ -284,9 +284,9 @@ VARIANTS["openloop"] = {
     "params": {
         "sampling": "open_loop",
         "delta_decay": 1.0,
-        # since JWS-31 the defaults also change obstacle_weight and gate_margin, pinned here
+        # since JWS-31 the defaults also change obstacle_weight and the gate margins, pinned here
         "costs": {"discount_tau": 0.3, "progress_tau": 0.2, "miss_tau": 0.3}
-        | {"obstacle_weight": 200.0, "gate_margin": 0.0},
+        | {"obstacle_weight": 200.0, "gate_margin": 0.0, "gate_margin_always": 0.0},
     }
 }
 

@@ -294,8 +294,16 @@ def hover_thrust(params: dict) -> float:
     )
 
 
-def action_limits(params: dict) -> tuple[Array, Array]:
-    """Lower and upper limits of [roll, pitch, yaw, thrust]."""
-    lo = jnp.array([-1.0, -1.0, -1.0, 4 * params["thrust_min"]])
-    hi = jnp.array([1.0, 1.0, 1.0, 4 * params["thrust_max"]])
+def action_limits(params: dict, max_angle: float = 1.0) -> tuple[Array, Array]:
+    """Lower and upper limits of [roll, pitch, yaw, thrust].
+
+    Args:
+        params: Drone parameters.
+        max_angle: Largest roll and pitch in rad, per axis.
+
+    Returns:
+        The lower and the upper limits, both with shape (4,).
+    """
+    lo = jnp.array([-max_angle, -max_angle, -1.0, 4 * params["thrust_min"]])
+    hi = jnp.array([max_angle, max_angle, 1.0, 4 * params["thrust_max"]])
     return (lo, hi)
