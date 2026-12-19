@@ -27,7 +27,7 @@ miss_tau = 0.45
 contouring_tolerance = 0.13
 smoothness_tolerance = 0.3
 gate_miss_radius = 1.0
-gate_clearance_margin = 0.03  # of the planned path, not part of the cost
+gate_clearance_margin = 0.04  # of the planned path, not part of the cost; at least gate_margin_always
 obstacle_margin = 0.05
 obstacle_inflation = 0.75
 # frame margin of gates whose true pose is not revealed yet; stops the first-gate crashes (JWS-31)
