@@ -102,7 +102,7 @@ def upload(results: dict, summary: dict) -> str:
     git = results.get("git", {})
     branch, commit = git.get("branch") or "?", git.get("commit") or ""
     dirty = bool(git.get("dirty", False))
-    stem = Path(results["config"]).stem
+    stem = Path(results["config"]).with_suffix("").as_posix()  # e.g. scenarios/ci/nominal
     config = {
         "config": results["config"],
         "variant": results["variant"],
